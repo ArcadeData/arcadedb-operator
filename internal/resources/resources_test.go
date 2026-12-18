@@ -60,6 +60,12 @@ func TestPodTemplateUnchangedByReplicas(t *testing.T) {
 	a.Status.InitialPeers, b.Status.InitialPeers = 3, 3
 	require.Equal(t, StatefulSet(a).Spec.Template, StatefulSet(b).Spec.Template)
 	require.EqualValues(t, 5, *StatefulSet(b).Spec.Replicas)
+
+	for _, tc := range []struct{ peers, from, to int32 }{{3, 3, 2}, {1, 1, 3}} {
+		x, y := cluster(tc.from), cluster(tc.to)
+		x.Status.InitialPeers, y.Status.InitialPeers = tc.peers, tc.peers
+		require.Equal(t, StatefulSet(x).Spec.Template, StatefulSet(y).Spec.Template)
+	}
 }
 
 func TestServerListFromInitialPeers(t *testing.T) {

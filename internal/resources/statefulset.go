@@ -98,7 +98,7 @@ func zoneSpreadOn(c *v1alpha1.ArcadeDBCluster) bool {
 	if z := c.Spec.Topology.ZoneSpread; z != nil {
 		return *z
 	}
-	return c.Spec.Replicas >= 3
+	return serverCount(c) >= 3
 }
 
 func claim(name string, size resource.Quantity, class *string) corev1.PersistentVolumeClaim {
