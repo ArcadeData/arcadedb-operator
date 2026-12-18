@@ -393,6 +393,7 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 		} else {
 			sts.Spec.Template = desired.Spec.Template
 			sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
+			sts.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
 		}
 		return controllerutil.SetControllerReference(c, sts, r.Scheme)
 	})

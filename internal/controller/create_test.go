@@ -256,6 +256,26 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		Expect(cond.Reason).To(Equal("AsExpected"))
 	})
 
+	It("follows pvcRetention on the StatefulSet's volume retention policy, on create and update", func() {
+		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
+		createCluster(3)
+		reconcileOnce()
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
+		Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy).NotTo(BeNil())
+		Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType))
+		Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType))
+
+		c := get()
+		c.Spec.PVCRetention = v1alpha1.PVCDelete
+		Expect(k8sClient.Update(context.Background(), c)).To(Succeed())
+		reconcileOnce()
+		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
+		Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted).To(Equal(appsv1.DeletePersistentVolumeClaimRetentionPolicyType))
+		Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType),
+			"the operator deletes the volumes of a scaled-down member itself, after the Raft removal")
+	})
+
 	It("keeps existing labels on owned objects", func() {
 		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
 		createCluster(1)

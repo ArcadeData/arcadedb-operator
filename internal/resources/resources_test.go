@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -190,4 +191,69 @@ func TestBackupsClaimAndExtraArgs(t *testing.T) {
 	a := ss.Spec.Template.Spec.Containers[0].Command
 	g.Expect(a[len(a)-1]).To(Equal("-Dfoo=bar"))
 	g.Expect(a).To(ContainElement("-Darcadedb.ha.clusterName=db"))
+}
+
+// The image runs as arcadedb (uid/gid 1000); a fresh block volume is root:root 0755,
+// so without fsGroup the server cannot write its databases.
+func TestPodRunsAsArcadeDBUserWithVolumeOwnership(t *testing.T) {
+	g := NewWithT(t)
+	pod := StatefulSet(cluster(3)).Spec.Template.Spec
+	sc := pod.SecurityContext
+	g.Expect(sc).NotTo(BeNil())
+	g.Expect(sc.RunAsUser).To(HaveValue(BeEquivalentTo(1000)))
+	g.Expect(sc.RunAsGroup).To(HaveValue(BeEquivalentTo(1000)))
+	g.Expect(sc.FSGroup).To(HaveValue(BeEquivalentTo(1000)))
+	g.Expect(sc.RunAsNonRoot).To(HaveValue(BeTrue()))
+	g.Expect(sc.FSGroupChangePolicy).To(HaveValue(Equal(corev1.FSGroupChangeOnRootMismatch)))
+	g.Expect(sc.SeccompProfile).NotTo(BeNil())
+	g.Expect(sc.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
+
+	csc := pod.Containers[0].SecurityContext
+	g.Expect(csc).NotTo(BeNil())
+	g.Expect(csc.AllowPrivilegeEscalation).To(HaveValue(BeFalse()))
+	g.Expect(csc.ReadOnlyRootFilesystem).To(HaveValue(BeTrue()))
+	g.Expect(csc.Capabilities).NotTo(BeNil())
+	g.Expect(csc.Capabilities.Drop).To(ConsistOf(corev1.Capability("ALL")))
+}
+
+// With a read-only root filesystem every directory the server writes outside the data volume is an emptyDir.
+func TestWritableDirectoriesOnReadOnlyRoot(t *testing.T) {
+	g := NewWithT(t)
+	pod := StatefulSet(cluster(3)).Spec.Template.Spec
+	mounts := map[string]string{}
+	for _, m := range pod.Containers[0].VolumeMounts {
+		mounts[m.MountPath] = m.Name
+	}
+	empty := map[string]bool{}
+	for _, v := range pod.Volumes {
+		if v.EmptyDir != nil {
+			empty[v.Name] = true
+		}
+	}
+	for _, dir := range []string{"/home/arcadedb/config", "/home/arcadedb/log", "/tmp"} {
+		g.Expect(mounts).To(HaveKey(dir))
+		g.Expect(empty[mounts[dir]]).To(BeTrue(), "%s must be an emptyDir", dir)
+	}
+	g.Expect(mounts).To(HaveKeyWithValue("/home/arcadedb/data", "data"))
+}
+
+// The operator deletes the volumes of a scaled-down member itself (after the
+// Raft removal), so the StatefulSet keeps them on scale; on delete it follows pvcRetention.
+func TestPVCRetentionPolicy(t *testing.T) {
+	g := NewWithT(t)
+	for _, tc := range []struct {
+		retention   string
+		whenDeleted appsv1.PersistentVolumeClaimRetentionPolicyType
+	}{
+		{v1alpha1.PVCRetain, appsv1.RetainPersistentVolumeClaimRetentionPolicyType},
+		{v1alpha1.PVCDelete, appsv1.DeletePersistentVolumeClaimRetentionPolicyType},
+		{"", appsv1.RetainPersistentVolumeClaimRetentionPolicyType},
+	} {
+		c := cluster(3)
+		c.Spec.PVCRetention = tc.retention
+		p := StatefulSet(c).Spec.PersistentVolumeClaimRetentionPolicy
+		g.Expect(p).NotTo(BeNil())
+		g.Expect(p.WhenDeleted).To(Equal(tc.whenDeleted), tc.retention)
+		g.Expect(p.WhenScaled).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType), tc.retention)
+	}
 }

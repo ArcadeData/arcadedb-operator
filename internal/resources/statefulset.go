@@ -36,8 +36,13 @@ const (
 	credentialsDir = "/etc/arcadedb/secrets"
 	dataDir        = "/home/arcadedb/data"
 	backupsDir     = "/home/arcadedb/backups"
-	zoneKey        = "topology.kubernetes.io/zone"
-	hostKey        = "kubernetes.io/hostname"
+	configDir      = "/home/arcadedb/config"
+	logDir         = "/home/arcadedb/log"
+	tmpDir         = "/tmp"
+	// arcadedbID is the uid and gid of the arcadedb user of the ArcadeDB image.
+	arcadedbID = int64(1000)
+	zoneKey    = "topology.kubernetes.io/zone"
+	hostKey    = "kubernetes.io/hostname"
 )
 
 // serverCount is the size of the initial HA server list. It is fixed at create
@@ -119,9 +124,14 @@ func claim(name string, size resource.Quantity, class *string) corev1.Persistent
 // StatefulSet renders the cluster's StatefulSet. UpdateStrategy is OnDelete so
 // the operator alone decides the order pods restart in.
 func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
+	// The root filesystem is read-only: everything the server writes outside the
+	// data volume goes to an emptyDir, as it went to the container layer before.
 	mounts := []corev1.VolumeMount{
 		{Name: "data", MountPath: dataDir},
 		{Name: "credentials", MountPath: credentialsDir, ReadOnly: true},
+		{Name: "config", MountPath: configDir},
+		{Name: "log", MountPath: logDir},
+		{Name: "tmp", MountPath: tmpDir},
 	}
 	claims := []corev1.PersistentVolumeClaim{claim("data", c.Spec.Storage.Size, c.Spec.Storage.StorageClassName)}
 	if b := c.Spec.Storage.BackupsSize; b != nil {
@@ -145,10 +155,17 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 			PodManagementPolicy: appsv1.ParallelPodManagement,
 			UpdateStrategy:      appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType},
 			Selector:            &metav1.LabelSelector{MatchLabels: SelectorLabels(c)},
+			// The operator deletes the volumes of a member it scaled down itself, once the
+			// member is out of the Raft group and its pod is gone; on scale the StatefulSet keeps them.
+			PersistentVolumeClaimRetentionPolicy: &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: whenDeleted(c),
+				WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: Labels(c)},
 				Spec: corev1.PodSpec{
 					TerminationGracePeriodSeconds: &grace,
+					SecurityContext:               podSecurityContext(),
 					TopologySpreadConstraints:     spreads,
 					Containers: []corev1.Container{{
 						Name:    ContainerName,
@@ -162,8 +179,9 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 							Name:      "HOSTNAME",
 							ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
 						}},
-						Resources:    c.Spec.Resources,
-						VolumeMounts: mounts,
+						Resources:       c.Spec.Resources,
+						VolumeMounts:    mounts,
+						SecurityContext: containerSecurityContext(),
 						StartupProbe: &corev1.Probe{
 							ProbeHandler:     httpProbe("/api/v1/health").ProbeHandler,
 							PeriodSeconds:    10,
@@ -172,18 +190,61 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 						LivenessProbe:  httpProbe("/api/v1/health"),
 						ReadinessProbe: httpProbe("/api/v1/ready"),
 					}},
-					Volumes: []corev1.Volume{{
-						Name: "credentials",
-						VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-							SecretName: c.Spec.CredentialsSecret,
-							Items:      []corev1.KeyToPath{{Key: RootPasswordKey, Path: RootPasswordKey}},
-						}},
-					}},
+					Volumes: []corev1.Volume{
+						{
+							Name: "credentials",
+							VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+								SecretName: c.Spec.CredentialsSecret,
+								Items:      []corev1.KeyToPath{{Key: RootPasswordKey, Path: RootPasswordKey}},
+							}},
+						},
+						emptyDir("config"),
+						emptyDir("log"),
+						emptyDir("tmp"),
+					},
 				},
 			},
 			VolumeClaimTemplates: claims,
 		},
 	}
+}
+
+// whenDeleted maps pvcRetention to what the StatefulSet does with the volumes when the cluster is deleted.
+func whenDeleted(c *v1alpha1.ArcadeDBCluster) appsv1.PersistentVolumeClaimRetentionPolicyType {
+	if c.Spec.PVCRetention == v1alpha1.PVCDelete {
+		return appsv1.DeletePersistentVolumeClaimRetentionPolicyType
+	}
+	return appsv1.RetainPersistentVolumeClaimRetentionPolicyType
+}
+
+// podSecurityContext runs the pod as the image's arcadedb user (uid/gid 1000,
+// as the arcadedb Helm chart does) and makes the volumes writable by its group:
+// a fresh block volume is root:root 0755.
+func podSecurityContext() *corev1.PodSecurityContext {
+	id := arcadedbID
+	nonRoot := true
+	onMismatch := corev1.FSGroupChangeOnRootMismatch
+	return &corev1.PodSecurityContext{
+		RunAsUser:           &id,
+		RunAsGroup:          &id,
+		FSGroup:             &id,
+		RunAsNonRoot:        &nonRoot,
+		FSGroupChangePolicy: &onMismatch,
+		SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
+func containerSecurityContext() *corev1.SecurityContext {
+	no, yes := false, true
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: &no,
+		ReadOnlyRootFilesystem:   &yes,
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+}
+
+func emptyDir(name string) corev1.Volume {
+	return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 }
 
 func httpProbe(path string) *corev1.Probe {
