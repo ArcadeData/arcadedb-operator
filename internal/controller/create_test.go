@@ -40,7 +40,11 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 )
 
-const testNamespace = "default"
+const (
+	testNamespace = "default"
+	testVersion   = "26.12.1"
+	testImage     = "arcadedata/arcadedb:" + testVersion
+)
 
 var seq int
 
@@ -74,7 +78,7 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 	createCluster := func(replicas int32) *v1alpha1.ArcadeDBCluster {
 		c := &v1alpha1.ArcadeDBCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-			Spec:       v1alpha1.ArcadeDBClusterSpec{Version: "26.12.1", Replicas: replicas, CredentialsSecret: name + "-root"},
+			Spec:       v1alpha1.ArcadeDBClusterSpec{Version: testVersion, Replicas: replicas, CredentialsSecret: name + "-root"},
 		}
 		Expect(k8sClient.Create(context.Background(), c)).To(Succeed())
 		return c
@@ -90,7 +94,7 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		c := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name, i), Namespace: testNamespace, Labels: resources.Labels(c)},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: "arcadedata/arcadedb:26.12.1"}}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: testImage}}},
 		}
 		Expect(k8sClient.Create(context.Background(), p)).To(Succeed())
 		st := corev1.ConditionFalse

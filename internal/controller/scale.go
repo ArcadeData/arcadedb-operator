@@ -58,11 +58,12 @@ const (
 	reasonWaitingForLeader = "WaitingForLeader"
 	reasonBelowMajority    = "BelowMajority"
 	reasonPeerUnresolved   = "PeerUnresolved"
+	reasonScaleDeferred    = "ScaleDeferred"
 )
 
 // scaleReasons are the Progressing reasons this state machine owns; it leaves any other reason alone.
 var scaleReasons = map[string]bool{
-	reasonScalingUp: true, reasonScalingDown: true, reasonWaitingForQuorum: true, reasonWaitingForLeader: true,
+	reasonScalingUp: true, reasonScalingDown: true, reasonWaitingForQuorum: true, reasonWaitingForLeader: true, reasonScaleDeferred: true,
 }
 
 // reconcileScale moves the StatefulSet replica count towards spec.replicas.
@@ -84,6 +85,12 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 
 	cur := replicasOf(sts)
 	want := c.Spec.Replicas
+	if c.Status.Upgrade != nil && want != cur {
+		// No scale-up and no new removal while an upgrade runs; a removal already
+		// in progress finished above, and an upgrade never starts during one.
+		setProgressing(c, metav1.ConditionTrue, reasonScaleDeferred, "scale deferred until upgrade completes")
+		return false, nil
+	}
 	switch {
 	case want < cur:
 		r.startRemoval(c, cur, want)
@@ -313,17 +320,22 @@ func listsHost(peers []arcade.Peer, host string) bool {
 // readyRemaining counts the Ready members other than removing, and the
 // majority of the configuration left once removing is out.
 func readyRemaining(c *v1alpha1.ArcadeDBCluster, removing string) (ready, need int) {
-	voters := 0
+	ready, others := readyOthers(c, removing)
+	return ready, others/2 + 1
+}
+
+// readyOthers counts the members other than pod, and how many of them are Ready.
+func readyOthers(c *v1alpha1.ArcadeDBCluster, pod string) (ready, others int) {
 	for _, m := range c.Status.Members {
-		if m.Pod == removing {
+		if m.Pod == pod {
 			continue
 		}
-		voters++
+		others++
 		if m.Ready {
 			ready++
 		}
 	}
-	return ready, voters/2 + 1
+	return ready, others
 }
 
 // hostMatches reports whether s is host, or starts with host followed by a

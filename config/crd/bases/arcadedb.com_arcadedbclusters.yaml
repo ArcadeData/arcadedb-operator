@@ -390,11 +390,25 @@ spec:
                   currentPod:
                     type: string
                   startedAt:
+                    description: startedAt is when the current step started; the step
+                      times out stepTimeout after it.
                     format: date-time
                     type: string
                   step:
                     type: string
                   targetRevision:
+                    type: string
+                  timedOut:
+                    description: |-
+                      timedOut lists the pods whose step timed out and that the upgrade moved past
+                      (upgradePolicy.pauseOnFailure false). The cluster is Degraded while it is not empty.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  transferTarget:
+                    description: transferTarget is the pod the leadership was last
+                      requested to move to.
                     type: string
                 required:
                 - targetRevision

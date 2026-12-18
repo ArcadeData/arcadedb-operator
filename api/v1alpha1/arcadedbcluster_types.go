@@ -214,10 +214,19 @@ type ScaleDownState struct {
 
 // UpgradeState records the progress of an upgrade so it can resume after a restart.
 type UpgradeState struct {
-	TargetRevision string      `json:"targetRevision"`
-	Step           string      `json:"step,omitempty"`
-	CurrentPod     string      `json:"currentPod,omitempty"`
-	StartedAt      metav1.Time `json:"startedAt,omitzero"`
+	TargetRevision string `json:"targetRevision"`
+	Step           string `json:"step,omitempty"`
+	CurrentPod     string `json:"currentPod,omitempty"`
+	// startedAt is when the current step started; the step times out stepTimeout after it.
+	StartedAt metav1.Time `json:"startedAt,omitzero"`
+	// transferTarget is the pod the leadership was last requested to move to.
+	// +optional
+	TransferTarget string `json:"transferTarget,omitempty"`
+	// timedOut lists the pods whose step timed out and that the upgrade moved past
+	// (upgradePolicy.pauseOnFailure false). The cluster is Degraded while it is not empty.
+	// +listType=set
+	// +optional
+	TimedOut []string `json:"timedOut,omitempty"`
 }
 
 // ArcadeDBClusterStatus defines the observed state of ArcadeDBCluster.

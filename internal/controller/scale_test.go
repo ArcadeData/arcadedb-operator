@@ -216,7 +216,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		c := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: pod(i), Namespace: testNamespace, Labels: resources.Labels(c)},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: "arcadedata/arcadedb:26.12.1"}}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: testImage}}},
 		}
 		Expect(k8sClient.Create(bg, p)).To(Succeed())
 		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
@@ -291,7 +291,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		})).To(Succeed())
 		c := &v1alpha1.ArcadeDBCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-			Spec:       v1alpha1.ArcadeDBClusterSpec{Version: "26.12.1", Replicas: replicas, CredentialsSecret: name + "-root"},
+			Spec:       v1alpha1.ArcadeDBClusterSpec{Version: testVersion, Replicas: replicas, CredentialsSecret: name + "-root"},
 		}
 		if mutate != nil {
 			mutate(c)
