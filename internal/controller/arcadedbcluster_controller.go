@@ -133,7 +133,13 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	obs, err := r.observe(ctx, c, sts, password, credErr)
+	// One client per reconcile, for the observation and every action; nil without credentials.
+	var cl arcade.ArcadeClient
+	if credErr == nil {
+		cl = r.Arcade(rootUser, password)
+	}
+
+	obs, err := r.observe(ctx, c, sts, cl)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -148,18 +154,25 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	default:
 		clearDegraded(c)
 	}
-	if cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded); cond.Status == metav1.ConditionTrue &&
-		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
-		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
+
+	// Scale and upgrade may mark the cluster Degraded again for a reason of their own.
+	scaleDone, err := r.reconcileScale(ctx, c, sts, cl)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	upgradeDone, err := r.reconcileUpgrade(ctx, c, sts, cl)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	scaleDone, err := r.reconcileScale(ctx, c, sts)
-	if err != nil {
-		return ctrl.Result{}, err
+	cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
+	if prevDegraded != nil && prevDegraded.Status == cond.Status {
+		// Cleared and set again within this reconcile is no transition.
+		cond.LastTransitionTime = prevDegraded.LastTransitionTime
 	}
-	upgradeDone, err := r.reconcileUpgrade(ctx, c, sts)
-	if err != nil {
-		return ctrl.Result{}, err
+	if cond.Status == metav1.ConditionTrue &&
+		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
+		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
 	}
 
 	stamp(c)
@@ -267,7 +280,7 @@ func anyUnauthorized(obs []status.Observation) bool {
 
 // observe asks every ordinal 0..replicas-1 of the StatefulSet, in parallel.
 // Pods that exist but are not Ready are still asked.
-func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, password string, credErr error) ([]status.Observation, error) {
+func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, ac arcade.ArcadeClient) ([]status.Observation, error) {
 	selector := resources.SelectorLabels(c)
 	if sts.Spec.Selector != nil && len(sts.Spec.Selector.MatchLabels) > 0 {
 		selector = sts.Spec.Selector.MatchLabels
@@ -281,15 +294,7 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 		byName[p.Name] = p
 	}
 
-	replicas := int32(1)
-	if sts.Spec.Replicas != nil {
-		replicas = *sts.Spec.Replicas
-	}
-	var ac arcade.ArcadeClient
-	if credErr == nil {
-		ac = r.Arcade(rootUser, password)
-	}
-
+	replicas := replicasOf(sts)
 	obs := make([]status.Observation, replicas)
 	var wg sync.WaitGroup
 	for i := range replicas {

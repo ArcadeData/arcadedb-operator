@@ -22,9 +22,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 )
 
 // reconcileUpgrade is filled by Task 7 (leader-aware rolling upgrade).
-func (r *ArcadeDBClusterReconciler) reconcileUpgrade(_ context.Context, _ *v1alpha1.ArcadeDBCluster, _ *appsv1.StatefulSet) (done bool, err error) {
+func (r *ArcadeDBClusterReconciler) reconcileUpgrade(_ context.Context, _ *v1alpha1.ArcadeDBCluster, _ *appsv1.StatefulSet, _ arcade.ArcadeClient) (done bool, err error) {
 	return true, nil
 }

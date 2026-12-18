@@ -140,7 +140,7 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		Expect(*sts.Spec.Replicas).To(Equal(int32(3)))
 		Expect(events()).To(ContainElement(ContainSubstring("Normal Created")))
 
-		By("InitialPeers is set once and never changes; Replicas is never rewritten")
+		By("InitialPeers is set once and never changes; replicas follow spec through the scale state machine")
 		Expect(get().Status.InitialPeers).To(Equal(int32(3)))
 		fresh := get()
 		fresh.Spec.Replicas = 5
@@ -148,7 +148,7 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		reconcileOnce()
 		Expect(get().Status.InitialPeers).To(Equal(int32(3)))
 		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
-		Expect(*sts.Spec.Replicas).To(Equal(int32(3)))
+		Expect(*sts.Spec.Replicas).To(Equal(int32(5)))
 
 		By("disabling the PDB deletes it")
 		fresh = get()

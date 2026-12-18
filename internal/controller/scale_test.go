@@ -1,0 +1,627 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+)
+
+// scaleLog is the ordered record of membership calls and StatefulSet replica changes.
+type scaleLog struct {
+	sync.Mutex
+	entries []string
+}
+
+func (l *scaleLog) add(e string) {
+	l.Lock()
+	l.entries = append(l.entries, e)
+	l.Unlock()
+}
+
+func (l *scaleLog) snapshot() []string {
+	l.Lock()
+	defer l.Unlock()
+	return append([]string(nil), l.entries...)
+}
+
+// recordingClient logs every change of StatefulSet replicas written through it,
+// and can fail the next status writes with a conflict.
+type recordingClient struct {
+	client.Client
+	log       *scaleLog
+	conflicts *int
+}
+
+func (rc recordingClient) logReplicas(ctx context.Context, obj client.Object, write func() error) error {
+	sts, ok := obj.(*appsv1.StatefulSet)
+	if !ok {
+		return write()
+	}
+	before := &appsv1.StatefulSet{}
+	var had *int32
+	if err := rc.Get(ctx, client.ObjectKeyFromObject(sts), before); err == nil {
+		had = before.Spec.Replicas
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	if sts.Spec.Replicas != nil && (had == nil || *had != *sts.Spec.Replicas) {
+		rc.log.add(fmt.Sprintf("replicas:%d", *sts.Spec.Replicas))
+	}
+	return nil
+}
+
+func (rc recordingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	return rc.logReplicas(ctx, obj, func() error { return rc.Client.Update(ctx, obj, opts...) })
+}
+
+func (rc recordingClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	return rc.logReplicas(ctx, obj, func() error { return rc.Client.Patch(ctx, obj, patch, opts...) })
+}
+
+func (rc recordingClient) Status() client.SubResourceWriter {
+	return conflictStatusWriter{SubResourceWriter: rc.Client.Status(), conflicts: rc.conflicts}
+}
+
+type conflictStatusWriter struct {
+	client.SubResourceWriter
+	conflicts *int
+}
+
+func (w conflictStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if *w.conflicts > 0 {
+		*w.conflicts--
+		return apierrors.NewConflict(schema.GroupResource{Group: "arcadedb.com", Resource: "arcadedbclusters"}, obj.GetName(), fmt.Errorf("simulated"))
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+var _ = Describe("ArcadeDBCluster scaling", func() {
+	var (
+		name      string
+		fake      *arcade.Fake
+		rec       *record.FakeRecorder
+		r         *ArcadeDBClusterReconciler
+		key       types.NamespacedName
+		log       *scaleLog
+		conflicts int
+	)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	bg := context.Background()
+
+	pod := func(i int) string { return fmt.Sprintf("%s-%d", name, i) }
+
+	BeforeEach(func() {
+		seq++
+		name = fmt.Sprintf("t6-%d", seq)
+		key = types.NamespacedName{Namespace: testNamespace, Name: name}
+		fake = arcade.NewFake()
+		rec = record.NewFakeRecorder(1000)
+		log = &scaleLog{}
+		conflicts = 0
+		fake.OnCall = func(call string) { log.add(call) }
+		r = &ArcadeDBClusterReconciler{
+			Client:   recordingClient{Client: k8sClient, log: log, conflicts: &conflicts},
+			Scheme:   k8sClient.Scheme(),
+			Recorder: rec,
+			Arcade:   func(_, _ string) arcade.ArcadeClient { return fake },
+			Endpoint: func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Now:      func() time.Time { return now },
+		}
+	})
+
+	get := func() *v1alpha1.ArcadeDBCluster {
+		c := &v1alpha1.ArcadeDBCluster{}
+		Expect(k8sClient.Get(bg, key, c)).To(Succeed())
+		return c
+	}
+	getSts := func() *appsv1.StatefulSet {
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(bg, key, sts)).To(Succeed())
+		return sts
+	}
+	reconcileOnce := func() {
+		_, err := r.Reconcile(bg, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	events := func() []string {
+		var out []string
+		for {
+			select {
+			case e := <-rec.Events:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+	podExists := func(i int) bool {
+		err := k8sClient.Get(bg, types.NamespacedName{Namespace: testNamespace, Name: pod(i)}, &corev1.Pod{})
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		Expect(err).NotTo(HaveOccurred())
+		return true
+	}
+	createPod := func(i int) {
+		c := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: pod(i), Namespace: testNamespace, Labels: resources.Labels(c)},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: "arcadedata/arcadedb:26.12.1"}}},
+		}
+		Expect(k8sClient.Create(bg, p)).To(Succeed())
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+	}
+	deletePod := func(i int) {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod(i), Namespace: testNamespace}}
+		Expect(client.IgnoreNotFound(k8sClient.Delete(bg, p, client.GracePeriodSeconds(0)))).To(Succeed())
+		Eventually(func() bool { return podExists(i) }).Should(BeFalse())
+	}
+	// setMembers makes every listed ordinal a member whose peer ID is its pod
+	// name, led by leader; every member lists every other one as a peer.
+	setMembers := func(leader int, ordinals ...int) {
+		fake.Lock()
+		defer fake.Unlock()
+		peers := make([]arcade.Peer, 0, len(ordinals))
+		for _, i := range ordinals {
+			peers = append(peers, arcade.Peer{ID: pod(i), Address: pod(i) + ".headless:2434"})
+		}
+		fake.Members = map[string]*arcade.Member{}
+		for _, i := range ordinals {
+			fake.Members[pod(i)] = &arcade.Member{PeerID: pod(i), IsLeader: i == leader, LeaderID: pod(leader), Peers: slices.Clone(peers)}
+		}
+	}
+	// moveLeader makes the fake cluster elect a new leader, as a transfer does.
+	moveLeader := func(to string) {
+		fake.Lock()
+		defer fake.Unlock()
+		for ep, m := range fake.Members {
+			m.LeaderID = to
+			m.IsLeader = ep == to
+		}
+	}
+	// dropPeer removes a peer from every member's peer list, as a RemovePeer does.
+	dropPeer := func(id string) {
+		fake.Lock()
+		defer fake.Unlock()
+		delete(fake.Members, id)
+		for _, m := range fake.Members {
+			m.Peers = slices.DeleteFunc(m.Peers, func(p arcade.Peer) bool { return p.ID == id })
+		}
+	}
+	// simulate plays the StatefulSet controller and the Raft group: transfers
+	// move the leader, removes drop the peer, pods above the replica count go away
+	// and missing pods below it are created and join.
+	simulate := func() {
+		fake.OnCall = func(call string) {
+			log.add(call)
+			switch {
+			case strings.HasPrefix(call, "transfer:"):
+				moveLeader(call[strings.Index(call, "->")+2:])
+			case strings.HasPrefix(call, "remove:"):
+				parts := strings.Split(call, ":")
+				dropPeer(parts[2])
+			}
+		}
+	}
+	syncPods := func(maxOrdinal int) {
+		replicas := int(*getSts().Spec.Replicas)
+		for i := 0; i <= maxOrdinal; i++ {
+			if i >= replicas && podExists(i) {
+				deletePod(i)
+			}
+		}
+	}
+
+	// startCluster creates a cluster with the given replicas, its pods and Ready members led by leader.
+	startCluster := func(replicas int32, leader int, mutate func(c *v1alpha1.ArcadeDBCluster)) {
+		Expect(k8sClient.Create(bg, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-root", Namespace: testNamespace},
+			StringData: map[string]string{resources.RootPasswordKey: "pw"},
+		})).To(Succeed())
+		c := &v1alpha1.ArcadeDBCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       v1alpha1.ArcadeDBClusterSpec{Version: "26.12.1", Replicas: replicas, CredentialsSecret: name + "-root"},
+		}
+		if mutate != nil {
+			mutate(c)
+		}
+		Expect(k8sClient.Create(bg, c)).To(Succeed())
+		reconcileOnce()
+		ords := make([]int, 0, replicas)
+		for i := range int(replicas) {
+			createPod(i)
+			ords = append(ords, i)
+		}
+		setMembers(leader, ords...)
+		reconcileOnce()
+		Expect(get().Status.Leader).To(Equal(pod(leader)))
+		Expect(meta.IsStatusConditionTrue(get().Status.Conditions, v1alpha1.ConditionAvailable)).To(BeTrue())
+		events()
+	}
+	setReplicas := func(n int32) {
+		c := get()
+		c.Spec.Replicas = n
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+	}
+	condition := func(t string) *metav1.Condition {
+		return meta.FindStatusCondition(get().Status.Conditions, t)
+	}
+	removes := func(entries []string) int {
+		n := 0
+		for _, e := range entries {
+			if strings.HasPrefix(e, "remove:") {
+				n++
+			}
+		}
+		return n
+	}
+	// drive reconciles until the scale-down is over, playing the cluster in between.
+	drive := func(from, limit int) {
+		simulate()
+		for range limit {
+			reconcileOnce()
+			// Every shrink must have been preceded by the remove of the pod it drops.
+			entries := log.snapshot()
+			Expect(int(*getSts().Spec.Replicas)).To(BeNumerically(">=", from-removes(entries)), "%v", entries)
+			syncPods(from - 1)
+			if get().Status.ScaleDown == nil && int(*getSts().Spec.Replicas) == int(get().Spec.Replicas) {
+				return
+			}
+		}
+		Fail(fmt.Sprintf("scale-down did not finish: %+v %v", get().Status.ScaleDown, log.snapshot()))
+	}
+
+	It("scales up without touching existing pods (TestScaleUpDoesNotTouchExistingPods)", func() {
+		startCluster(3, 0, nil)
+		before := getSts()
+		uids := map[string]types.UID{}
+		for i := range 3 {
+			p := &corev1.Pod{}
+			Expect(k8sClient.Get(bg, types.NamespacedName{Namespace: testNamespace, Name: pod(i)}, p)).To(Succeed())
+			uids[p.Name] = p.UID
+		}
+		upBefore := testutil.ToFloat64(actionsTotal.WithLabelValues("scale_up"))
+
+		setReplicas(5)
+		reconcileOnce()
+
+		after := getSts()
+		Expect(*after.Spec.Replicas).To(Equal(int32(5)))
+		Expect(after.Spec.Template).To(Equal(before.Spec.Template), "the pod template must not change")
+		for i := range 3 {
+			p := &corev1.Pod{}
+			Expect(k8sClient.Get(bg, types.NamespacedName{Namespace: testNamespace, Name: pod(i)}, p)).To(Succeed())
+			Expect(p.UID).To(Equal(uids[p.Name]))
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(events()).To(ContainElement(ContainSubstring("Normal ScaleUp")))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("scale_up")) - upBefore).To(Equal(1.0))
+		prog := condition(v1alpha1.ConditionProgressing)
+		Expect(prog).NotTo(BeNil())
+		Expect(prog.Status).To(Equal(metav1.ConditionTrue))
+		Expect(prog.Reason).To(Equal("ScalingUp"))
+
+		By("Progressing stays True until the new members are Ready")
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+		createPod(3)
+		createPod(4)
+		setMembers(0, 0, 1, 2, 3, 4)
+		reconcileOnce()
+		prog = condition(v1alpha1.ConditionProgressing)
+		Expect(prog.Status).To(Equal(metav1.ConditionFalse))
+		Expect(prog.Reason).To(Equal("AsExpected"))
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+	})
+
+	It("removes the highest ordinal first, moving the leader off it (TestScaleDownOrder)", func() {
+		startCluster(5, 4, nil)
+		counters := map[string]float64{}
+		for _, a := range []string{"transfer_leader", "remove_peer", "shrink_statefulset"} {
+			counters[a] = testutil.ToFloat64(actionsTotal.WithLabelValues(a))
+		}
+
+		setReplicas(3)
+		drive(5, 20)
+
+		Expect(fake.CallsSnapshot()).To(Equal([]string{
+			"transfer:" + pod(4) + "->" + pod(0),
+			"remove:" + pod(0) + ":" + pod(4),
+			"remove:" + pod(0) + ":" + pod(3),
+		}))
+		Expect(log.snapshot()).To(Equal([]string{
+			"transfer:" + pod(4) + "->" + pod(0),
+			"remove:" + pod(0) + ":" + pod(4),
+			"replicas:4",
+			"remove:" + pod(0) + ":" + pod(3),
+			"replicas:3",
+		}))
+		c := get()
+		Expect(c.Status.ScaleDown).To(BeNil())
+		prog := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionProgressing)
+		Expect(prog.Status).To(Equal(metav1.ConditionFalse))
+		Expect(prog.Reason).To(Equal("AsExpected"))
+		ev := strings.Join(events(), "|")
+		for _, reason := range []string{"Normal TransferLeader", "Normal RemovePeer", "Normal ShrinkStatefulSet"} {
+			Expect(ev).To(ContainSubstring(reason))
+		}
+		Expect(ev).NotTo(ContainSubstring("DeletePVC"), "Retain keeps the volumes")
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("transfer_leader")) - counters["transfer_leader"]).To(Equal(1.0))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("remove_peer")) - counters["remove_peer"]).To(Equal(2.0))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("shrink_statefulset")) - counters["shrink_statefulset"]).To(Equal(2.0))
+	})
+
+	It("refuses to go below a majority unless forced (TestScaleDownBelowMajorityRefused)", func() {
+		startCluster(5, 0, nil)
+		setReplicas(2)
+		reconcileOnce()
+		reconcileOnce()
+
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+		c := get()
+		Expect(c.Status.ScaleDown).To(BeNil())
+		deg := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
+		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+		Expect(deg.Reason).To(Equal("BelowMajority"))
+		Expect(deg.Message).To(Equal("refusing to scale from 5 to 2: below a majority of 5 voters"))
+		Expect(strings.Join(events(), "|")).To(ContainSubstring("Warning BelowMajority"))
+
+		By("the annotation lets it proceed")
+		c = get()
+		c.Annotations = map[string]string{"arcadedb.com/force-scale-down": "true"}
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		drive(5, 30)
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+		Expect(fake.CallsSnapshot()).To(Equal([]string{
+			"remove:" + pod(0) + ":" + pod(4),
+			"remove:" + pod(0) + ":" + pod(3),
+			"remove:" + pod(0) + ":" + pod(2),
+		}))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("resumes a scale-down from status after a restart (TestScaleDownResumesAfterRestart)", func() {
+		startCluster(5, 0, nil)
+		setReplicas(3)
+		// The previous operator removed pod-4 from the group and stopped before shrinking.
+		dropPeer(pod(4))
+		c := get()
+		c.Status.ScaleDown = &v1alpha1.ScaleDownState{TargetReplicas: 3, Removing: pod(4), Step: stepShrinkStatefulSet}
+		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+
+		reconcileOnce()
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
+		Expect(fake.CallsSnapshot()).NotTo(ContainElement(ContainSubstring(":" + pod(4))))
+		syncPods(4)
+
+		drive(4, 20)
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(3)}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+	})
+
+	It("never raises replicas when a stale status repeats ShrinkStatefulSet", func() {
+		startCluster(5, 0, nil)
+		setReplicas(3)
+		sts := getSts()
+		three := int32(3)
+		sts.Spec.Replicas = &three
+		Expect(k8sClient.Update(bg, sts)).To(Succeed())
+		deletePod(4)
+		deletePod(3)
+		setMembers(0, 0, 1, 2)
+		c := get()
+		c.Status.ScaleDown = &v1alpha1.ScaleDownState{TargetReplicas: 3, Removing: pod(4), Step: stepShrinkStatefulSet}
+		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+
+		reconcileOnce()
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+	})
+
+	createPVC := func(claim string) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: claim, Namespace: testNamespace},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+			},
+		}
+		Expect(k8sClient.Create(bg, pvc)).To(Succeed())
+	}
+	pvcExists := func(claim string) bool {
+		got := &corev1.PersistentVolumeClaim{}
+		err := k8sClient.Get(bg, types.NamespacedName{Namespace: testNamespace, Name: claim}, got)
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		Expect(err).NotTo(HaveOccurred())
+		// envtest has no PVC protection controller to remove the finalizer, so a deleted claim lingers.
+		return got.DeletionTimestamp.IsZero()
+	}
+
+	It("deletes the volumes only with pvcRetention Delete (TestPVCDeletedOnlyWithDeletePolicy)", func() {
+		size := resource.MustParse("1Gi")
+		startCluster(3, 0, func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.PVCRetention = v1alpha1.PVCDelete
+			c.Spec.Storage.BackupsSize = &size
+		})
+		for _, claim := range []string{"data-" + pod(2), "backups-" + pod(2), "data-" + pod(1)} {
+			createPVC(claim)
+		}
+		before := testutil.ToFloat64(actionsTotal.WithLabelValues("delete_pvc"))
+		setReplicas(2)
+		simulate()
+
+		By("the volumes stay while the pod still exists")
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+		Expect(podExists(2)).To(BeTrue())
+		Expect(pvcExists("data-" + pod(2))).To(BeTrue())
+		Expect(get().Status.ScaleDown).NotTo(BeNil())
+		Expect(get().Status.ScaleDown.Step).To(Equal(stepHandlePVC))
+
+		deletePod(2)
+		reconcileOnce()
+		Expect(pvcExists("data-" + pod(2))).To(BeFalse())
+		Expect(pvcExists("backups-" + pod(2))).To(BeFalse())
+		Expect(pvcExists("data-" + pod(1))).To(BeTrue())
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(strings.Join(events(), "|")).To(ContainSubstring("Normal DeletePVC"))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("delete_pvc")) - before).To(BeNumerically(">=", 1.0))
+
+		By("Retain keeps them")
+		c := get()
+		c.Spec.PVCRetention = v1alpha1.PVCRetain
+		c.Spec.Replicas = 1
+		c.Annotations = map[string]string{"arcadedb.com/force-scale-down": "true"}
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		drive(2, 20)
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(1)))
+		Expect(pvcExists("data-" + pod(1))).To(BeTrue())
+	})
+
+	It("does not remove a peer while the cluster is not Available", func() {
+		startCluster(5, 0, nil)
+		simulate()
+		fake.Lock()
+		for i := 1; i <= 3; i++ {
+			fake.Errors[pod(i)] = fmt.Errorf("refused")
+		}
+		fake.Unlock()
+		setReplicas(4)
+		for range 4 {
+			reconcileOnce()
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+		prog := condition(v1alpha1.ConditionProgressing)
+		Expect(prog.Status).To(Equal(metav1.ConditionTrue))
+		Expect(prog.Reason).To(Equal("WaitingForQuorum"))
+
+		By("it proceeds once the majority is back")
+		fake.Lock()
+		fake.Errors = map[string]error{}
+		fake.Unlock()
+		drive(5, 20)
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(4)}))
+	})
+
+	It("is Degraded PeerUnresolved when the peer id cannot be found", func() {
+		startCluster(3, 0, nil)
+		simulate()
+		fake.Lock()
+		fake.Members[pod(2)].PeerID = ""
+		for _, m := range fake.Members {
+			m.Peers = []arcade.Peer{{ID: "a"}, {ID: "b"}, {ID: "c", Address: "10.0.0.3:2434"}}
+		}
+		fake.Unlock()
+		setReplicas(2)
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+		Expect(deg.Reason).To(Equal("PeerUnresolved"))
+		Expect(deg.Message).To(ContainSubstring(pod(2)))
+
+		By("a peer found on the leader by hostname is removed")
+		fake.Lock()
+		for _, m := range fake.Members {
+			m.Peers = []arcade.Peer{{ID: "a"}, {ID: "b"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}
+		}
+		fake.Unlock()
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":raft-2"}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+	})
+
+	It("repeats a step after a status conflict without harm", func() {
+		startCluster(5, 0, nil)
+		setReplicas(3)
+		simulate()
+		reconcileOnce() // records pod-4 as the one being removed
+		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(4)))
+
+		conflicts = 1
+		reconcileOnce() // removes pod-4 and shrinks, but the status write conflicts
+		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(4)))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
+		syncPods(4)
+
+		conflicts = 1
+		reconcileOnce() // repeats from the recorded step, conflicts again
+		syncPods(4)
+		drive(5, 20)
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		calls := fake.CallsSnapshot()
+		Expect(calls[len(calls)-1]).To(Equal("remove:" + pod(0) + ":" + pod(3)))
+		for _, e := range log.snapshot() {
+			if strings.HasPrefix(e, "replicas:") {
+				Expect(e).To(BeElementOf("replicas:4", "replicas:3"))
+			}
+		}
+		Expect(slices.Index(log.snapshot(), "replicas:4")).To(BeNumerically(">", slices.Index(log.snapshot(), "remove:"+pod(0)+":"+pod(4))))
+	})
+
+	It("ends the scale-down after the current pod when spec.replicas is raised", func() {
+		startCluster(5, 0, nil)
+		setReplicas(3)
+		simulate()
+		reconcileOnce() // records pod-4
+		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(4)))
+		setReplicas(5)
+		reconcileOnce()
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(4)}))
+		Expect(slices.Index(log.snapshot(), "replicas:4")).To(BeNumerically(">", 0))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)), "scale-up takes over")
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("ScalingUp"))
+	})
+})
