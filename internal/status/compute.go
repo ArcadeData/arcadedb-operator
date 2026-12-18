@@ -19,6 +19,7 @@ package status
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -33,6 +34,9 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 )
+
+// ErrPodMissing is the Observation.Err of an ordinal whose pod does not exist.
+var ErrPodMissing = errors.New("pod does not exist")
 
 // Observation is what the reconciler learned about one pod of the StatefulSet.
 type Observation struct {

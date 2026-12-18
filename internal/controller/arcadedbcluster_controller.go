@@ -18,46 +18,389 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	arcadedbv1alpha1 "github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/status"
 )
+
+const (
+	// rootUser is the ArcadeDB user the operator logs in as.
+	rootUser = "root"
+
+	observeTimeout    = 5 * time.Second
+	requeueNotReady   = 15 * time.Second
+	requeueReady      = 60 * time.Second
+	requeueCredential = 30 * time.Second
+
+	reasonCredentialsMissing = "CredentialsMissing"
+	reasonUnauthorized       = "Unauthorized"
+	reasonAsExpected         = "AsExpected"
+)
+
+// errCredentialsMissing is the observation error when the Secret cannot be read, so no member is asked.
+var errCredentialsMissing = errors.New("credentials unavailable")
 
 // ArcadeDBClusterReconciler reconciles a ArcadeDBCluster object
 type ArcadeDBClusterReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
+	// Arcade builds the client that talks to the members.
+	Arcade func(user, password string) arcade.ArcadeClient
+	// Endpoint is the HTTP base URL of the member with the given ordinal.
+	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32) string
+	// Now is the clock; tests fix it.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the ArcadeDBCluster object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile creates and updates the objects of an ArcadeDBCluster, observes
+// its members and reports the result in status.
 func (r *ArcadeDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	res, err := r.reconcile(ctx, req)
+	if err != nil {
+		reconcileErrorsTotal.Inc()
+	}
+	return res, err
+}
 
-	// TODO(user): your logic here
+func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	c := &v1alpha1.ArcadeDBCluster{}
+	if err := r.Get(ctx, req.NamespacedName, c); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !c.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	orig := c.Status.DeepCopy()
 
-	return ctrl.Result{}, nil
+	// The initial peer list is fixed before the StatefulSet is first built and never changes.
+	if c.Status.InitialPeers == 0 {
+		c.Status.InitialPeers = c.Spec.Replicas
+		if err := r.writeStatus(ctx, c); err != nil {
+			return ctrl.Result{}, fmt.Errorf("record initial peers: %w", err)
+		}
+		orig = c.Status.DeepCopy()
+	}
+
+	sts, err := r.applyOwned(ctx, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	password, credErr, err := r.readPassword(ctx, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	obs, err := r.observe(ctx, c, sts, password, credErr)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
+	c.Status = status.Compute(c, obs, r.now())
+	switch {
+	case credErr != nil:
+		setDegraded(c, reasonCredentialsMissing, credErr.Error())
+	case anyUnauthorized(obs):
+		setDegraded(c, reasonUnauthorized, "a member rejected the root password from Secret "+c.Spec.CredentialsSecret)
+	default:
+		clearDegraded(c)
+	}
+	if cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded); cond.Status == metav1.ConditionTrue &&
+		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
+		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
+	}
+
+	scaleDone, err := r.reconcileScale(ctx, c, sts)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	upgradeDone, err := r.reconcileUpgrade(ctx, c, sts)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	stamp(c)
+	if !apiStatusEqual(orig, &c.Status) {
+		if err := r.writeStatus(ctx, c); err != nil {
+			return ctrl.Result{}, fmt.Errorf("write status: %w", err)
+		}
+	}
+
+	after := requeueReady
+	if !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) || !scaleDone || !upgradeDone {
+		after = requeueNotReady
+	}
+	if credErr != nil {
+		after = requeueCredential
+	}
+	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
+	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+func (r *ArcadeDBClusterReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *ArcadeDBClusterReconciler) event(c *v1alpha1.ArcadeDBCluster, eventType, reason, msg string) {
+	if r.Recorder != nil {
+		r.Recorder.Event(c, eventType, reason, msg)
+	}
+}
+
+// setDegraded marks the cluster Degraded. Scale-down and upgrade reuse it.
+func setDegraded(c *v1alpha1.ArcadeDBCluster, reason, msg string) {
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: reason, Message: msg, ObservedGeneration: c.Generation,
+	})
+}
+
+// clearDegraded marks the cluster as not Degraded.
+func clearDegraded(c *v1alpha1.ArcadeDBCluster) {
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionFalse, Reason: reasonAsExpected, Message: "no problem detected", ObservedGeneration: c.Generation,
+	})
+}
+
+// stamp records the generation the status was computed from, on the status and every condition.
+func stamp(c *v1alpha1.ArcadeDBCluster) {
+	c.Status.ObservedGeneration = c.Generation
+	for i := range c.Status.Conditions {
+		c.Status.Conditions[i].ObservedGeneration = c.Generation
+	}
+}
+
+func apiStatusEqual(a, b *v1alpha1.ArcadeDBClusterStatus) bool {
+	return apiequality.Semantic.DeepEqual(a, b)
+}
+
+// writeStatus stores c.Status, retrying on conflict against a fresh copy.
+func (r *ArcadeDBClusterReconciler) writeStatus(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+	desired := c.Status.DeepCopy()
+	key := client.ObjectKeyFromObject(c)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh := &v1alpha1.ArcadeDBCluster{}
+		if err := r.Get(ctx, key, fresh); err != nil {
+			return err
+		}
+		fresh.Status = *desired.DeepCopy()
+		if err := r.Status().Update(ctx, fresh); err != nil {
+			return err
+		}
+		c.ResourceVersion = fresh.ResourceVersion
+		return nil
+	})
+}
+
+// readPassword returns the root password. credErr is set (and password empty)
+// when the Secret or its key is missing; err is for anything else.
+func (r *ArcadeDBClusterReconciler) readPassword(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (password string, credErr, err error) {
+	secret := &corev1.Secret{}
+	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Spec.CredentialsSecret}
+	if err := r.Get(ctx, name, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("credentials Secret %q (key %q) not found", c.Spec.CredentialsSecret, resources.RootPasswordKey), nil
+		}
+		return "", nil, fmt.Errorf("read credentials Secret %q: %w", c.Spec.CredentialsSecret, err)
+	}
+	pw, ok := secret.Data[resources.RootPasswordKey]
+	if !ok || len(pw) == 0 {
+		return "", fmt.Errorf("credentials Secret %q has no key %q", c.Spec.CredentialsSecret, resources.RootPasswordKey), nil
+	}
+	return string(pw), nil, nil
+}
+
+func anyUnauthorized(obs []status.Observation) bool {
+	for _, o := range obs {
+		if errors.Is(o.Err, arcade.ErrUnauthorized) {
+			return true
+		}
+	}
+	return false
+}
+
+// observe asks every ordinal 0..replicas-1 of the StatefulSet, in parallel.
+// Pods that exist but are not Ready are still asked.
+func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, password string, credErr error) ([]status.Observation, error) {
+	selector := resources.SelectorLabels(c)
+	if sts.Spec.Selector != nil && len(sts.Spec.Selector.MatchLabels) > 0 {
+		selector = sts.Spec.Selector.MatchLabels
+	}
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(c.Namespace), client.MatchingLabels(selector)); err != nil {
+		return nil, fmt.Errorf("list pods: %w", err)
+	}
+	byName := make(map[string]corev1.Pod, len(pods.Items))
+	for _, p := range pods.Items {
+		byName[p.Name] = p
+	}
+
+	replicas := int32(1)
+	if sts.Spec.Replicas != nil {
+		replicas = *sts.Spec.Replicas
+	}
+	var ac arcade.ArcadeClient
+	if credErr == nil {
+		ac = r.Arcade(rootUser, password)
+	}
+
+	obs := make([]status.Observation, replicas)
+	var wg sync.WaitGroup
+	for i := range replicas {
+		name := fmt.Sprintf("%s-%d", sts.Name, i)
+		pod, ok := byName[name]
+		if !ok {
+			obs[i] = status.Observation{Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}}, Err: status.ErrPodMissing}
+			continue
+		}
+		obs[i].Pod = pod
+		if ac == nil {
+			obs[i].Err = errCredentialsMissing
+			continue
+		}
+		wg.Go(func() {
+			cctx, cancel := context.WithTimeout(ctx, observeTimeout)
+			defer cancel()
+			m, err := ac.Status(cctx, r.Endpoint(c, i))
+			obs[i].Member, obs[i].Err = m, err
+		})
+	}
+	wg.Wait()
+	return obs, nil
+}
+
+// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet.
+func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (*appsv1.StatefulSet, error) {
+	for _, want := range []*corev1.Service{resources.HeadlessService(c), resources.ClientService(c)} {
+		if err := r.applyService(ctx, c, want); err != nil {
+			return nil, err
+		}
+	}
+
+	desired := resources.StatefulSet(c)
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
+		sts.Labels = desired.Labels
+		if sts.CreationTimestamp.IsZero() {
+			// Replicas is written only here; scaling afterwards belongs to the scale state machine.
+			sts.Spec = desired.Spec
+		} else {
+			sts.Spec.Template = desired.Spec.Template
+			sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
+		}
+		return controllerutil.SetControllerReference(c, sts, r.Scheme)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("apply StatefulSet: %w", err)
+	}
+	if op == controllerutil.OperationResultCreated {
+		actionsTotal.WithLabelValues("create_statefulset").Inc()
+		r.event(c, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created StatefulSet %s with %d replicas", sts.Name, *sts.Spec.Replicas))
+	}
+
+	if err := r.applyPDB(ctx, c); err != nil {
+		return nil, err
+	}
+	return sts, nil
+}
+
+func (r *ArcadeDBClusterReconciler) applyService(ctx context.Context, c *v1alpha1.ArcadeDBCluster, want *corev1.Service) error {
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: want.Name, Namespace: want.Namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		svc.Labels = want.Labels
+		if svc.CreationTimestamp.IsZero() {
+			svc.Spec = want.Spec
+		} else {
+			// ClusterIP and friends are allocated by the API server and immutable.
+			svc.Spec.Selector = want.Spec.Selector
+			svc.Spec.Ports = want.Spec.Ports
+			svc.Spec.PublishNotReadyAddresses = want.Spec.PublishNotReadyAddresses
+		}
+		return controllerutil.SetControllerReference(c, svc, r.Scheme)
+	})
+	if err != nil {
+		return fmt.Errorf("apply Service %s: %w", want.Name, err)
+	}
+	return nil
+}
+
+func (r *ArcadeDBClusterReconciler) applyPDB(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+	want := resources.PDB(c)
+	if want == nil {
+		existing := &policyv1.PodDisruptionBudget{}
+		err := r.Get(ctx, client.ObjectKeyFromObject(c), existing)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get PodDisruptionBudget: %w", err)
+		}
+		if !metav1.IsControlledBy(existing, c) {
+			return nil
+		}
+		if err := r.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("delete PodDisruptionBudget: %w", err)
+		}
+		return nil
+	}
+	pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: want.Name, Namespace: want.Namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, pdb, func() error {
+		pdb.Labels = want.Labels
+		pdb.Spec = want.Spec
+		return controllerutil.SetControllerReference(c, pdb, r.Scheme)
+	})
+	if err != nil {
+		return fmt.Errorf("apply PodDisruptionBudget: %w", err)
+	}
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&arcadedbv1alpha1.ArcadeDBCluster{}).
+		For(&v1alpha1.ArcadeDBCluster{}).
+		Owns(&appsv1.StatefulSet{}).
+		Owns(&corev1.Service{}).
+		Owns(&policyv1.PodDisruptionBudget{}).
 		Named("arcadedbcluster").
 		Complete(r)
 }
