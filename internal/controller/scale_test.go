@@ -114,6 +114,34 @@ func (w conflictStatusWriter) Update(ctx context.Context, obj client.Object, opt
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
 
+// lookupFailer fails every Status call to endpoint after the first one in a
+// reconcile: the observation still sees the leader, the peer lookup does not.
+type lookupFailer struct {
+	*arcade.Fake
+	endpoint string
+	mu       sync.Mutex
+	calls    int
+}
+
+func (l *lookupFailer) Status(ctx context.Context, endpoint string) (*arcade.Member, error) {
+	if endpoint == l.endpoint {
+		l.mu.Lock()
+		l.calls++
+		n := l.calls
+		l.mu.Unlock()
+		if n > 1 {
+			return nil, fmt.Errorf("leader %s: connection refused", endpoint)
+		}
+	}
+	return l.Fake.Status(ctx, endpoint)
+}
+
+func (l *lookupFailer) reset() {
+	l.mu.Lock()
+	l.calls = 0
+	l.mu.Unlock()
+}
+
 var _ = Describe("ArcadeDBCluster scaling", func() {
 	var (
 		name      string
@@ -550,17 +578,23 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(4)}))
 	})
 
+	// failLeaderLookup makes the reconciler's peer lookup on the leader fail; call reset before each reconcile.
+	failLeaderLookup := func(leader int) *lookupFailer {
+		lf := &lookupFailer{Fake: fake, endpoint: pod(leader)}
+		r.Arcade = func(_, _ string) arcade.ArcadeClient { return lf }
+		return lf
+	}
+
 	It("is Degraded PeerUnresolved when the peer id cannot be found", func() {
 		startCluster(3, 0, nil)
 		simulate()
 		fake.Lock()
 		fake.Members[pod(2)].PeerID = ""
-		for _, m := range fake.Members {
-			m.Peers = []arcade.Peer{{ID: "a"}, {ID: "b"}, {ID: "c", Address: "10.0.0.3:2434"}}
-		}
 		fake.Unlock()
+		lf := failLeaderLookup(0)
 		setReplicas(2)
 		for range 3 {
+			lf.reset()
 			reconcileOnce()
 		}
 		Expect(fake.CallsSnapshot()).To(BeEmpty())
@@ -569,8 +603,10 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
 		Expect(deg.Reason).To(Equal("PeerUnresolved"))
 		Expect(deg.Message).To(ContainSubstring(pod(2)))
+		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(2)))
 
 		By("a peer found on the leader by hostname is removed")
+		r.Arcade = func(_, _ string) arcade.ArcadeClient { return fake }
 		fake.Lock()
 		for _, m := range fake.Members {
 			m.Peers = []arcade.Peer{{ID: "a"}, {ID: "b"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}
@@ -579,6 +615,82 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		reconcileOnce()
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":raft-2"}))
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+	})
+
+	// shrunkBeforeRemove records pod-2 as the one being removed, then shrinks the
+	// StatefulSet below it by hand, so status.members no longer carries its peer id.
+	shrunkBeforeRemove := func() {
+		startCluster(3, 0, nil)
+		setReplicas(2)
+		reconcileOnce()
+		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(2)))
+		sts := getSts()
+		two := int32(2)
+		sts.Spec.Replicas = &two
+		Expect(k8sClient.Update(bg, sts)).To(Succeed())
+		deletePod(2)
+	}
+
+	It("removes a peer the leader still lists even when the StatefulSet is already below it", func() {
+		shrunkBeforeRemove()
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
+		Expect(get().Status.ScaleDown).To(BeNil())
+	})
+
+	It("moves on without a call when the leader no longer lists the peer", func() {
+		shrunkBeforeRemove()
+		dropPeer(pod(2))
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+	})
+
+	It("is PeerUnresolved, not removed, when the leader cannot be asked, whatever the replica count", func() {
+		shrunkBeforeRemove()
+		lf := failLeaderLookup(0)
+		for range 2 {
+			lf.reset()
+			reconcileOnce()
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		c := get()
+		Expect(c.Status.ScaleDown).NotTo(BeNil())
+		Expect(c.Status.ScaleDown.Removing).To(Equal(pod(2)))
+		Expect(c.Status.ScaleDown.Step).To(Equal(stepRemovePeer))
+		Expect(meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded).Reason).To(Equal("PeerUnresolved"))
+	})
+
+	It("asks for the leadership transfer again while the leader has not moved", func() {
+		startCluster(5, 4, nil)
+		transfers := 0
+		fake.OnCall = func(call string) {
+			log.add(call)
+			if strings.HasPrefix(call, "transfer:") {
+				transfers++
+				if transfers > 1 { // the first request is lost
+					moveLeader(call[strings.Index(call, "->")+2:])
+				}
+			}
+		}
+		setReplicas(4)
+		reconcileOnce() // records pod-4
+		reconcileOnce() // first transfer, ignored
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(4) + "->" + pod(0)}))
+		prog := condition(v1alpha1.ConditionProgressing)
+		Expect(prog.Reason).To(Equal("WaitingForLeader"))
+		Expect(get().Status.ScaleDown.Step).To(Equal(stepTransferLeader))
+
+		reconcileOnce() // leader still pod-4: asked again, and this time it moves
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(4) + "->" + pod(0), "transfer:" + pod(4) + "->" + pod(0)}))
+		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("WaitingForLeader"))
+
+		reconcileOnce() // pod-0 leads: the step advances
+		Expect(fake.CallsSnapshot()).To(Equal([]string{
+			"transfer:" + pod(4) + "->" + pod(0), "transfer:" + pod(4) + "->" + pod(0), "remove:" + pod(0) + ":" + pod(4),
+		}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
 	})
 
 	It("repeats a step after a status conflict without harm", func() {
