@@ -16,7 +16,13 @@ limitations under the License.
 
 package main
 
-import "testing"
+import (
+	"flag"
+	"testing"
+
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+)
 
 func TestCacheOptionsWatchesEveryNamespaceWhenUnset(t *testing.T) {
 	for _, ns := range []string{"", "  "} {
@@ -40,5 +46,27 @@ func TestCacheOptionsRestrictsToTheWatchedNamespace(t *testing.T) {
 func TestCacheOptionsRejectsAList(t *testing.T) {
 	if _, err := cacheOptions("team-a,team-b"); err == nil {
 		t.Fatal("want an error for a comma-separated list")
+	}
+}
+
+func TestLoggingIsProductionByDefault(t *testing.T) {
+	opts := zapOptions()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	opts.BindFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if opts.Development {
+		t.Fatal("development logging must be opt-in (--zap-devel), not the default")
+	}
+}
+
+func TestManagerHasNoWebhookServer(t *testing.T) {
+	opts := managerOptions(metricsserver.Options{BindAddress: "0"}, ":8081", true, cache.Options{})
+	if opts.WebhookServer != nil {
+		t.Fatal("the operator serves no webhooks: no webhook server must be configured")
+	}
+	if !opts.LeaderElection || opts.HealthProbeBindAddress != ":8081" {
+		t.Fatalf("options not carried: %+v", opts)
 	}
 }
