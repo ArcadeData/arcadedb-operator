@@ -90,7 +90,7 @@ spec:
                     description: maxUnavailable is the number of members that may
                       be voluntarily disrupted at once.
                     format: int32
-                    minimum: 0
+                    minimum: 1
                     type: integer
                 type: object
               pvcRetention:
@@ -227,7 +227,7 @@ spec:
                   pauseOnFailure:
                     default: true
                     description: pauseOnFailure pauses the upgrade when a step fails
-                      instead of continuing.
+                      instead of continuing. Unset means true.
                     type: boolean
                   preUpgradeBackup:
                     description: preUpgradeBackup takes a backup before upgrading.

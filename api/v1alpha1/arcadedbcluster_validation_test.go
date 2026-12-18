@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -172,8 +173,11 @@ func TestDefaults(t *testing.T) {
 	if spec.PodDisruptionBudget.Enabled == nil || !*spec.PodDisruptionBudget.Enabled {
 		t.Errorf("PDB enabled = %v, want true", spec.PodDisruptionBudget.Enabled)
 	}
-	if !spec.UpgradePolicy.PauseOnFailure {
-		t.Error("upgradePolicy.pauseOnFailure = false, want true")
+	if spec.UpgradePolicy.PauseOnFailure == nil || !*spec.UpgradePolicy.PauseOnFailure {
+		t.Errorf("upgradePolicy.pauseOnFailure = %v, want true", spec.UpgradePolicy.PauseOnFailure)
+	}
+	if !spec.UpgradePolicy.ShouldPauseOnFailure() {
+		t.Error("ShouldPauseOnFailure() = false, want true")
 	}
 	if spec.UpgradePolicy.StepTimeout.Duration.String() != "10m0s" {
 		t.Errorf("upgradePolicy.stepTimeout = %s, want 10m0s", spec.UpgradePolicy.StepTimeout.Duration)
@@ -186,6 +190,45 @@ func TestDefaults(t *testing.T) {
 	}
 	if spec.Storage.Size.String() != "10Gi" {
 		t.Errorf("storage.size = %s, want 10Gi", spec.Storage.Size.String())
+	}
+}
+
+func TestRejectsZeroMaxUnavailable(t *testing.T) {
+	u := newCluster(func(spec map[string]any) {
+		spec["podDisruptionBudget"] = map[string]any{"maxUnavailable": int64(0)}
+	})
+	if err := k8sClient.Create(context.Background(), u); err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+}
+
+func TestExplicitFalsePauseOnFailureSurvivesTypedCreate(t *testing.T) {
+	ctx := context.Background()
+	no := false
+	c := &ArcadeDBCluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", GenerateName: "typed-"},
+		Spec: ArcadeDBClusterSpec{
+			Version:           testVersion,
+			Replicas:          3,
+			CredentialsSecret: "arcadedb-root",
+			UpgradePolicy:     UpgradePolicy{PauseOnFailure: &no},
+		},
+	}
+	if err := k8sClient.Create(ctx, c); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got := &ArcadeDBCluster{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(c), got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Spec.UpgradePolicy.ShouldPauseOnFailure() {
+		t.Error("explicit pauseOnFailure=false was turned back into true")
+	}
+}
+
+func TestShouldPauseOnFailureDefaultsToTrue(t *testing.T) {
+	if !(UpgradePolicy{}).ShouldPauseOnFailure() {
+		t.Error("nil pauseOnFailure must mean true")
 	}
 }
 

@@ -120,7 +120,7 @@ type PDBSpec struct {
 	Enabled *bool `json:"enabled,omitempty"`
 
 	// maxUnavailable is the number of members that may be voluntarily disrupted at once.
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=1
 	// +optional
 	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
@@ -168,10 +168,10 @@ type UpgradePolicy struct {
 	// +optional
 	PreUpgradeBackup bool `json:"preUpgradeBackup,omitempty"`
 
-	// pauseOnFailure pauses the upgrade when a step fails instead of continuing.
+	// pauseOnFailure pauses the upgrade when a step fails instead of continuing. Unset means true.
 	// +kubebuilder:default=true
 	// +optional
-	PauseOnFailure bool `json:"pauseOnFailure,omitempty"`
+	PauseOnFailure *bool `json:"pauseOnFailure,omitempty"`
 
 	// maxLag is the largest replication lag, in log entries, a member may have before the next step.
 	// +kubebuilder:validation:Minimum=0
@@ -183,6 +183,11 @@ type UpgradePolicy struct {
 	// +kubebuilder:default="10m"
 	// +optional
 	StepTimeout metav1.Duration `json:"stepTimeout,omitzero"`
+}
+
+// ShouldPauseOnFailure reports whether a failed upgrade step pauses the upgrade (the default).
+func (p UpgradePolicy) ShouldPauseOnFailure() bool {
+	return p.PauseOnFailure == nil || *p.PauseOnFailure
 }
 
 // MemberStatus is the observed state of one cluster member.
