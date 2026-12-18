@@ -34,11 +34,17 @@ type driversClient struct {
 	httpClient     *http.Client
 }
 
+// DefaultHTTPTimeout bounds every call of the default HTTP client. It is longer
+// than the slowest call the controller makes (a leadership transfer waits up to
+// 30s on the server, under a 40s context deadline), so the context deadline of
+// each call, not the client, decides when it gives up.
+const DefaultHTTPTimeout = 45 * time.Second
+
 // NewDriversClient returns an ArcadeClient backed by the generated ArcadeDB
 // drivers client, using HTTP basic auth.
 func NewDriversClient(user, password string, httpClient *http.Client) ArcadeClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = &http.Client{Timeout: DefaultHTTPTimeout}
 	}
 	return &driversClient{user: user, password: password, httpClient: httpClient}
 }
@@ -75,6 +81,8 @@ func statusError(what string, code int, body []byte) error {
 // answer is decoded here rather than through the generated type, which fails
 // on fields the operator never reads (a 26.12.1 leader reports
 // peers[].replicationRttMs as a float where the generated type has an int).
+// Upstream: ArcadeData/arcadedb-drivers: replicationRttMs declared integer, server
+// sends a float (to be filed).
 type clusterStatus struct {
 	LocalPeerID         string   `json:"localPeerId"`
 	IsLeader            bool     `json:"isLeader"`

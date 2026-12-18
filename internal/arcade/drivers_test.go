@@ -288,3 +288,16 @@ func TestStatusRejectsAnswerWithoutIdentity(t *testing.T) {
 		}
 	}
 }
+
+// The default client must outlive the longest call the controller makes (a
+// leadership transfer that waits up to 30s on the server), or the client
+// cuts the call before the server answers.
+func TestDefaultHTTPClientTimeoutOutlivesTransfer(t *testing.T) {
+	d := NewDriversClient("root", "pw", nil).(*driversClient)
+	if d.httpClient.Timeout != DefaultHTTPTimeout {
+		t.Fatalf("default client timeout = %s, want %s", d.httpClient.Timeout, DefaultHTTPTimeout)
+	}
+	if DefaultHTTPTimeout <= 40*time.Second {
+		t.Fatalf("DefaultHTTPTimeout = %s must exceed the 30s transfer and the 40s action deadline", DefaultHTTPTimeout)
+	}
+}
