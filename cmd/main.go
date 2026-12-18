@@ -81,7 +81,9 @@ func zapOptions() zap.Options {
 }
 
 // managerOptions configures the manager. It has no webhook server: the operator serves no webhooks.
-func managerOptions(metrics metricsserver.Options, probeAddr string, leaderElection bool, cacheOpts cache.Options) ctrl.Options {
+func managerOptions(
+	metrics metricsserver.Options, probeAddr string, leaderElection bool, cacheOpts cache.Options,
+) ctrl.Options {
 	return ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metrics,
@@ -179,7 +181,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOptions(metricsServerOptions, probeAddr, enableLeaderElection, cacheOpts))
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(),
+		managerOptions(metricsServerOptions, probeAddr, enableLeaderElection, cacheOpts))
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
 		os.Exit(1)

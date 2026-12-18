@@ -137,7 +137,7 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 // decision to remove a member is never acted on before the status write that
 // carries it, made from the resourceVersion this reconcile read, has succeeded.
 func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, cur, want int32) {
-	if majority := cur/2 + 1; want < majority && c.Annotations[AnnotationForceScaleDown] != "true" {
+	if majority := cur/2 + 1; want < majority && c.Annotations[AnnotationForceScaleDown] != annotationOn {
 		c.Status.ScaleDown = nil
 		setScaleDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")

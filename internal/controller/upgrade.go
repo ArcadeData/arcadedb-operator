@@ -49,6 +49,8 @@ const (
 	// time with a write outage, skipping the majority check. The operator removes it once
 	// the upgrade completes.
 	AnnotationAllowDisruptiveUpgrade = "arcadedb.com/allow-disruptive-upgrade"
+	// annotationOn is the value that turns an annotation on.
+	annotationOn = "true"
 
 	defaultStepTimeout = 10 * time.Minute
 
@@ -69,7 +71,7 @@ var needsThreeMembersMsg = fmt.Sprintf("an upgrade without downtime needs at lea
 // disruptiveTwoMembers reports whether the cluster has two members and the
 // disruptive upgrade annotation allows restarting them without a majority besides each.
 func disruptiveTwoMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
-	return v.replicas == 2 && c.Annotations[AnnotationAllowDisruptiveUpgrade] == "true"
+	return v.replicas == 2 && c.Annotations[AnnotationAllowDisruptiveUpgrade] == annotationOn
 }
 
 // waitsForThreeMembers reports whether a two-member cluster must wait for the disruptive upgrade annotation.
@@ -165,7 +167,7 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	}
 	if r.stepTimedOut(c, u) {
 		if c.Spec.UpgradePolicy.ShouldPauseOnFailure() {
-			if c.Annotations[AnnotationResumeUpgrade] != "true" {
+			if c.Annotations[AnnotationResumeUpgrade] != annotationOn {
 				r.pause(c, u)
 				return false, false, nil
 			}

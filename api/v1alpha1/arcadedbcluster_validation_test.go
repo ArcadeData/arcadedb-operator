@@ -272,6 +272,12 @@ func TestRejectsTLSInPhase1(t *testing.T) {
 	}
 }
 
+const (
+	fastClass      = "fast"
+	backupsSize    = "5Gi"
+	clusterNameKey = "clusterName"
+)
+
 // updateSpec creates a cluster from create, then applies change to its stored spec and updates it.
 func updateSpec(t *testing.T, create, change func(spec map[string]any)) error {
 	t.Helper()
@@ -307,18 +313,18 @@ func TestStorageIsImmutable(t *testing.T) {
 		},
 		"storageClassName set": {
 			create: nil,
-			change: func(spec map[string]any) { spec["storage"].(map[string]any)["storageClassName"] = "fast" },
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["storageClassName"] = fastClass },
 		},
 		"storageClassName changed": {
 			create: func(spec map[string]any) { spec["storage"] = map[string]any{"storageClassName": "slow"} },
-			change: func(spec map[string]any) { spec["storage"].(map[string]any)["storageClassName"] = "fast" },
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["storageClassName"] = fastClass },
 		},
 		"backupsSize added": {
 			create: nil,
-			change: func(spec map[string]any) { spec["storage"].(map[string]any)["backupsSize"] = "5Gi" },
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["backupsSize"] = backupsSize },
 		},
 		"backupsSize removed": {
-			create: func(spec map[string]any) { spec["storage"] = map[string]any{"backupsSize": "5Gi"} },
+			create: func(spec map[string]any) { spec["storage"] = map[string]any{"backupsSize": backupsSize} },
 			change: func(spec map[string]any) { delete(spec["storage"].(map[string]any), "backupsSize") },
 		},
 	}
@@ -332,15 +338,15 @@ func TestClusterNameIsImmutable(t *testing.T) {
 	cases := map[string]struct{ create, change func(spec map[string]any) }{
 		"set later": {
 			create: nil,
-			change: func(spec map[string]any) { spec["ha"].(map[string]any)["clusterName"] = "other" },
+			change: func(spec map[string]any) { spec["ha"].(map[string]any)[clusterNameKey] = "other" },
 		},
 		"changed": {
-			create: func(spec map[string]any) { spec["ha"] = map[string]any{"clusterName": "one"} },
-			change: func(spec map[string]any) { spec["ha"].(map[string]any)["clusterName"] = "two" },
+			create: func(spec map[string]any) { spec["ha"] = map[string]any{clusterNameKey: "one"} },
+			change: func(spec map[string]any) { spec["ha"].(map[string]any)[clusterNameKey] = "two" },
 		},
 		"removed": {
-			create: func(spec map[string]any) { spec["ha"] = map[string]any{"clusterName": "one"} },
-			change: func(spec map[string]any) { delete(spec["ha"].(map[string]any), "clusterName") },
+			create: func(spec map[string]any) { spec["ha"] = map[string]any{clusterNameKey: "one"} },
+			change: func(spec map[string]any) { delete(spec["ha"].(map[string]any), clusterNameKey) },
 		},
 	}
 	for name, tc := range cases {
@@ -352,8 +358,8 @@ func TestClusterNameIsImmutable(t *testing.T) {
 func TestImmutableFieldsAreFreeAtCreationAndOtherFieldsStayMutable(t *testing.T) {
 	err := updateSpec(t,
 		func(spec map[string]any) {
-			spec["storage"] = map[string]any{"size": "20Gi", "storageClassName": "fast", "backupsSize": "5Gi"}
-			spec["ha"] = map[string]any{"clusterName": "c1"}
+			spec["storage"] = map[string]any{"size": "20Gi", "storageClassName": fastClass, "backupsSize": backupsSize}
+			spec["ha"] = map[string]any{clusterNameKey: "c1"}
 		},
 		func(spec map[string]any) {
 			spec["replicas"] = int64(5)

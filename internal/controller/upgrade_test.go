@@ -415,7 +415,7 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 
 		By("the resume annotation lets it continue")
 		c := get()
-		c.Annotations = resumeAnnotation("true")
+		c.Annotations = resumeAnnotation(annotationOn)
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		reconcileOnce()
 		Expect(get().Annotations).NotTo(HaveKey(resumeKey))
@@ -652,12 +652,12 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 		setUpdateRevision("rev-2")
 		By("an annotation set while nothing is paused is left alone")
 		c := get()
-		c.Annotations = resumeAnnotation("true")
+		c.Annotations = resumeAnnotation(annotationOn)
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		reconcileOnce()
 		reconcileOnce()
 		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
-		Expect(get().Annotations).To(HaveKeyWithValue(resumeKey, "true"))
+		Expect(get().Annotations).To(HaveKeyWithValue(resumeKey, annotationOn))
 		c = get()
 		delete(c.Annotations, resumeKey)
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
@@ -675,13 +675,13 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 		Expect(get().Annotations).To(HaveKey(resumeKey))
 
 		c = get()
-		c.Annotations = resumeAnnotation("true")
+		c.Annotations = resumeAnnotation(annotationOn)
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		conflicts = 1
 		res, err := r.Reconcile(bg, reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.RequeueAfter).To(Equal(requeueConflict))
-		Expect(get().Annotations).To(HaveKeyWithValue(resumeKey, "true"), "the resume is not consumed by a write that failed")
+		Expect(get().Annotations).To(HaveKeyWithValue(resumeKey, annotationOn), "the resume is not consumed by a write that failed")
 		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
 
 		reconcileOnce()
@@ -774,7 +774,7 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 
 		By("with the annotation: the follower, then the leader after a transfer, without the majority check")
 		c := get()
-		c.Annotations = map[string]string{allowKey: "true"}
+		c.Annotations = map[string]string{allowKey: annotationOn}
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		drive(30)
 		Expect(log.snapshot()).To(Equal([]string{
@@ -788,7 +788,7 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 	})
 
 	It("keeps the majority check on three members even with the disruptive annotation", func() {
-		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: "true"} })
+		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: annotationOn} })
 		setUpdateRevision("rev-2")
 		reconcileOnce()
 		fake.Lock()

@@ -157,7 +157,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 
 	pod := func(i int) string { return fmt.Sprintf("%s-%d", name, i) }
 	// forceScaleDown spells the annotation out, so a renamed constant fails here.
-	forceScaleDown := func() map[string]string { return map[string]string{"arcadedb.com/force-scale-down": "true"} }
+	forceScaleDown := func() map[string]string { return map[string]string{"arcadedb.com/force-scale-down": annotationOn} }
 
 	BeforeEach(func() {
 		seq++
@@ -881,7 +881,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		simulate()
 		reconcileOnce() // records pod-2
 		Expect(get().Status.ScaleDown).NotTo(BeNil())
-		Expect(get().Annotations).To(HaveKeyWithValue("arcadedb.com/force-scale-down", "true"), "kept while the scale-down runs")
+		Expect(get().Annotations).To(HaveKeyWithValue("arcadedb.com/force-scale-down", annotationOn), "kept while the scale-down runs")
 
 		By("a status conflict on the reconcile that finishes keeps it for the retry")
 		for range 10 {
