@@ -206,3 +206,46 @@ func TestOddPodNamesSortByName(t *testing.T) {
 	}
 	g.Expect(names).To(Equal([]string{"c-3", "", "alpha", "zeta"}))
 }
+
+func denied(ordinal int, err error) Observation {
+	return Observation{Pod: pod(ordinal, "arcadedata/arcadedb:26.12.1", true), Err: err}
+}
+
+// When the operator's own access keeps it from asking any member, nothing is
+// known about the quorum: Unknown, not a QuorumLost alarm.
+func TestCannotObserveIsUnknownNotQuorumLost(t *testing.T) {
+	unauthorized := fmt.Errorf("login: %w", arcade.ErrUnauthorized)
+	noCreds := fmt.Errorf("secret: %w", ErrCredentialsUnavailable)
+	cases := map[string][]Observation{
+		"credentials missing":           {denied(0, noCreds), denied(1, noCreds), denied(2, noCreds)},
+		"unauthorized":                  {denied(0, unauthorized), denied(1, unauthorized), denied(2, unauthorized)},
+		"unauthorized and missing pods": {denied(0, unauthorized), {Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "c-1"}}, Err: ErrPodMissing}},
+		"unauthorized and unreachable":  {denied(0, unauthorized), failing(1)},
+	}
+	for name, o := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			st := Compute(&v1alpha1.ArcadeDBCluster{}, o, now)
+			g.Expect(st.Phase).To(Equal("Unknown"))
+			for _, ty := range []string{v1alpha1.ConditionAvailable, v1alpha1.ConditionQuorumLost} {
+				c := cond(st, ty)
+				g.Expect(c).NotTo(BeNil())
+				g.Expect(c.Status).To(Equal(metav1.ConditionUnknown), ty)
+				g.Expect(c.Reason).To(Equal("CannotObserve"), ty)
+			}
+		})
+	}
+
+	t.Run("a member that answers is observed", func(t *testing.T) {
+		g := NewWithT(t)
+		st := Compute(&v1alpha1.ArcadeDBCluster{}, []Observation{obs(0, true, "peer-0", 100), denied(1, unauthorized), denied(2, unauthorized)}, now)
+		g.Expect(st.Phase).To(Equal(phaseQuorum))
+		g.Expect(cond(st, v1alpha1.ConditionQuorumLost).Status).To(Equal(metav1.ConditionTrue))
+	})
+	t.Run("plain failures are still QuorumLost", func(t *testing.T) {
+		g := NewWithT(t)
+		st := Compute(&v1alpha1.ArcadeDBCluster{}, []Observation{failing(0), failing(1), failing(2)}, now)
+		g.Expect(st.Phase).To(Equal(phaseQuorum))
+		g.Expect(cond(st, v1alpha1.ConditionQuorumLost).Status).To(Equal(metav1.ConditionTrue))
+	})
+}

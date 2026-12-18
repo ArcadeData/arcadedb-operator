@@ -127,6 +127,18 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		}
 	}
 
+	// expectCannotObserve checks that the quorum is reported Unknown, not lost.
+	expectCannotObserve := func() {
+		c := get()
+		Expect(c.Status.Phase).To(Equal("Unknown"))
+		for _, t := range []string{v1alpha1.ConditionAvailable, v1alpha1.ConditionQuorumLost} {
+			cond := meta.FindStatusCondition(c.Status.Conditions, t)
+			Expect(cond).NotTo(BeNil(), t)
+			Expect(cond.Status).To(Equal(metav1.ConditionUnknown), t)
+			Expect(cond.Reason).To(Equal("CannotObserve"), t)
+		}
+	}
+
 	It("creates the owned objects with owner references (TestCreatesOwnedObjects)", func() {
 		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
 		c := createCluster(3)
@@ -219,6 +231,11 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		Expect(res.RequeueAfter).To(Equal(30 * time.Second))
 		Expect(k8sClient.Get(context.Background(), key, &appsv1.StatefulSet{})).To(Succeed(), "owned objects are still created")
 		Expect(strings.Join(events(), "|")).To(ContainSubstring("Warning CredentialsMissing"))
+
+		By("a member the operator cannot ask is not a lost quorum")
+		createPod(0, true)
+		reconcileOnce()
+		expectCannotObserve()
 	})
 
 	It("is Degraded when the Secret lacks the key", func() {
@@ -243,6 +260,7 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(cond.Reason).To(Equal("Unauthorized"))
 		Expect(strings.Join(events(), "|")).To(ContainSubstring("Warning Unauthorized"))
+		expectCannotObserve()
 	})
 
 	It("clears Degraded once the Secret appears", func() {

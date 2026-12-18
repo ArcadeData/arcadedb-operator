@@ -38,6 +38,10 @@ import (
 // ErrPodMissing is the Observation.Err of an ordinal whose pod does not exist.
 var ErrPodMissing = errors.New("pod does not exist")
 
+// ErrCredentialsUnavailable is the Observation.Err of a pod that was not asked
+// because the operator has no credentials to ask it with.
+var ErrCredentialsUnavailable = errors.New("credentials unavailable")
+
 // Observation is what the reconciler learned about one pod of the StatefulSet.
 type Observation struct {
 	Pod    corev1.Pod
@@ -64,8 +68,12 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		Conditions:         append([]metav1.Condition(nil), c.Status.Conditions...),
 	}
 
-	ready := 0
+	ready, answered, denied := 0, 0, false
 	for _, o := range sorted {
+		if o.answered() {
+			answered++
+		}
+		denied = denied || accessDenied(o.Err)
 		m := v1alpha1.MemberStatus{Pod: o.Pod.Name, Version: podVersion(o.Pod)}
 		if o.answered() {
 			m.PeerID = o.Member.PeerID
@@ -90,6 +98,13 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		available = metav1.Condition{Status: metav1.ConditionFalse, Reason: "NoMembers", Message: "no members exist yet"}
 		quorumLost = metav1.Condition{Status: metav1.ConditionFalse, Reason: "NoMembers", Message: "no members exist yet"}
 		st.Phase = "Pending"
+	case answered == 0 && denied:
+		// The operator's own access (no credentials, a rejected password) kept it
+		// from asking: nothing is known about the quorum, so no QuorumLost alarm.
+		msg := "no member could be observed: the operator cannot log in (see the Degraded condition)"
+		available = metav1.Condition{Status: metav1.ConditionUnknown, Reason: "CannotObserve", Message: msg}
+		quorumLost = metav1.Condition{Status: metav1.ConditionUnknown, Reason: "CannotObserve", Message: msg}
+		st.Phase = "Unknown"
 	case st.Leader == "":
 		msg := fmt.Sprintf("no leader known; %d of %d members ready", ready, total)
 		available = metav1.Condition{Status: metav1.ConditionFalse, Reason: "NoLeader", Message: msg}
@@ -112,6 +127,11 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 	meta.SetStatusCondition(&st.Conditions, available)
 	meta.SetStatusCondition(&st.Conditions, quorumLost)
 	return st
+}
+
+// accessDenied reports whether err comes from the operator's own access rather than from the member.
+func accessDenied(err error) bool {
+	return errors.Is(err, ErrCredentialsUnavailable) || errors.Is(err, arcade.ErrUnauthorized)
 }
 
 // healthy reports whether the pod is Ready and its ArcadeDB answered.

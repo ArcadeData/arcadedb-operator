@@ -61,9 +61,6 @@ const (
 	reasonAsExpected         = "AsExpected"
 )
 
-// errCredentialsMissing is the observation error when the Secret cannot be read, so no member is asked.
-var errCredentialsMissing = errors.New("credentials unavailable")
-
 // ArcadeDBClusterReconciler reconciles a ArcadeDBCluster object
 type ArcadeDBClusterReconciler struct {
 	client.Client
@@ -360,7 +357,7 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 		}
 		obs[i].Pod = pod
 		if ac == nil {
-			obs[i].Err = errCredentialsMissing
+			obs[i].Err = status.ErrCredentialsUnavailable
 			continue
 		}
 		wg.Go(func() {
