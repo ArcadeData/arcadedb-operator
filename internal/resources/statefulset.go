@@ -30,6 +30,9 @@ import (
 )
 
 const (
+	// ContainerName is the name of the ArcadeDB container in the pod template.
+	ContainerName = "arcadedb"
+
 	credentialsDir = "/etc/arcadedb/secrets"
 	dataDir        = "/home/arcadedb/data"
 	backupsDir     = "/home/arcadedb/backups"
@@ -148,7 +151,7 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 					TerminationGracePeriodSeconds: &grace,
 					TopologySpreadConstraints:     spreads,
 					Containers: []corev1.Container{{
-						Name:    "arcadedb",
+						Name:    ContainerName,
 						Image:   c.EffectiveImage(),
 						Command: serverArgs(c),
 						Ports: []corev1.ContainerPort{
