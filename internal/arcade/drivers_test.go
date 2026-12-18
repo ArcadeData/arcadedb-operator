@@ -237,12 +237,13 @@ func TestTransferOmitsTimeoutWhenZero(t *testing.T) {
 }
 
 func TestFakeStatusReturnsDeepCopy(t *testing.T) {
+	const mutated = "mut"
 	f := NewFake()
 	f.Members["a"] = &Member{Capabilities: []string{"c"}, Peers: []Peer{{ID: "p", Capabilities: []string{"x"}}}}
 	m, _ := f.Status(context.Background(), "a")
-	m.Capabilities[0] = "mut"
-	m.Peers[0].ID = "mut"
-	m.Peers[0].Capabilities[0] = "mut"
+	m.Capabilities[0] = mutated
+	m.Peers[0].ID = mutated
+	m.Peers[0].Capabilities[0] = mutated
 	o := f.Members["a"]
 	if o.Capabilities[0] != "c" || o.Peers[0].ID != "p" || o.Peers[0].Capabilities[0] != "x" {
 		t.Errorf("fake mutated: %+v", o)
