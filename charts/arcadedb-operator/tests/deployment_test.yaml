@@ -69,3 +69,11 @@ tests:
       - notMatchRegex:
           path: raw
           pattern: WARNING
+  - it: points to the user documentation
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: https://github.com/ArcadeData/arcadedb-operator#readme
+      - matchRegex:
+          path: raw
+          pattern: "helm upgrade does not update the CRDs"
