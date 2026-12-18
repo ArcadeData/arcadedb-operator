@@ -1,0 +1,58 @@
+suite: leader election RBAC
+templates:
+  - templates/leader-election-rbac.yaml
+release:
+  namespace: operators
+tests:
+  - it: lives in the release namespace in cluster mode
+    asserts:
+      - isKind:
+          of: Role
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: operators
+        documentIndex: 0
+      - isKind:
+          of: RoleBinding
+        documentIndex: 1
+  - it: lives in the release namespace in namespace mode too
+    set:
+      watchNamespace: team-a
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: operators
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: operators
+        documentIndex: 1
+  - it: grants the lease rule
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [coordination.k8s.io]
+            resources: [leases]
+            verbs: [get, list, watch, create, update, patch]
+        documentIndex: 0
+  - it: grants no configmaps and no delete
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
+            verbs: [get, list, watch, create, update, patch, delete]
+        documentIndex: 0
+      - lengthEqual:
+          path: rules
+          count: 2
+        documentIndex: 0
+  - it: is absent when leader election is off
+    set:
+      leaderElection.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

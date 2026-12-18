@@ -1,0 +1,868 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+)
+
+// deleteRecorder logs every pod the reconciler deletes, and notes a delete of
+// the pod the fake cluster reports as leader at that moment.
+type deleteRecorder struct {
+	recordingClient
+	leaderOf func() string
+	violated *[]string
+}
+
+func (d deleteRecorder) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*corev1.Pod); ok && d.leaderOf() == obj.GetName() {
+		*d.violated = append(*d.violated, obj.GetName())
+	}
+	if err := d.recordingClient.Delete(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*corev1.Pod); ok {
+		d.log.add("delete:" + obj.GetName())
+	}
+	return nil
+}
+
+var _ = Describe("ArcadeDBCluster upgrade", func() {
+	var (
+		name      string
+		fake      *arcade.Fake
+		rec       *record.FakeRecorder
+		r         *ArcadeDBClusterReconciler
+		key       types.NamespacedName
+		log       *scaleLog
+		conflicts int
+		violated  []string
+		now       time.Time
+	)
+	bg := context.Background()
+	start := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	pod := func(i int) string { return fmt.Sprintf("%s-%d", name, i) }
+	// resumeKey spells the annotation out, so a renamed constant fails here.
+	const resumeKey = "arcadedb.com/resume-upgrade"
+	resumeAnnotation := func(v string) map[string]string { return map[string]string{resumeKey: v} }
+	const revLabel = "controller-revision-hash"
+
+	// fakeLeader is the pod the fake cluster says leads.
+	fakeLeader := func() string {
+		fake.Lock()
+		defer fake.Unlock()
+		for ep, m := range fake.Members {
+			if m.IsLeader {
+				return ep
+			}
+		}
+		return ""
+	}
+
+	BeforeEach(func() {
+		seq++
+		name = fmt.Sprintf("t7-%d", seq)
+		key = types.NamespacedName{Namespace: testNamespace, Name: name}
+		fake = arcade.NewFake()
+		rec = record.NewFakeRecorder(1000)
+		log = &scaleLog{}
+		conflicts = 0
+		violated = nil
+		now = start
+		r = &ArcadeDBClusterReconciler{
+			Client:    deleteRecorder{recordingClient: recordingClient{Client: k8sClient, log: log, conflicts: &conflicts}, leaderOf: fakeLeader, violated: &violated},
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Recorder:  rec,
+			Arcade:    func(_, _ string) arcade.ArcadeClient { return fake },
+			Endpoint:  func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Now:       func() time.Time { return now },
+		}
+	})
+
+	get := func() *v1alpha1.ArcadeDBCluster {
+		c := &v1alpha1.ArcadeDBCluster{}
+		Expect(k8sClient.Get(bg, key, c)).To(Succeed())
+		return c
+	}
+	getSts := func() *appsv1.StatefulSet {
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(bg, key, sts)).To(Succeed())
+		return sts
+	}
+	getPod := func(i int) *corev1.Pod {
+		p := &corev1.Pod{}
+		err := k8sClient.Get(bg, types.NamespacedName{Namespace: testNamespace, Name: pod(i)}, p)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		Expect(err).NotTo(HaveOccurred())
+		return p
+	}
+	reconcileOnce := func() {
+		_, err := r.Reconcile(bg, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	events := func() []string {
+		var out []string
+		for {
+			select {
+			case e := <-rec.Events:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+	condition := func(t string) *metav1.Condition {
+		return meta.FindStatusCondition(get().Status.Conditions, t)
+	}
+	setPodReady := func(p *corev1.Pod, ready bool) {
+		s := corev1.ConditionFalse
+		if ready {
+			s = corev1.ConditionTrue
+		}
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: s}}
+		Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+	}
+	// createPod creates the pod of ordinal i on revision rev, as the StatefulSet controller would.
+	createPod := func(i int, rev string, ready bool) {
+		c := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		labels := maps.Clone(resources.Labels(c))
+		labels[revLabel] = rev
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: pod(i), Namespace: testNamespace, Labels: labels},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: testImage}}},
+		}
+		Expect(k8sClient.Create(bg, p)).To(Succeed())
+		setPodReady(p, ready)
+	}
+	deletePod := func(i int) {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod(i), Namespace: testNamespace}}
+		Expect(client.IgnoreNotFound(k8sClient.Delete(bg, p, client.GracePeriodSeconds(0)))).To(Succeed())
+		Eventually(func() *corev1.Pod { return getPod(i) }).Should(BeNil())
+	}
+	setMembers := func(leader int, ordinals ...int) {
+		fake.Lock()
+		defer fake.Unlock()
+		fake.Members = map[string]*arcade.Member{}
+		for _, i := range ordinals {
+			fake.Members[pod(i)] = &arcade.Member{PeerID: pod(i), IsLeader: i == leader, LeaderID: pod(leader), Capabilities: []string{"raft"}}
+		}
+	}
+	moveLeader := func(to string) {
+		fake.Lock()
+		defer fake.Unlock()
+		for ep, m := range fake.Members {
+			m.LeaderID = to
+			m.IsLeader = ep == to
+		}
+	}
+	setLag := func(i int, lag int64) {
+		fake.Lock()
+		defer fake.Unlock()
+		m := fake.Members[pod(i)]
+		m.AppliedIndex, m.LeaderCommitIndex = 100, 100+lag
+	}
+	// simulate plays the Raft group: a transfer moves the leader to its target.
+	simulate := func() {
+		fake.OnCall = func(call string) {
+			log.add(call)
+			if strings.HasPrefix(call, "transfer:") {
+				moveLeader(call[strings.Index(call, "->")+2:])
+			}
+		}
+	}
+	// setStsStatus plays the StatefulSet controller: rev is the update revision,
+	// observed whether the controller has seen the current generation.
+	setStsStatus := func(rev string, observed bool) {
+		sts := getSts()
+		sts.Status.UpdateRevision = rev
+		sts.Status.Replicas = *sts.Spec.Replicas
+		sts.Status.ObservedGeneration = sts.Generation
+		if !observed {
+			sts.Status.ObservedGeneration = sts.Generation - 1
+		}
+		Expect(k8sClient.Status().Update(bg, sts)).To(Succeed())
+	}
+	setUpdateRevision := func(rev string) { setStsStatus(rev, true) }
+	// stepSamples is the number of upgrade_step_seconds observations for step.
+	stepSamples := func(step string) uint64 {
+		m := &dto.Metric{}
+		Expect(upgradeStepSeconds.WithLabelValues(step).(prometheus.Metric).Write(m)).To(Succeed())
+		return m.GetHistogram().GetSampleCount()
+	}
+	// restartMissing recreates every missing pod below the replica count on the
+	// StatefulSet's update revision, Ready, as the StatefulSet controller and kubelet would.
+	restartMissing := func() {
+		sts := getSts()
+		for i := range int(*sts.Spec.Replicas) {
+			if getPod(i) == nil {
+				createPod(i, sts.Status.UpdateRevision, true)
+			}
+		}
+	}
+	startCluster := func(replicas int32, leader int, mutate func(c *v1alpha1.ArcadeDBCluster)) {
+		Expect(k8sClient.Create(bg, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-root", Namespace: testNamespace},
+			StringData: map[string]string{resources.RootPasswordKey: "pw"},
+		})).To(Succeed())
+		c := &v1alpha1.ArcadeDBCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec:       v1alpha1.ArcadeDBClusterSpec{Version: testVersion, Replicas: replicas, CredentialsSecret: name + "-root"},
+		}
+		if mutate != nil {
+			mutate(c)
+		}
+		Expect(k8sClient.Create(bg, c)).To(Succeed())
+		reconcileOnce()
+		setUpdateRevision("rev-1")
+		ords := make([]int, 0, replicas)
+		for i := range int(replicas) {
+			createPod(i, "rev-1", true)
+			ords = append(ords, i)
+		}
+		setMembers(leader, ords...)
+		simulate()
+		reconcileOnce()
+		Expect(get().Status.Leader).To(Equal(pod(leader)))
+		Expect(meta.IsStatusConditionTrue(get().Status.Conditions, v1alpha1.ConditionAvailable)).To(BeTrue())
+		Expect(get().Status.Upgrade).To(BeNil())
+		events()
+	}
+	deletes := func() []string {
+		var out []string
+		for _, e := range log.snapshot() {
+			if strings.HasPrefix(e, "delete:") {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	// allAt reports whether every pod below the replica count exists on rev.
+	allAt := func(rev string) bool {
+		for i := range int(*getSts().Spec.Replicas) {
+			p := getPod(i)
+			if p == nil || p.Labels[revLabel] != rev {
+				return false
+			}
+		}
+		return true
+	}
+	// drive reconciles until the upgrade to the current update revision is over, restarting deleted pods in between.
+	drive := func(limit int) {
+		for range limit {
+			reconcileOnce()
+			restartMissing()
+			if get().Status.Upgrade == nil && allAt(getSts().Status.UpdateRevision) {
+				return
+			}
+		}
+		Fail(fmt.Sprintf("upgrade did not finish: %+v %v", get().Status.Upgrade, log.snapshot()))
+	}
+
+	It("upgrades the followers highest ordinal first and the leader last, with one leader change (TestUpgradeOneLeaderChange)", func() {
+		startCluster(3, 1, nil)
+		transfers := testutil.ToFloat64(actionsTotal.WithLabelValues("transfer_leader"))
+		upgrades := testutil.ToFloat64(actionsTotal.WithLabelValues("upgrade_pod"))
+		waitSamples, transferSamples := stepSamples(stepWaitReady), stepSamples(stepTransferLeader)
+
+		setUpdateRevision("rev-2")
+		drive(30)
+
+		Expect(log.snapshot()).To(Equal([]string{
+			"delete:" + pod(2),
+			"delete:" + pod(0),
+			"transfer:" + pod(1) + "->" + pod(0),
+			"delete:" + pod(1),
+		}))
+		Expect(fake.CallsSnapshot()).To(HaveLen(1))
+		Expect(violated).To(BeEmpty(), "never delete the pod that leads")
+		c := get()
+		Expect(c.Status.Upgrade).To(BeNil())
+		Expect(c.Status.Leader).To(Equal(pod(0)))
+		up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
+		Expect(up).NotTo(BeNil())
+		Expect(up.Status).To(Equal(metav1.ConditionFalse))
+		Expect(up.Reason).To(Equal("AsExpected"))
+		ev := strings.Join(events(), "|")
+		for _, reason := range []string{"Normal UpgradeStarted", "Normal UpgradePod", "Normal TransferLeader", "Normal UpgradeComplete"} {
+			Expect(ev).To(ContainSubstring(reason))
+		}
+		Expect(strings.Count(ev, "Normal TransferLeader")).To(Equal(1))
+		Expect(strings.Count(ev, "Normal UpgradePod")).To(Equal(3))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("transfer_leader")) - transfers).To(Equal(1.0))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("upgrade_pod")) - upgrades).To(Equal(3.0))
+		Expect(stepSamples(stepWaitReady) - waitSamples).To(Equal(uint64(3)))
+		Expect(stepSamples(stepTransferLeader) - transferSamples).To(Equal(uint64(1)))
+	})
+
+	It("never deletes a follower the election made leader (TestLeaderMovedByElectionIsNeverDeleted)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce() // records the start
+		Expect(get().Status.Upgrade).NotTo(BeNil())
+		Expect(deletes()).To(BeEmpty())
+
+		By("pod-2, next in line, wins an election before its deletion")
+		moveLeader(pod(2))
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(1)}))
+		Expect(getPod(2)).NotTo(BeNil())
+
+		drive(30)
+		Expect(violated).To(BeEmpty())
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(1), "delete:" + pod(0), "delete:" + pod(2)}))
+		Expect(fake.CallsSnapshot()).To(HaveLen(1))
+	})
+
+	It("waits for the upgraded member to catch up before the next deletion (TestWaitsForCatchUp)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		restartMissing()
+		setLag(2, 50)
+
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		u := get().Status.Upgrade
+		Expect(u.Step).To(Equal(stepWaitReady))
+		Expect(u.CurrentPod).To(Equal(pod(2)))
+
+		By("a member without capabilities is not done either")
+		setLag(2, 0)
+		fake.Lock()
+		fake.Members[pod(2)].Capabilities = nil
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+
+		fake.Lock()
+		fake.Members[pod(2)].Capabilities = []string{"raft"}
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+	})
+
+	It("pauses a step past its timeout until the resume annotation (TestStepTimeoutPauses)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		events()
+
+		By("pod-2 does not come back within the step timeout")
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileOnce()
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+		Expect(deg.Reason).To(Equal("UpgradePaused"))
+		up := condition(v1alpha1.ConditionUpgrading)
+		Expect(up.Status).To(Equal(metav1.ConditionTrue))
+		Expect(up.Reason).To(Equal("Paused"))
+		Expect(strings.Join(events(), "|")).To(ContainSubstring("Warning"))
+
+		By("no further deletes, even once the pod is back")
+		restartMissing()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+
+		By("the resume annotation lets it continue")
+		c := get()
+		c.Annotations = resumeAnnotation(annotationOn)
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		reconcileOnce()
+		Expect(get().Annotations).NotTo(HaveKey(resumeKey))
+		Expect(strings.Join(events(), "|")).To(ContainSubstring("Normal UpgradeResumed"))
+		drive(30)
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0), "delete:" + pod(1)}))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("moves on past a timed-out step without pauseOnFailure, still gated by the majority", func() {
+		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.UpgradePolicy.PauseOnFailure = new(false)
+		})
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileOnce()
+		reconcileOnce()
+		// pod-2 is gone: deleting pod-0 would leave pod-1 alone of three.
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+		Expect(deg.Reason).To(Equal("UpgradeStepTimedOut"))
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForQuorum"))
+		Expect(strings.Join(events(), "|")).To(ContainSubstring("Warning UpgradeStepTimedOut"))
+		Expect(get().Status.Upgrade.TimedOut).To(Equal([]string{pod(2)}))
+
+		restartMissing()
+		drive(30)
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0), "delete:" + pod(1)}))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("defers a replicas change until the upgrade completes (TestReplicasChangeDeferredDuringUpgrade)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(HaveLen(1))
+
+		c := get()
+		c.Spec.Replicas = 5
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		reconcileOnce()
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		prog := condition(v1alpha1.ConditionProgressing)
+		Expect(prog.Status).To(Equal(metav1.ConditionTrue))
+		Expect(prog.Reason).To(Equal("ScaleDeferred"))
+		Expect(prog.Message).To(Equal("scale deferred until upgrade completes"))
+
+		By("a scale-down is deferred too")
+		c = get()
+		c.Spec.Replicas = 2
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		reconcileOnce()
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("ScaleDeferred"))
+
+		c = get()
+		c.Spec.Replicas = 5
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		restartMissing()
+		drive(30)
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		reconcileOnce()
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("ScalingUp"))
+	})
+
+	It("resumes from status after a restart without repeating the deletion (TestUpgradeResumesAfterRestart)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		// The previous operator deleted pod-2 and stopped; pod-2 came back on rev-2, not Ready yet.
+		deletePod(2)
+		createPod(2, "rev-2", false)
+		c := get()
+		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: "rev-2", Step: stepWaitReady, CurrentPod: pod(2), StartedAt: metav1.NewTime(now)}
+		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(BeEmpty())
+		Expect(get().Status.Upgrade.Step).To(Equal(stepWaitReady))
+
+		setPodReady(getPod(2), true)
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(0)}))
+	})
+
+	It("does not delete while the cluster is not Available", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		fake.Lock()
+		for _, m := range fake.Members {
+			m.IsLeader, m.LeaderID = false, ""
+		}
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(BeEmpty())
+		Expect(condition(v1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionFalse))
+		up := condition(v1alpha1.ConditionUpgrading)
+		Expect(up.Status).To(Equal(metav1.ConditionTrue))
+		Expect(up.Reason).To(Equal("WaitingForQuorum"))
+	})
+
+	It("does not delete when it would leave fewer than a majority Ready", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		// pod-0 stops answering: the cluster is Available with 2 of 3, but deleting pod-2 would leave 1.
+		fake.Lock()
+		fake.Errors[pod(0)] = fmt.Errorf("connection refused")
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(condition(v1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionTrue))
+		Expect(deletes()).To(BeEmpty())
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForQuorum"))
+
+		fake.Lock()
+		delete(fake.Errors, pod(0))
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+	})
+
+	It("never deletes a pod recreated since it was read (UID precondition)", func() {
+		startCluster(3, 1, nil)
+		read := getPod(2)
+		deletePod(2)
+		createPod(2, "rev-2", true)
+		recreated := getPod(2)
+		Expect(recreated.UID).NotTo(Equal(read.UID))
+
+		deleted, err := r.deletePod(bg, read)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(deleted).To(BeFalse())
+		Expect(getPod(2)).NotTo(BeNil())
+		Expect(getPod(2).UID).To(Equal(recreated.UID))
+
+		deleted, err = r.deletePod(bg, recreated)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(deleted).To(BeTrue())
+		Expect(getPod(2)).To(BeNil())
+	})
+
+	It("does not start while a scale-down is in progress", func() {
+		startCluster(3, 1, nil)
+		c := get()
+		c.Spec.Replicas = 2
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		Expect(get().Status.ScaleDown).NotTo(BeNil())
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(deletes()).To(BeEmpty())
+		up := condition(v1alpha1.ConditionUpgrading)
+		Expect(up.Status).To(Equal(metav1.ConditionFalse))
+		Expect(up.Reason).To(Equal("WaitingForScaleDown"))
+	})
+
+	It("follows a new revision that arrives mid-upgrade", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		restartMissing()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		Expect(getPod(2).Labels[revLabel]).To(Equal("rev-2"))
+
+		setUpdateRevision("rev-3")
+		drive(40)
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(allAt("rev-3")).To(BeTrue())
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(2), "delete:" + pod(0), "delete:" + pod(1)}))
+		Expect(fake.CallsSnapshot()).To(HaveLen(1))
+		Expect(violated).To(BeEmpty())
+	})
+
+	It("clears its state and the Upgrading condition on completion", func() {
+		startCluster(3, 0, nil)
+		setUpdateRevision("rev-2")
+		drive(30)
+		c := get()
+		Expect(c.Status.Upgrade).To(BeNil())
+		Expect(meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionUpgrading)).To(BeTrue())
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}))
+
+		By("nothing more happens afterwards")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(deletes()).To(HaveLen(3))
+	})
+	It("waits until the restarted member reports the current leader", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		restartMissing()
+		// pod-2 answers, caught up by its own count, but has not heard from the leader yet.
+		fake.Lock()
+		fake.Members[pod(2)].LeaderID = ""
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		Expect(get().Status.Upgrade.Step).To(Equal(stepWaitReady))
+
+		fake.Lock()
+		fake.Members[pod(2)].LeaderID = pod(0)
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}), "a leader other than the current one is not enough")
+
+		fake.Lock()
+		fake.Members[pod(2)].LeaderID = pod(1)
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+	})
+
+	It("does not lose a resume when the status write right after it conflicts", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		By("an annotation set while nothing is paused is left alone")
+		c := get()
+		c.Annotations = resumeAnnotation(annotationOn)
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		Expect(get().Annotations).To(HaveKeyWithValue(resumeKey, annotationOn))
+		c = get()
+		delete(c.Annotations, resumeKey)
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+
+		By("a value other than true does not resume")
+		c = get()
+		c.Annotations = resumeAnnotation("yes")
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+		Expect(get().Annotations).To(HaveKey(resumeKey))
+
+		c = get()
+		c.Annotations = resumeAnnotation(annotationOn)
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		conflicts = 1
+		res, err := r.Reconcile(bg, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueConflict))
+		Expect(get().Annotations).To(HaveKeyWithValue(resumeKey, annotationOn), "the resume is not consumed by a write that failed")
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+
+		reconcileOnce()
+		Expect(get().Annotations).NotTo(HaveKey(resumeKey))
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).NotTo(Equal("Paused"))
+		restartMissing()
+		drive(30)
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0), "delete:" + pod(1)}))
+	})
+
+	It("completes a step that settles in the reconcile crossing its timeout instead of pausing", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		now = now.Add(10*time.Minute + time.Second)
+		restartMissing()
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).NotTo(Equal("Paused"))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+	})
+
+	It("waits while the StatefulSet controller has not observed the current generation", func() {
+		startCluster(3, 1, nil)
+		setStsStatus("rev-2", false)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(deletes()).To(BeEmpty())
+
+		setStsStatus("rev-2", true)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+
+		By("mid-upgrade too")
+		restartMissing()
+		setStsStatus("rev-2", false)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		Expect(get().Status.Upgrade).NotTo(BeNil())
+
+		setStsStatus("rev-2", true)
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+	})
+
+	It("restarts the only member of a one-member cluster directly, without a transfer (R25)", func() {
+		startCluster(1, 0, nil)
+		upgrades := testutil.ToFloat64(actionsTotal.WithLabelValues("upgrade_pod"))
+		setUpdateRevision("rev-2")
+		drive(20)
+
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(0)}))
+		Expect(fake.CallsSnapshot()).To(BeEmpty(), "no leadership transfer: there is nobody to transfer to")
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("AsExpected"))
+		ev := strings.Join(events(), "|")
+		Expect(ev).To(ContainSubstring("Normal UpgradePod"))
+		Expect(ev).To(ContainSubstring("unavailable during the restart"))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("upgrade_pod")) - upgrades).To(Equal(1.0))
+	})
+
+	// allowKey spells the annotation out, so a renamed constant fails here.
+	const allowKey = "arcadedb.com/allow-disruptive-upgrade"
+
+	It("waits on a two-member cluster until the disruptive upgrade is allowed, then restarts follower then leader (R25)", func() {
+		startCluster(2, 1, nil)
+		setUpdateRevision("rev-2")
+		for range 4 {
+			reconcileOnce()
+			restartMissing()
+		}
+		Expect(deletes()).To(BeEmpty())
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		up := condition(v1alpha1.ConditionUpgrading)
+		Expect(up.Reason).To(Equal("NeedsThreeMembers"))
+		Expect(up.Message).To(ContainSubstring("at least 3 members"))
+		Expect(up.Message).To(ContainSubstring(allowKey + `: "true"`))
+
+		By("waiting is not a step: it never times out into a pause")
+		now = now.Add(time.Hour)
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("NeedsThreeMembers"))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+		Expect(deletes()).To(BeEmpty())
+
+		By("with the annotation: the follower, then the leader after a transfer, without the majority check")
+		c := get()
+		c.Annotations = map[string]string{allowKey: annotationOn}
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		drive(30)
+		Expect(log.snapshot()).To(Equal([]string{
+			"delete:" + pod(0),
+			"transfer:" + pod(1) + "->" + pod(0),
+			"delete:" + pod(1),
+		}))
+		Expect(violated).To(BeEmpty(), "never delete the pod that leads")
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(get().Annotations).NotTo(HaveKey(allowKey), "the annotation is consumed once the upgrade completes")
+	})
+
+	It("keeps the majority check on three members even with the disruptive annotation", func() {
+		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: annotationOn} })
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		fake.Lock()
+		fake.Errors[pod(0)] = fmt.Errorf("connection refused")
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(BeEmpty())
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForQuorum"))
+	})
+
+	It("does not delete the old leader after the transfer when that would leave fewer than a majority Ready (I9)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		for range 30 {
+			reconcileOnce()
+			restartMissing()
+			if len(fake.CallsSnapshot()) > 0 {
+				break
+			}
+		}
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(1) + "->" + pod(0)}))
+		Expect(fakeLeader()).To(Equal(pod(0)), "the leadership moved off the old leader")
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+
+		By("pod-2 stops answering: deleting pod-1 would leave only pod-0 Ready")
+		fake.Lock()
+		fake.Errors[pod(2)] = fmt.Errorf("connection refused")
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).NotTo(ContainElement("delete:"+pod(1)), "the old leader is not deleted without a majority besides it")
+		Expect(condition(v1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionTrue), "2 of 3 Ready is Available")
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForQuorum"))
+
+		fake.Lock()
+		delete(fake.Errors, pod(2))
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(ContainElement("delete:" + pod(1)))
+		Expect(violated).To(BeEmpty())
+	})
+
+	It("keeps the transfer target while it stays settled", func() {
+		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.MaxLag = 10 })
+		// The leader never moves: every reconcile asks again.
+		fake.OnCall = func(call string) { log.add(call) }
+		setLag(2, 3)
+		setUpdateRevision("rev-2")
+		for range 10 {
+			reconcileOnce()
+			restartMissing()
+			if len(fake.CallsSnapshot()) > 0 {
+				break
+			}
+		}
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(1) + "->" + pod(0)}))
+
+		By("pod-0 falls behind within maxLag, pod-2 catches up: the target stays")
+		setLag(0, 5)
+		setLag(2, 0)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{
+			"transfer:" + pod(1) + "->" + pod(0), "transfer:" + pod(1) + "->" + pod(0), "transfer:" + pod(1) + "->" + pod(0),
+		}))
+
+		By("pod-0 is no longer settled: re-pick")
+		setLag(0, 50)
+		reconcileOnce()
+		calls := fake.CallsSnapshot()
+		Expect(calls[len(calls)-1]).To(Equal("transfer:" + pod(1) + "->" + pod(2)))
+		Expect(get().Status.Upgrade.TransferTarget).To(Equal(pod(2)))
+	})
+})

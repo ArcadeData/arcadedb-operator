@@ -1,0 +1,13 @@
+apiVersion: v2
+name: arcadedb-operator
+description: Kubernetes operator that runs highly available ArcadeDB clusters
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/ArcadeData/arcadedb-operator
+sources:
+  - https://github.com/ArcadeData/arcadedb-operator
+keywords:
+  - arcadedb
+  - database
+  - operator

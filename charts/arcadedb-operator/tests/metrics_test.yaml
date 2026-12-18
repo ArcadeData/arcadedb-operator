@@ -1,0 +1,18 @@
+suite: metrics
+templates:
+  - templates/metrics.yaml
+tests:
+  - it: exposes a Service on the metrics port by default
+    documentIndex: 0
+    asserts:
+      - isKind:
+          of: Service
+      - equal:
+          path: spec.ports[0].port
+          value: 8443
+  - it: renders nothing when disabled
+    set:
+      metrics.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- arcadedb_v1alpha1_arcadedbcluster.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

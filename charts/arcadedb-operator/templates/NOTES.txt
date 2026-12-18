@@ -1,0 +1,28 @@
+ArcadeDB operator {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}, {{ if .Values.watchNamespace }}watching namespace {{ .Values.watchNamespace }}{{ else }}watching all namespaces{{ end }}.
+
+Create a cluster (the Secret holds the root password under the key "rootPassword"):
+
+  kubectl create secret generic arcadedb-root --from-literal=rootPassword=<choose-one>
+  kubectl apply -f - <<YAML
+  apiVersion: arcadedb.com/v1alpha1
+  kind: ArcadeDBCluster
+  metadata:
+    name: demo
+  spec:
+    replicas: 3
+    version: "26.12.1"
+    credentialsSecret: arcadedb-root
+  YAML
+
+A paused upgrade resumes with the annotation arcadedb.com/resume-upgrade: "true"; setting it while nothing is paused pre-arms the next pause.
+
+Every spec field and its default, the immutable fields, the annotations (force-scale-down, resume-upgrade,
+allow-disruptive-upgrade), the conditions and phases, and the known limits of this release are documented at
+https://github.com/ArcadeData/arcadedb-operator#readme
+
+Note: helm upgrade does not update the CRDs of this chart. Before upgrading the chart, apply them by hand:
+  kubectl apply --server-side -f crds/   (from the chart directory)
+{{- if and (not .Values.serviceAccount.create) (not .Values.serviceAccount.name) }}
+
+WARNING: serviceAccount.create is false and serviceAccount.name is empty, so the operator runs as the "default" service account of {{ .Release.Namespace }}. Set serviceAccount.name to an account that exists, or the RBAC bindings of this chart will grant its rights to "default".
+{{- end }}

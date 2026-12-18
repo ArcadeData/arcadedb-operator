@@ -1,0 +1,52 @@
+{{- /* The rules come from the kubebuilder markers (see hack/sync-chart-crds.sh), never edited here. */ -}}
+{{- if .Values.watchNamespace }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "arcadedb-operator.fullname" . }}
+  namespace: {{ .Values.watchNamespace }}
+  labels:
+    {{- include "arcadedb-operator.labels" . | nindent 4 }}
+rules:
+{{- include "arcadedb-operator.rules" . | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "arcadedb-operator.fullname" . }}
+  namespace: {{ .Values.watchNamespace }}
+  labels:
+    {{- include "arcadedb-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "arcadedb-operator.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "arcadedb-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- else }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "arcadedb-operator.fullname" . }}
+  labels:
+    {{- include "arcadedb-operator.labels" . | nindent 4 }}
+rules:
+{{- include "arcadedb-operator.rules" . | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "arcadedb-operator.fullname" . }}
+  labels:
+    {{- include "arcadedb-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "arcadedb-operator.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "arcadedb-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -1,0 +1,79 @@
+suite: deployment defaults
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: defaults the image tag to the chart appVersion
+    chart:
+      appVersion: 9.8.7
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: arcadedata/arcadedb-operator:9.8.7
+  - it: honours an explicit image tag
+    set:
+      image.tag: custom
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: arcadedata/arcadedb-operator:custom
+  - it: runs with the restricted security context
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: [ALL]
+  - it: exposes the metrics port by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-bind-address=:8443
+  - it: passes scheduling values through
+    set:
+      nodeSelector:
+        disk: ssd
+      tolerations:
+        - key: dedicated
+          operator: Exists
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector.disk
+          value: ssd
+      - equal:
+          path: spec.template.spec.tolerations[0].key
+          value: dedicated
+---
+suite: notes
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: warns when no service account exists or is named
+    set:
+      serviceAccount.create: false
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: WARNING
+  - it: stays quiet by default
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: WARNING
+  - it: points to the user documentation
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: https://github.com/ArcadeData/arcadedb-operator#readme
+      - matchRegex:
+          path: raw
+          pattern: "helm upgrade does not update the CRDs"

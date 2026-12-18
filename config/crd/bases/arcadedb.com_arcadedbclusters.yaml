@@ -1,0 +1,457 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: arcadedbclusters.arcadedb.com
+spec:
+  group: arcadedb.com
+  names:
+    kind: ArcadeDBCluster
+    listKind: ArcadeDBClusterList
+    plural: arcadedbclusters
+    singular: arcadedbcluster
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.leader
+      name: Leader
+      type: string
+    - jsonPath: .spec.replicas
+      name: Replicas
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ArcadeDBCluster is the Schema for the arcadedbclusters API
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of ArcadeDBCluster
+            properties:
+              credentialsSecret:
+                description: credentialsSecret names the Secret holding the root password
+                  of the cluster.
+                minLength: 1
+                type: string
+              ha:
+                default: {}
+                description: ha configures the Raft cluster. ha.clusterName is immutable
+                  after creation.
+                properties:
+                  clusterName:
+                    description: clusterName is the Raft cluster name; defaults to
+                      the resource name when unset. Immutable.
+                    type: string
+                  extraArgs:
+                    description: extraArgs are appended to the ArcadeDB server arguments.
+                    items:
+                      type: string
+                    type: array
+                type: object
+                x-kubernetes-validations:
+                - message: 'ha.clusterName is immutable: the members of a running
+                    Raft group cannot change its name'
+                  rule: '(has(self.clusterName) ? self.clusterName : '''') == (has(oldSelf.clusterName)
+                    ? oldSelf.clusterName : '''')'
+              image:
+                description: image is the full container image. It takes precedence
+                  over version.
+                minLength: 1
+                type: string
+              podDisruptionBudget:
+                default: {}
+                description: podDisruptionBudget configures the PodDisruptionBudget
+                  of the cluster.
+                properties:
+                  enabled:
+                    default: true
+                    description: enabled creates the PodDisruptionBudget.
+                    type: boolean
+                  maxUnavailable:
+                    default: 1
+                    description: maxUnavailable is the number of members that may
+                      be voluntarily disrupted at once.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              pvcRetention:
+                default: Retain
+                description: |-
+                  pvcRetention decides what happens to the volumes of the members.
+                  Retain (default): the volumes are kept when the cluster is deleted and when a
+                  member is removed by a scale-down; a later scale-up reuses them.
+                  Delete: the volumes are deleted with the cluster (by the StatefulSet's
+                  persistentVolumeClaimRetentionPolicy.whenDeleted), and the volumes of a member
+                  removed by a scale-down are deleted by the operator once the member is out of
+                  the Raft group and its pod is gone. Changing it takes effect on the next scale-down
+                  and on the StatefulSet's deletion policy right away.
+                enum:
+                - Retain
+                - Delete
+                type: string
+              replicas:
+                description: replicas is the number of cluster members.
+                format: int32
+                minimum: 1
+                type: integer
+              resources:
+                description: resources are the compute resources of each ArcadeDB
+                  container.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
+              storage:
+                default: {}
+                description: |-
+                  storage configures the persistent volumes of each member. Immutable after creation:
+                  the volume claim templates of a StatefulSet cannot change.
+                properties:
+                  backupsSize:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: backupsSize is the size of the backups volume; no
+                      backups volume is created when unset.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  size:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 10Gi
+                    description: size of the database volume.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  storageClassName:
+                    description: storageClassName of the volumes; the cluster default
+                      is used when unset.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: 'storage is immutable: the volumes of the StatefulSet cannot
+                    change after creation'
+                  rule: self == oldSelf
+              tls:
+                description: |-
+                  tls enables TLS on the HTTP port with a certificate from a Secret. Not available in
+                  phase 1: a cluster that sets it is rejected.
+                properties:
+                  secretName:
+                    description: secretName is a Secret holding the TLS certificate
+                      and key.
+                    minLength: 1
+                    type: string
+                required:
+                - secretName
+                type: object
+              topology:
+                default: {}
+                description: topology controls how members are spread over failure
+                  domains.
+                properties:
+                  zoneSpread:
+                    description: zoneSpread spreads members over zones. When unset
+                      it is on if replicas is 3 or more.
+                    type: boolean
+                type: object
+              upgradePolicy:
+                default: {}
+                description: upgradePolicy configures rolling upgrades.
+                properties:
+                  maxLag:
+                    default: 0
+                    description: maxLag is the largest replication lag, in log entries,
+                      a member may have before the next step.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  pauseOnFailure:
+                    default: true
+                    description: pauseOnFailure pauses the upgrade when a step fails
+                      instead of continuing. Unset means true.
+                    type: boolean
+                  preUpgradeBackup:
+                    description: preUpgradeBackup takes a backup before upgrading.
+                      Not available in phase 1.
+                    type: boolean
+                    x-kubernetes-validations:
+                    - message: preUpgradeBackup arrives in phase 2 (needs ArcadeData/arcadedb#15629)
+                      rule: '!self'
+                  stepTimeout:
+                    default: 10m
+                    description: stepTimeout bounds one upgrade step.
+                    type: string
+                type: object
+              version:
+                description: |-
+                  version is the ArcadeDB release (for example 26.12.1); the image is arcadedata/arcadedb:<version>.
+                  Used when image is not set.
+                minLength: 1
+                type: string
+            required:
+            - credentialsSecret
+            - replicas
+            type: object
+            x-kubernetes-validations:
+            - message: one of image or version must be set
+              rule: has(self.image) || has(self.version)
+            - message: TLS arrives in a later phase; operator-to-pod traffic is plain
+                HTTP in phase 1
+              rule: '!has(self.tls)'
+          status:
+            description: status defines the observed state of ArcadeDBCluster
+            properties:
+              conditions:
+                description: |-
+                  conditions represent the current state of the ArcadeDBCluster resource
+                  (Available, Progressing, Upgrading, Degraded, QuorumLost).
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              initialPeers:
+                description: initialPeers is the number of peers the cluster was bootstrapped
+                  with.
+                format: int32
+                type: integer
+              leader:
+                description: leader is the pod currently leading the Raft group.
+                type: string
+              members:
+                description: members is the observed state of each member.
+                items:
+                  description: MemberStatus is the observed state of one cluster member.
+                  properties:
+                    appliedIndex:
+                      format: int64
+                      type: integer
+                    capabilities:
+                      items:
+                        type: string
+                      type: array
+                    lag:
+                      format: int64
+                      type: integer
+                    leaderId:
+                      description: leaderId is the peer id of the leader this member
+                        reports; empty until it heard from one.
+                      type: string
+                    peerId:
+                      type: string
+                    pod:
+                      type: string
+                    ready:
+                      type: boolean
+                    version:
+                      type: string
+                  required:
+                  - pod
+                  - ready
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - pod
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: observedGeneration is the generation the status was computed
+                  from.
+                format: int64
+                type: integer
+              phase:
+                description: phase is a short summary of the cluster state.
+                type: string
+              scaleDown:
+                description: scaleDown is set while a scale-down is in progress.
+                properties:
+                  removing:
+                    description: removing is the pod being removed.
+                    type: string
+                  startedAt:
+                    description: |-
+                      startedAt is when the removal of the peer was first requested. The leader must
+                      confirm it before the StatefulSet shrinks; the cluster is Degraded once it has not
+                      for longer than upgradePolicy.stepTimeout.
+                    format: date-time
+                    type: string
+                  step:
+                    type: string
+                  targetReplicas:
+                    format: int32
+                    type: integer
+                  transferTarget:
+                    description: transferTarget is the pod the leadership was last
+                      requested to move to.
+                    type: string
+                required:
+                - targetReplicas
+                type: object
+              upgrade:
+                description: upgrade is set while an upgrade is in progress.
+                properties:
+                  currentPod:
+                    type: string
+                  startedAt:
+                    description: startedAt is when the current step started; the step
+                      times out stepTimeout after it.
+                    format: date-time
+                    type: string
+                  step:
+                    type: string
+                  targetRevision:
+                    type: string
+                  timedOut:
+                    description: |-
+                      timedOut lists the pods whose step timed out and that the upgrade moved past
+                      (upgradePolicy.pauseOnFailure false). The cluster is Degraded while it is not empty.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  transferTarget:
+                    description: transferTarget is the pod the leadership was last
+                      requested to move to.
+                    type: string
+                required:
+                - targetRevision
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

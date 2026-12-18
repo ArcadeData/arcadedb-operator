@@ -1,0 +1,151 @@
+{
+    "implementation": "raft",
+    "clusterName": "db",
+    "localPeerId": "db-1.db-headless.probe.svc.cluster.local_2434",
+    "capabilities": [
+        "database-configuration-entry",
+        "fixed-width-float-arrays",
+        "restore-fence",
+        "schema-delta",
+        "schema-file-renames",
+        "security-api-tokens-entry",
+        "security-groups-entry",
+        "security-precondition",
+        "tx-fulltext-corpus-deltas",
+        "tx-prepared-at-index"
+    ],
+    "raftState": "RUNNING",
+    "leaderContactElapsedMs": -1,
+    "isLeader": true,
+    "leaderReady": true,
+    "leaderId": "db-1.db-headless.probe.svc.cluster.local_2434",
+    "leaderHttpAddress": "db-1.db-headless.probe.svc.cluster.local:2480",
+    "electionCount": 1,
+    "lastElectionTime": 1797602535819,
+    "uptime": 120583,
+    "localAppliedIndex": 6,
+    "localCommitIndex": 6,
+    "localReplicationLag": 0,
+    "localStuckAtStaleTerm": false,
+    "localReplicationPathUnproven": false,
+    "localLeaderUnreachableSinceRestart": false,
+    "localInPlaceRestarts": {
+        "recovered": 0,
+        "reformatted": 0
+    },
+    "leaderCommitIndex": -1,
+    "localStalledBehindLeader": false,
+    "peers": [
+        {
+            "id": "db-1.db-headless.probe.svc.cluster.local_2434",
+            "address": "db-1.db-headless.probe.svc.cluster.local:2434",
+            "inConfiguration": true,
+            "httpAddress": "db-1.db-headless.probe.svc.cluster.local:2480",
+            "role": "LEADER",
+            "capabilities": [
+                "database-configuration-entry",
+                "fixed-width-float-arrays",
+                "restore-fence",
+                "schema-delta",
+                "schema-file-renames",
+                "security-api-tokens-entry",
+                "security-groups-entry",
+                "security-precondition",
+                "tx-fulltext-corpus-deltas",
+                "tx-prepared-at-index"
+            ],
+            "version": "26.12.1 (build c55540759ba455cde88f8232567779a6142e9984/1796770409715/UNKNOWN)"
+        },
+        {
+            "id": "db-2.db-headless.probe.svc.cluster.local_2434",
+            "address": "db-2.db-headless.probe.svc.cluster.local:2434",
+            "inConfiguration": true,
+            "httpAddress": "db-2.db-headless.probe.svc.cluster.local:2480",
+            "role": "FOLLOWER",
+            "capabilities": [
+                "database-configuration-entry",
+                "fixed-width-float-arrays",
+                "restore-fence",
+                "schema-delta",
+                "schema-file-renames",
+                "security-api-tokens-entry",
+                "security-groups-entry",
+                "security-precondition",
+                "tx-fulltext-corpus-deltas",
+                "tx-prepared-at-index"
+            ],
+            "version": "26.12.1 (build c55540759ba455cde88f8232567779a6142e9984/1796770409715/UNKNOWN)",
+            "matchIndex": 6,
+            "nextIndex": 7,
+            "replicationLag": 0,
+            "lastContactMs": 2400,
+            "replicaStatus": "HEALTHY",
+            "laggingForMs": 0,
+            "lagging": false,
+            "replicationRttMs": 11.375541660515458,
+            "replicationRttP99Ms": 46.907375
+        },
+        {
+            "id": "db-0.db-headless.probe.svc.cluster.local_2434",
+            "address": "db-0.db-headless.probe.svc.cluster.local:2434",
+            "inConfiguration": true,
+            "httpAddress": "db-0.db-headless.probe.svc.cluster.local:2480",
+            "role": "FOLLOWER",
+            "capabilities": [
+                "database-configuration-entry",
+                "fixed-width-float-arrays",
+                "restore-fence",
+                "schema-delta",
+                "schema-file-renames",
+                "security-api-tokens-entry",
+                "security-groups-entry",
+                "security-precondition",
+                "tx-fulltext-corpus-deltas",
+                "tx-prepared-at-index"
+            ],
+            "version": "26.12.1 (build c55540759ba455cde88f8232567779a6142e9984/1796770409715/UNKNOWN)",
+            "matchIndex": 6,
+            "nextIndex": 7,
+            "replicationLag": 0,
+            "lastContactMs": 2400,
+            "replicaStatus": "HEALTHY",
+            "laggingForMs": 0,
+            "lagging": false,
+            "replicationRttMs": 11.933214747034329,
+            "replicationRttP99Ms": 50.730084
+        }
+    ],
+    "databases": [],
+    "localResync": {
+        "inProgress": false,
+        "snapshotDownloadQueued": false,
+        "snapshotDownloadInProgress": false,
+        "divergedDatabases": [],
+        "divergenceCauses": {},
+        "snapshotAppliedFloor": -1,
+        "databaseAppliedFloors": {}
+    },
+    "criticalHalt": null,
+    "raftLogFailure": null,
+    "crashLoopEscalated": false,
+    "bootstrapInstalls": {
+        "inProgress": false,
+        "count": 0,
+        "databases": []
+    },
+    "bootstrapDeciding": {
+        "inProgress": false,
+        "count": 0,
+        "databases": []
+    },
+    "securityConvergence": {
+        "held": false,
+        "unconvergedDocuments": [],
+        "armed": false,
+        "sinceIndex": 0,
+        "windowOpenedAt": 0,
+        "gaveUp": false,
+        "skippedBecauseLeading": false
+    },
+    "alerts": []
+}

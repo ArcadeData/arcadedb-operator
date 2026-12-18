@@ -1,0 +1,12 @@
+apiVersion: arcadedb.com/v1alpha1
+kind: ArcadeDBCluster
+metadata:
+  labels:
+    app.kubernetes.io/name: arcadedb-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: arcadedbcluster-sample
+spec:
+  version: "26.12.1"
+  replicas: 3
+  credentialsSecret: arcadedb-root
+

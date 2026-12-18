@@ -1,0 +1,32 @@
+suite: namespace mode renders no cluster-scoped RBAC
+templates:
+  - templates/rbac.yaml
+  - templates/leader-election-rbac.yaml
+  - templates/metrics.yaml
+  - templates/serviceaccount.yaml
+  - templates/deployment.yaml
+set:
+  watchNamespace: team-a
+tests:
+  - it: renders no ClusterRole or ClusterRoleBinding
+    asserts:
+      - notEqual:
+          path: kind
+          value: ClusterRole
+      - notEqual:
+          path: kind
+          value: ClusterRoleBinding
+  - it: keeps the metrics Service only
+    template: templates/metrics.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Service
+  - it: cluster mode keeps the secure metrics and auth ClusterRole
+    template: templates/metrics.yaml
+    set:
+      watchNamespace: ""
+    asserts:
+      - hasDocuments:
+          count: 3

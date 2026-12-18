@@ -1,0 +1,78 @@
+suite: rules shared between modes
+templates:
+  - templates/rbac.yaml
+tests:
+  - it: gives the ClusterRole the generated rules
+    set:
+      metrics.enabled: false
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters]
+            verbs: [get, list, patch, watch]
+      # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
+      # OwnerReferencesPermissionEnforcement admission plugin checks against it.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters/finalizers]
+            verbs: [update]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [pods]
+            verbs: [delete, get, list]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [persistentvolumeclaims]
+            verbs: [delete]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [get]
+  - it: gives the Role the same rules
+    set:
+      watchNamespace: team-a
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters]
+            verbs: [get, list, patch, watch]
+      # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
+      # OwnerReferencesPermissionEnforcement admission plugin checks against it.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters/finalizers]
+            verbs: [update]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [pods]
+            verbs: [delete, get, list]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [persistentvolumeclaims]
+            verbs: [delete]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [get]

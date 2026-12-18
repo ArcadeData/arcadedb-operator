@@ -1,0 +1,59 @@
+suite: namespace-scoped mode
+templates:
+  - templates/rbac.yaml
+  - templates/deployment.yaml
+set:
+  watchNamespace: team-a
+  metrics.enabled: false
+tests:
+  - it: creates a Role and a RoleBinding in the watched namespace and no ClusterRole
+    template: templates/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - containsDocument:
+          kind: Role
+          apiVersion: rbac.authorization.k8s.io/v1
+          namespace: team-a
+        documentIndex: 0
+      - containsDocument:
+          kind: RoleBinding
+          apiVersion: rbac.authorization.k8s.io/v1
+          namespace: team-a
+        documentIndex: 1
+      - notEqual:
+          path: kind
+          value: ClusterRole
+        documentIndex: 0
+      - notEqual:
+          path: kind
+          value: ClusterRoleBinding
+        documentIndex: 1
+  - it: binds the Role to the operator service account in the release namespace
+    template: templates/rbac.yaml
+    release:
+      namespace: operators
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: subjects[0].namespace
+          value: operators
+      - equal:
+          path: roleRef.kind
+          value: Role
+  - it: sets WATCH_NAMESPACE on the manager
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WATCH_NAMESPACE
+            value: team-a
+  - it: serves metrics without the authn filter
+    template: templates/deployment.yaml
+    set:
+      metrics.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-secure=false
