@@ -131,6 +131,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	switch {
 	case apierrors.IsConflict(err):
 		// The StatefulSet controller wrote the object since it was read: retry on a fresh read.
+		log.V(1).Info("owned object changed since it was read; requeueing", "error", err.Error())
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
 		// The namespace is being deleted, with this cluster in it: nothing is left to do.

@@ -36,6 +36,13 @@ export KUBECONFIG="$E2E_KUBECONFIG"
 if "$KIND" get clusters | grep -qx "$KIND_CLUSTER"; then
   echo "Reusing kind cluster $KIND_CLUSTER"
   "$KIND" export kubeconfig --name "$KIND_CLUSTER" --kubeconfig "$E2E_KUBECONFIG"
+  # A previous run may have stopped half-way: undo its cordons and drop its namespaces.
+  for node in $(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name); do
+    kubectl uncordon "$node"
+  done
+  for ns in $(kubectl get namespaces -o name | grep '^namespace/e2e-' || true); do
+    kubectl delete "$ns" --wait=true --timeout=5m
+  done
 else
   "$KIND" create cluster --name "$KIND_CLUSTER" --config test/e2e/kind-config.yaml \
     --kubeconfig "$E2E_KUBECONFIG" --wait 180s

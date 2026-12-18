@@ -117,6 +117,10 @@ func (d *driversClient) Status(ctx context.Context, endpoint string) (*Member, e
 	if err := json.Unmarshal(body, &s); err != nil {
 		return nil, fmt.Errorf("%s: HTTP %d: unexpected response body: %w", what, code, err)
 	}
+	if s.LocalPeerID == "" || s.RaftState == "" {
+		// null, {} or a partial answer: without its identity the member cannot be trusted as healthy.
+		return nil, fmt.Errorf("%s: HTTP %d: answer lacks localPeerId or raftState", what, code)
+	}
 	m := &Member{
 		PeerID:            s.LocalPeerID,
 		IsLeader:          s.IsLeader,

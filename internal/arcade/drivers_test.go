@@ -274,3 +274,17 @@ func TestStatusDecodesRealLeaderAnswer(t *testing.T) {
 		t.Errorf("peers %+v", m.Peers)
 	}
 }
+
+// A 200 answer without the member's identity must not read as a healthy member.
+func TestStatusRejectsAnswerWithoutIdentity(t *testing.T) {
+	for _, body := range []string{`null`, `{}`, `{"raftState":"RUNNING"}`, `{"localPeerId":"p"}`} {
+		srv, c := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		})
+		m, err := c.Status(context.Background(), srv.URL)
+		if err == nil || !strings.Contains(err.Error(), srv.URL) {
+			t.Errorf("body %s: member %+v, err %v; want an error naming the endpoint", body, m, err)
+		}
+	}
+}

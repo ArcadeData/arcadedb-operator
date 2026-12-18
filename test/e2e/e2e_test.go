@@ -61,9 +61,10 @@ const (
 )
 
 var (
-	kubeconfig   string
-	k8s          client.Client
-	startImage   = envOr("E2E_START_IMAGE", "arcadedata/arcadedb:26.12.1")
+	kubeconfig string
+	k8s        client.Client
+	startImage = envOr("E2E_START_IMAGE", "arcadedata/arcadedb:26.12.1")
+	// TODO: pin the upgrade target to arcadedata/arcadedb:27.1.1 once it is released.
 	upgradeImage = envOr("E2E_UPGRADE_IMAGE", "arcadedata/arcadedb:27.1.1-SNAPSHOT")
 )
 
@@ -173,6 +174,11 @@ func TestScaleUpAndDown(t *testing.T) {
 	if len(peers) != 3 {
 		t.Errorf("after scale-down the leader lists %d peers, want 3: %v", len(peers), peers)
 	}
+	for _, pod := range podNames(3) {
+		if !slices.ContainsFunc(peers, func(p peer) bool { return strings.HasPrefix(p.ID, pod+".") }) {
+			t.Errorf("after scale-down no peer id names %s: %v", pod, peers)
+		}
+	}
 	acked := load.Stop()
 	load = nil
 	VerifyAcked(t, ns, podNames(3), rootPassword, acked)
@@ -192,15 +198,18 @@ func TestUpgrade(t *testing.T) {
 	}()
 	waitWrites(t, load, 20)
 
+	// Every transition counts: A -> B -> A is two changes, not two distinct leaders.
 	leaders := []string{c.Status.Leader}
+	changes := 0
 	start := time.Now()
 	patchCluster(t, ns, fmt.Sprintf(`{"spec":{"image":%q}}`, upgradeImage))
 
 	deadline := start.Add(upgradeTimeout)
 	for {
 		c = getCluster(t, ns)
-		if l := c.Status.Leader; l != "" && !slices.Contains(leaders, l) {
+		if l := c.Status.Leader; l != "" && l != leaders[len(leaders)-1] {
 			leaders = append(leaders, l)
+			changes++
 			t.Logf("%s: leader is now %s", time.Since(start).Round(time.Second), l)
 		}
 		if upgradeFinished(t, ns, c) {
@@ -211,19 +220,18 @@ func TestUpgrade(t *testing.T) {
 		}
 		time.Sleep(pollInterval)
 	}
-	t.Logf("upgrade took %s; leaders seen: %v", time.Since(start).Round(time.Second), leaders)
+	t.Logf("upgrade took %s; leader sequence: %v", time.Since(start).Round(time.Second), leaders)
 
-	if len(leaders) != 2 {
-		t.Errorf("observed %d distinct leaders %v during the upgrade, want 2 (exactly one leader change)",
-			len(leaders), leaders)
+	if changes != 1 {
+		t.Errorf("observed %d leader changes %v during the upgrade, want exactly 1", changes, leaders)
 	}
-	if n := len(clusterEvents(t, ns, start, "TransferLeader")); n != 1 {
+	if n := eventCount(t, ns, start, "TransferLeader"); n != 1 {
 		t.Errorf("%d TransferLeader events during the upgrade, want 1", n)
 	}
-	if n := len(clusterEvents(t, ns, start, "UpgradePod")); n != 3 {
+	if n := eventCount(t, ns, start, "UpgradePod"); n != 3 {
 		t.Errorf("%d UpgradePod events, want 3", n)
 	}
-	if len(clusterEvents(t, ns, start, "UpgradeComplete")) == 0 {
+	if eventCount(t, ns, start, "UpgradeComplete") == 0 {
 		t.Error("no UpgradeComplete event")
 	}
 	waitWrites(t, load, load.Acked()+20)
@@ -288,8 +296,8 @@ func TestKillTwoOfThree(t *testing.T) {
 	time.Sleep(60 * time.Second)
 	actions := []string{"RemovePeer", "UpgradePod", "TransferLeader", "ShrinkStatefulSet", "ScaleUp", "DeletePVC"}
 	for _, reason := range actions {
-		if evs := clusterEvents(t, ns, killedAt, reason); len(evs) > 0 {
-			t.Errorf("operator emitted %d %s events after the kill: %s", len(evs), reason, evs[0].Message)
+		if n := eventCount(t, ns, killedAt, reason); n > 0 {
+			t.Errorf("operator emitted %d %s events after the kill", n, reason)
 		}
 	}
 	sts := &appsv1.StatefulSet{}
@@ -568,6 +576,17 @@ func clusterEvents(t *testing.T, ns string, since time.Time, reason string) []co
 		}
 	}
 	return out
+}
+
+// eventCount sums the occurrences of the Events clusterEvents returns: the
+// event correlator merges identical repeats into one Event with Count > 1.
+func eventCount(t *testing.T, ns string, since time.Time, reason string) int {
+	t.Helper()
+	n := 0
+	for _, e := range clusterEvents(t, ns, since, reason) {
+		n += int(max(e.Count, 1))
+	}
+	return n
 }
 
 func describe(c *v1alpha1.ArcadeDBCluster) string {

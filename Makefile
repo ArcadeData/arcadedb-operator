@@ -70,7 +70,7 @@ KIND_CLUSTER ?= arcadedb-operator-e2e
 E2E_KUBECONFIG ?= $(shell pwd)/test/e2e/.tmp/kubeconfig
 E2E_IMG ?= arcadedb-operator:e2e
 E2E_START_IMAGE ?= arcadedata/arcadedb:26.12.1
-# The nightly image until 27.1.1 is released.
+# TODO: pin to arcadedata/arcadedb:27.1.1 once it is released (the nightly until then).
 E2E_UPGRADE_IMAGE ?= arcadedata/arcadedb:27.1.1-SNAPSHOT
 E2E_ENV = KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_KUBECONFIG=$(E2E_KUBECONFIG) E2E_IMG=$(E2E_IMG) \
 	E2E_START_IMAGE=$(E2E_START_IMAGE) E2E_UPGRADE_IMAGE=$(E2E_UPGRADE_IMAGE)
