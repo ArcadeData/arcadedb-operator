@@ -15,3 +15,7 @@ Create a cluster (the Secret holds the root password under the key "rootPassword
   YAML
 
 A paused upgrade resumes with the annotation arcadedb.com/resume-upgrade: "true"; setting it while nothing is paused pre-arms the next pause.
+{{- if and (not .Values.serviceAccount.create) (not .Values.serviceAccount.name) }}
+
+WARNING: serviceAccount.create is false and serviceAccount.name is empty, so the operator runs as the "default" service account of {{ .Release.Namespace }}. Set serviceAccount.name to an account that exists, or the RBAC bindings of this chart will grant its rights to "default".
+{{- end }}

@@ -52,3 +52,20 @@ tests:
       - equal:
           path: spec.template.spec.tolerations[0].key
           value: dedicated
+---
+suite: notes
+templates:
+  - templates/NOTES.txt
+tests:
+  - it: warns when no service account exists or is named
+    set:
+      serviceAccount.create: false
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: WARNING
+  - it: stays quiet by default
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: WARNING

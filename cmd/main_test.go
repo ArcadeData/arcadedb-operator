@@ -20,15 +20,25 @@ import "testing"
 
 func TestCacheOptionsWatchesEveryNamespaceWhenUnset(t *testing.T) {
 	for _, ns := range []string{"", "  "} {
-		if got := cacheOptions(ns).DefaultNamespaces; got != nil {
-			t.Fatalf("namespace %q: want cluster-wide cache, got %v", ns, got)
+		if got, err := cacheOptions(ns); err != nil || got.DefaultNamespaces != nil {
+			t.Fatalf("namespace %q: want cluster-wide cache, got %v, %v", ns, got, err)
 		}
 	}
 }
 
 func TestCacheOptionsRestrictsToTheWatchedNamespace(t *testing.T) {
-	got := cacheOptions("team-a").DefaultNamespaces
+	opts, err := cacheOptions("team-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := opts.DefaultNamespaces
 	if _, ok := got["team-a"]; !ok || len(got) != 1 {
 		t.Fatalf("want exactly team-a, got %v", got)
+	}
+}
+
+func TestCacheOptionsRejectsAList(t *testing.T) {
+	if _, err := cacheOptions("team-a,team-b"); err == nil {
+		t.Fatal("want an error for a comma-separated list")
 	}
 }

@@ -19,6 +19,7 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -61,12 +62,17 @@ func init() {
 
 // cacheOptions restricts the manager cache to one namespace when watchNamespace is set, and watches
 // every namespace otherwise. It backs the namespace-scoped install of the Helm chart.
-func cacheOptions(watchNamespace string) cache.Options {
+// A comma-separated list is rejected: the operator watches one namespace, and a silent misparse
+// would watch a namespace that does not exist.
+func cacheOptions(watchNamespace string) (cache.Options, error) {
 	ns := strings.TrimSpace(watchNamespace)
 	if ns == "" {
-		return cache.Options{}
+		return cache.Options{}, nil
 	}
-	return cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}}
+	if strings.Contains(ns, ",") {
+		return cache.Options{}, fmt.Errorf("WATCH_NAMESPACE %q must name a single namespace, not a list", ns)
+	}
+	return cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}}, nil
 }
 
 // nolint:gocyclo
@@ -175,13 +181,19 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
+	cacheOpts, err := cacheOptions(os.Getenv("WATCH_NAMESPACE"))
+	if err != nil {
+		setupLog.Error(err, "Invalid configuration")
+		os.Exit(1)
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		// Secrets are read with a plain GET (RBAC allows get only), never through an informer.
-		Cache:            cacheOptions(os.Getenv("WATCH_NAMESPACE")),
+		Cache:            cacheOpts,
 		Client:           client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}},
 		LeaderElection:   enableLeaderElection,
 		LeaderElectionID: "647436a8.com",

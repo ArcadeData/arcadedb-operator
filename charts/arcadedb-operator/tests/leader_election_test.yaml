@@ -35,7 +35,20 @@ tests:
           content:
             apiGroups: [coordination.k8s.io]
             resources: [leases]
+            verbs: [get, list, watch, create, update, patch]
+        documentIndex: 0
+  - it: grants no configmaps and no delete
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
             verbs: [get, list, watch, create, update, patch, delete]
+        documentIndex: 0
+      - lengthEqual:
+          path: rules
+          count: 2
         documentIndex: 0
   - it: is absent when leader election is off
     set:
