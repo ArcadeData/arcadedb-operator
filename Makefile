@@ -63,31 +63,27 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# kubectl kuberc is disabled by default for test isolation; enable with:
-# - KUBECTL_KUBERC=true
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
-KIND_CLUSTER ?= arcadedb-operator-test-e2e
+# The e2e tests run on a kind cluster with three workers in three zones, created by
+# hack/e2e-setup.sh with its own kubeconfig (the default kubeconfig is never touched),
+# with the operator image built locally and installed from charts/arcadedb-operator.
+KIND_CLUSTER ?= arcadedb-operator-e2e
+E2E_KUBECONFIG ?= $(shell pwd)/test/e2e/.tmp/kubeconfig
+E2E_IMG ?= arcadedb-operator:e2e
+E2E_START_IMAGE ?= arcadedata/arcadedb:26.12.1
+# The nightly image until 27.1.1 is released.
+E2E_UPGRADE_IMAGE ?= arcadedata/arcadedb:27.1.1-SNAPSHOT
+E2E_ENV = KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_KUBECONFIG=$(E2E_KUBECONFIG) E2E_IMG=$(E2E_IMG) \
+	E2E_START_IMAGE=$(E2E_START_IMAGE) E2E_UPGRADE_IMAGE=$(E2E_UPGRADE_IMAGE)
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
-	@command -v $(KIND) >/dev/null 2>&1 || { \
-		echo "Kind is not installed. Please install Kind manually."; \
-		exit 1; \
-	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
-	esac
+setup-test-e2e: ## Create (or reuse) the e2e kind cluster, load the images and install the operator chart
+	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed. Please install Kind manually."; exit 1; }
+	$(E2E_ENV) hack/e2e-setup.sh
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
+test-e2e: manifests generate fmt vet setup-test-e2e ## Run the e2e tests on kind; the cluster is kept when a test fails
+	KUBECONFIG=$(E2E_KUBECONFIG) E2E_START_IMAGE=$(E2E_START_IMAGE) E2E_UPGRADE_IMAGE=$(E2E_UPGRADE_IMAGE) \
+		go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 90m
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e

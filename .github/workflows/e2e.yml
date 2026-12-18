@@ -1,0 +1,49 @@
+name: E2E
+
+on:
+  pull_request:
+  schedule:
+    # Nightly: the upgrade target is the ArcadeDB nightly image.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: End-to-end on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind
+        uses: helm/kind-action@v1
+        with:
+          install_only: true
+
+      # Creates the kind cluster from test/e2e/kind-config.yaml (three workers in three
+      # zones), builds and loads the operator image, installs the chart and runs the tests.
+      - name: Run the e2e tests
+        run: make test-e2e
+
+      - name: Delete the kind cluster
+        if: always()
+        run: kind delete cluster --name arcadedb-operator-e2e || true

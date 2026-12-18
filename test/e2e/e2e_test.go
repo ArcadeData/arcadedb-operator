@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Arcade Data Ltd.
@@ -17,323 +16,600 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package e2e runs the operator against real ArcadeDB servers on a kind
+// cluster prepared by hack/e2e-setup.sh (make test-e2e).
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/ArcadeData/arcadedb-operator/test/utils"
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
 
-// namespace where the project is deployed in
-const namespace = "arcadedb-operator-system"
+const (
+	clusterName  = "db"
+	rootPassword = "e2e-root-password"
+	secretName   = "arcadedb-root"
+	operatorNS   = "arcadedb-operator-system"
+	// stepTimeout bounds the creation and each scale step.
+	stepTimeout      = 5 * time.Minute
+	upgradeTimeout   = 15 * time.Minute
+	quorumLostWithin = 3 * time.Minute
+	pollInterval     = 2 * time.Second
+	kubectlGet       = "get"
+)
 
-// serviceAccountName created for the project
-const serviceAccountName = "arcadedb-operator-controller-manager"
+var (
+	kubeconfig   string
+	k8s          client.Client
+	startImage   = envOr("E2E_START_IMAGE", "arcadedata/arcadedb:26.12.1")
+	upgradeImage = envOr("E2E_UPGRADE_IMAGE", "arcadedata/arcadedb:27.1.1-SNAPSHOT")
+)
 
-// metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "arcadedb-operator-controller-manager-metrics-service"
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
 
-// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "arcadedb-operator-metrics-binding"
+func TestMain(m *testing.M) {
+	kubeconfig = os.Getenv("KUBECONFIG")
+	if kubeconfig == "" || strings.Contains(kubeconfig, string(os.PathListSeparator)) {
+		fmt.Fprintln(os.Stderr, "KUBECONFIG must name the kubeconfig of the e2e kind cluster")
+		os.Exit(2)
+	}
+	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "load kubeconfig:", err)
+		os.Exit(2)
+	}
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		panic(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		panic(err)
+	}
+	k8s, err = client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "kubernetes client:", err)
+		os.Exit(2)
+	}
+	os.Exit(m.Run())
+}
 
-var _ = Describe("Manager", Ordered, func() {
-	var controllerPodName string
+// TestCreateThreeMembers: a new three-member cluster becomes Available with one leader.
+func TestCreateThreeMembers(t *testing.T) {
+	ns := newCluster(t, "e2e-create", startImage)
+	c := waitAvailable(t, ns, 3)
 
-	// Before running the tests, set up the environment by creating the namespace,
-	// enforce the restricted security policy to the namespace, installing CRDs,
-	// and deploying the controller.
-	BeforeAll(func() {
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
+	if len(c.Status.Members) != 3 {
+		t.Fatalf("members = %d, want 3", len(c.Status.Members))
+	}
+	leader := memberByPod(c, c.Status.Leader)
+	if leader == nil || leader.PeerID == "" {
+		t.Fatalf("leader %q is not a member with a peer id: %+v", c.Status.Leader, c.Status.Members)
+	}
+	for _, m := range c.Status.Members {
+		if !m.Ready || m.LeaderID != leader.PeerID {
+			t.Errorf("member %s: ready=%v leaderId=%q, want ready and leader %q", m.Pod, m.Ready, m.LeaderID, leader.PeerID)
+		}
+	}
+	peers := clusterPeers(t, ns, c.Status.Leader)
+	if len(peers) != 3 {
+		t.Errorf("the leader lists %d peers, want 3: %v", len(peers), peers)
+	}
+	leaders := 0
+	for _, p := range peers {
+		if p.Role == "LEADER" {
+			leaders++
+		}
+	}
+	if leaders != 1 {
+		t.Errorf("%d peers have role LEADER, want 1: %v", leaders, peers)
+	}
+}
 
-		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
+// TestScaleUpAndDown: 3 -> 5 -> 3 under write load. No existing pod restarts
+// on scale-up, three peers remain, and every acknowledged write is readable.
+func TestScaleUpAndDown(t *testing.T) {
+	ns := newCluster(t, "e2e-scale", startImage)
+	waitAvailable(t, ns, 3)
+	before := podIdentities(t, ns)
 
-		By("installing CRDs")
-		cmd = exec.Command("make", "install")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
+	load := StartWriteLoad(t, ns, clusterName, rootPassword)
+	defer func() {
+		if load != nil {
+			load.Stop()
+		}
+	}()
+	waitWrites(t, load, 20)
 
-		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
-	})
+	start := time.Now()
+	setReplicas(t, ns, 5)
+	waitAvailable(t, ns, 5)
+	t.Logf("scale-up 3 -> 5 took %s", time.Since(start).Round(time.Second))
 
-	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
-	// and deleting the namespace.
-	AfterAll(func() {
-		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
-		_, _ = utils.Run(cmd)
+	after := podIdentities(t, ns)
+	for pod, id := range before {
+		if after[pod] != id {
+			t.Errorf("pod %s restarted on scale-up: %s -> %s", pod, id, after[pod])
+		}
+	}
+	peers := clusterPeers(t, ns, getCluster(t, ns).Status.Leader)
+	if len(peers) != 5 {
+		t.Errorf("after scale-up the leader lists %d peers, want 5: %v", len(peers), peers)
+	}
 
-		By("undeploying the controller-manager")
-		cmd = exec.Command("make", "undeploy")
-		_, _ = utils.Run(cmd)
+	start = time.Now()
+	setReplicas(t, ns, 3)
+	c := waitAvailable(t, ns, 3)
+	t.Logf("scale-down 5 -> 3 took %s", time.Since(start).Round(time.Second))
+	waitWrites(t, load, load.Acked()+20)
 
-		By("uninstalling CRDs")
-		cmd = exec.Command("make", "uninstall")
-		_, _ = utils.Run(cmd)
+	peers = clusterPeers(t, ns, c.Status.Leader)
+	if len(peers) != 3 {
+		t.Errorf("after scale-down the leader lists %d peers, want 3: %v", len(peers), peers)
+	}
+	acked := load.Stop()
+	load = nil
+	VerifyAcked(t, ns, podNames(3), rootPassword, acked)
+}
 
-		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
+// TestUpgrade: 26.12.1 -> the nightly image under write load. Every member is
+// upgraded, the leadership changes exactly once, no acknowledged write is lost.
+func TestUpgrade(t *testing.T) {
+	ns := newCluster(t, "e2e-upgrade", startImage)
+	c := waitAvailable(t, ns, 3)
 
-	// After each test, check for failures and collect logs, events,
-	// and pod descriptions for debugging.
-	AfterEach(func() {
-		specReport := CurrentSpecReport()
-		if specReport.Failed() {
-			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-			controllerLogs, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Controller logs: %s", err)
-			}
+	load := StartWriteLoad(t, ns, clusterName, rootPassword)
+	defer func() {
+		if load != nil {
+			load.Stop()
+		}
+	}()
+	waitWrites(t, load, 20)
 
-			By("Fetching Kubernetes events")
-			cmd = exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
-			eventsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
-			}
+	leaders := []string{c.Status.Leader}
+	start := time.Now()
+	patchCluster(t, ns, fmt.Sprintf(`{"spec":{"image":%q}}`, upgradeImage))
 
-			By("Fetching curl-metrics logs")
-			cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-			metricsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get curl-metrics logs: %s", err)
-			}
+	deadline := start.Add(upgradeTimeout)
+	for {
+		c = getCluster(t, ns)
+		if l := c.Status.Leader; l != "" && !slices.Contains(leaders, l) {
+			leaders = append(leaders, l)
+			t.Logf("%s: leader is now %s", time.Since(start).Round(time.Second), l)
+		}
+		if upgradeFinished(t, ns, c) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("upgrade not finished after %s: %s", upgradeTimeout, describe(c))
+		}
+		time.Sleep(pollInterval)
+	}
+	t.Logf("upgrade took %s; leaders seen: %v", time.Since(start).Round(time.Second), leaders)
 
-			By("Fetching controller manager pod description")
-			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", namespace)
-			podDescription, err := utils.Run(cmd)
-			if err == nil {
-				fmt.Println("Pod description:\n", podDescription)
-			} else {
-				fmt.Println("Failed to describe controller pod")
+	if len(leaders) != 2 {
+		t.Errorf("observed %d distinct leaders %v during the upgrade, want 2 (exactly one leader change)",
+			len(leaders), leaders)
+	}
+	if n := len(clusterEvents(t, ns, start, "TransferLeader")); n != 1 {
+		t.Errorf("%d TransferLeader events during the upgrade, want 1", n)
+	}
+	if n := len(clusterEvents(t, ns, start, "UpgradePod")); n != 3 {
+		t.Errorf("%d UpgradePod events, want 3", n)
+	}
+	if len(clusterEvents(t, ns, start, "UpgradeComplete")) == 0 {
+		t.Error("no UpgradeComplete event")
+	}
+	waitWrites(t, load, load.Acked()+20)
+	acked := load.Stop()
+	load = nil
+	VerifyAcked(t, ns, podNames(3), rootPassword, acked)
+}
+
+// TestKillTwoOfThree: two members are force-deleted and cannot come back
+// (their nodes are cordoned and their volumes are node-local). The cluster
+// reports QuorumLost and the operator takes no membership or upgrade action.
+func TestKillTwoOfThree(t *testing.T) {
+	ns := newCluster(t, "e2e-kill", startImage)
+	c := waitAvailable(t, ns, 3)
+
+	// Kill the leader and one follower, so the survivor is a follower.
+	victims := []string{c.Status.Leader}
+	for _, m := range c.Status.Members {
+		if m.Pod != c.Status.Leader {
+			victims = append(victims, m.Pod)
+			break
+		}
+	}
+	nodes := make([]string, 0, len(victims))
+	for _, pod := range victims {
+		p := &corev1.Pod{}
+		if err := k8s.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: pod}, p); err != nil {
+			t.Fatal(err)
+		}
+		nodes = append(nodes, p.Spec.NodeName)
+	}
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if out, err := kubectl("uncordon", n); err != nil {
+				t.Logf("uncordon %s: %v: %s", n, err, out)
 			}
 		}
 	})
+	for _, n := range nodes {
+		mustKubectl(t, "cordon", n)
+	}
+	killedAt := time.Now()
+	del := append([]string{"-n", ns, "delete", "pod", "--grace-period=0", "--force", "--wait=false"}, victims...)
+	mustKubectl(t, del...)
+	t.Logf("killed %v on nodes %v", victims, nodes)
 
-	SetDefaultEventuallyTimeout(2 * time.Minute)
-	SetDefaultEventuallyPollingInterval(time.Second)
-
-	Context("Manager", func() {
-		It("should run successfully", func() {
-			By("validating that the controller-manager pod is running as expected")
-			verifyControllerUp := func(g Gomega) {
-				By("getting the name of the controller-manager pod")
-				cmd := exec.Command("kubectl", "get",
-					"pods", "-l", "control-plane=controller-manager",
-					"-o", "go-template={{ range .items }}"+
-						"{{ if not .metadata.deletionTimestamp }}"+
-						"{{ .metadata.name }}"+
-						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", namespace,
-				)
-
-				podOutput, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod information")
-				podNames := utils.GetNonEmptyLines(podOutput)
-				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
-				controllerPodName = podNames[0]
-				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
-
-				By("validating the pod's status")
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
-			}
-			Eventually(verifyControllerUp).Should(Succeed())
-		})
-
-		It("should ensure the metrics endpoint is serving metrics", func() {
-			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
-			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=arcadedb-operator-metrics-reader",
-				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
-			)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
-
-			By("validating that the metrics service is available")
-			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
-
-			By("getting the service account token")
-			token, err := serviceAccountToken()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(token).NotTo(BeEmpty())
-
-			By("ensuring the controller pod is ready")
-			verifyControllerPodReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("True"), "Controller pod not ready")
-			}
-			Eventually(verifyControllerPodReady, 3*time.Minute, time.Second).Should(Succeed())
-
-			By("verifying that the controller manager is serving the metrics server")
-			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("Serving metrics server"),
-					"Metrics server not yet started")
-			}
-			Eventually(verifyMetricsServerStarted, 3*time.Minute, time.Second).Should(Succeed())
-
-			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
-
-			By("creating the curl-metrics pod to access the metrics endpoint")
-			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
-				"--namespace", namespace,
-				"--image=curlimages/curl:latest",
-				"--overrides",
-				fmt.Sprintf(`{
-					"spec": {
-						"containers": [{
-							"name": "curl",
-							"image": "curlimages/curl:latest",
-							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
-							"securityContext": {
-								"readOnlyRootFilesystem": true,
-								"allowPrivilegeEscalation": false,
-								"capabilities": {
-									"drop": ["ALL"]
-								},
-								"runAsNonRoot": true,
-								"runAsUser": 1000,
-								"seccompProfile": {
-									"type": "RuntimeDefault"
-								}
-							}
-						}],
-						"serviceAccountName": "%s"
-					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
-
-			By("waiting for the curl-metrics pod to complete.")
-			verifyCurlUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
-					"-o", "jsonpath={.status.phase}",
-					"-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Succeeded"), "curl pod in wrong status")
-			}
-			Eventually(verifyCurlUp, 5*time.Minute).Should(Succeed())
-
-			By("getting the metrics by checking curl-metrics logs")
-			verifyMetricsAvailable := func(g Gomega) {
-				metricsOutput, err := getMetricsOutput()
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-				g.Expect(metricsOutput).NotTo(BeEmpty())
-				g.Expect(metricsOutput).To(ContainSubstring("< HTTP/1.1 200 OK"))
-			}
-			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
-		})
-
-		// +kubebuilder:scaffold:e2e-webhooks-checks
-
-		// TODO: Customize the e2e test suite with scenarios specific to your project.
-		// Consider applying sample/CR(s) and check their status and/or verifying
-		// the reconciliation by using the metrics, i.e.:
-		// metricsOutput, err := getMetricsOutput()
-		// Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-		// Expect(metricsOutput).To(ContainSubstring(
-		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
-		//    strings.ToLower(<Kind>),
-		// ))
+	var lostAt time.Time
+	waitFor(t, quorumLostWithin, "QuorumLost=True", func() (bool, string) {
+		c = getCluster(t, ns)
+		if meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionQuorumLost) {
+			lostAt = time.Now()
+			return true, ""
+		}
+		return false, describe(c)
 	})
-})
+	t.Logf("QuorumLost=True %s after the kill: %s", lostAt.Sub(killedAt).Round(time.Second), describe(c))
+	if meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) {
+		t.Error("Available is True while the quorum is lost")
+	}
 
-// serviceAccountToken returns a token for the specified service account in the given namespace.
-// It uses the Kubernetes TokenRequest API to generate a token by directly sending a request
-// and parsing the resulting token from the API response.
-func serviceAccountToken() (string, error) {
-	const tokenRequestRawString = `{
-		"apiVersion": "authentication.k8s.io/v1",
-		"kind": "TokenRequest"
-	}`
+	// Several reconciles (15s apart while not Available) must pass without an action.
+	time.Sleep(60 * time.Second)
+	actions := []string{"RemovePeer", "UpgradePod", "TransferLeader", "ShrinkStatefulSet", "ScaleUp", "DeletePVC"}
+	for _, reason := range actions {
+		if evs := clusterEvents(t, ns, killedAt, reason); len(evs) > 0 {
+			t.Errorf("operator emitted %d %s events after the kill: %s", len(evs), reason, evs[0].Message)
+		}
+	}
+	sts := &appsv1.StatefulSet{}
+	if err := k8s.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: clusterName}, sts); err != nil {
+		t.Fatal(err)
+	}
+	if *sts.Spec.Replicas != 3 {
+		t.Errorf("StatefulSet replicas = %d, want 3", *sts.Spec.Replicas)
+	}
+	for _, pod := range victims {
+		p := &corev1.Pod{}
+		err := k8s.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: pod}, p)
+		if err == nil && podReady(p) {
+			t.Errorf("%s came back Ready on %s: the kill was not blocked", pod, p.Spec.NodeName)
+		}
+	}
+	c = getCluster(t, ns)
+	if !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionQuorumLost) {
+		t.Errorf("QuorumLost no longer True: %s", describe(c))
+	}
+}
 
-	By("creating temporary file to store the token request")
-	secretName := fmt.Sprintf("%s-token-request", serviceAccountName)
-	tokenRequestFile := filepath.Join("/tmp", secretName)
-	err := os.WriteFile(tokenRequestFile, []byte(tokenRequestRawString), os.FileMode(0o644))
+// newCluster creates namespace ns with the credentials Secret and a
+// three-member ArcadeDBCluster, and deletes the namespace when the test ends.
+func newCluster(t *testing.T, ns, image string) string {
+	t.Helper()
+	ctx := context.Background()
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatalf("create namespace %s: %v", ns, err)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			dumpDiagnostics(t, ns)
+		}
+		if os.Getenv("E2E_KEEP_NAMESPACES") == "true" {
+			return
+		}
+		_ = k8s.Delete(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	})
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: secretName},
+		StringData: map[string]string{"rootPassword": rootPassword},
+	}
+	if err := k8s.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	c := &v1alpha1.ArcadeDBCluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: clusterName},
+		Spec: v1alpha1.ArcadeDBClusterSpec{
+			Image:             image,
+			Replicas:          3,
+			CredentialsSecret: secretName,
+			Storage:           v1alpha1.StorageSpec{Size: resource.MustParse("1Gi")},
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("250m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+				Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			},
+			// The image sizes the heap from the container limit; keep it well inside.
+			HA: v1alpha1.HASpec{ExtraArgs: []string{"-Xms256m", "-Xmx512m"}},
+		},
+	}
+	if err := k8s.Create(ctx, c); err != nil {
+		t.Fatalf("create ArcadeDBCluster: %v", err)
+	}
+	return ns
+}
+
+func getCluster(t *testing.T, ns string) *v1alpha1.ArcadeDBCluster {
+	t.Helper()
+	c := &v1alpha1.ArcadeDBCluster{}
+	if err := k8s.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: clusterName}, c); err != nil {
+		t.Fatalf("get ArcadeDBCluster: %v", err)
+	}
+	return c
+}
+
+func patchCluster(t *testing.T, ns, patch string) {
+	t.Helper()
+	c := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: clusterName}}
+	if err := k8s.Patch(context.Background(), c, client.RawPatch(types.MergePatchType, []byte(patch))); err != nil {
+		t.Fatalf("patch ArcadeDBCluster %s: %v", patch, err)
+	}
+}
+
+func setReplicas(t *testing.T, ns string, n int32) {
+	t.Helper()
+	patchCluster(t, ns, fmt.Sprintf(`{"spec":{"replicas":%d}}`, n))
+}
+
+// waitFor polls cond every pollInterval until it holds, failing with its last message after timeout.
+func waitFor(t *testing.T, timeout time.Duration, what string, cond func() (bool, string)) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		ok, msg := cond()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s not reached within %s: %s", what, timeout, msg)
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
+// waitAvailable waits for the cluster to be Available with exactly n Ready
+// members, a leader, and no scale or upgrade in progress, within stepTimeout.
+func waitAvailable(t *testing.T, ns string, n int) *v1alpha1.ArcadeDBCluster {
+	t.Helper()
+	var c *v1alpha1.ArcadeDBCluster
+	start := time.Now()
+	waitFor(t, stepTimeout, fmt.Sprintf("Available with %d members", n), func() (bool, string) {
+		c = getCluster(t, ns)
+		ready := 0
+		for _, m := range c.Status.Members {
+			if m.Ready {
+				ready++
+			}
+		}
+		ok := c.Status.ObservedGeneration == c.Generation &&
+			meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) &&
+			meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionProgressing) &&
+			c.Status.Leader != "" && len(c.Status.Members) == n && ready == n &&
+			c.Status.ScaleDown == nil && c.Status.Upgrade == nil
+		return ok, describe(c)
+	})
+	t.Logf("Available with %d members after %s, leader %s", n, time.Since(start).Round(time.Second), c.Status.Leader)
+	return c
+}
+
+// upgradeFinished reports whether the upgrade is over: no upgrade state, every
+// pod on the new image and Ready, and the cluster Available.
+func upgradeFinished(t *testing.T, ns string, c *v1alpha1.ArcadeDBCluster) bool {
+	t.Helper()
+	if c.Status.ObservedGeneration != c.Generation || c.Status.Upgrade != nil ||
+		!meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) ||
+		!meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionUpgrading) {
+		return false
+	}
+	pods := &corev1.PodList{}
+	if err := k8s.List(context.Background(), pods, client.InNamespace(ns)); err != nil {
+		t.Fatal(err)
+	}
+	if len(pods.Items) != 3 {
+		return false
+	}
+	for _, p := range pods.Items {
+		if p.Spec.Containers[0].Image != upgradeImage || !podReady(&p) {
+			return false
+		}
+	}
+	for _, m := range c.Status.Members {
+		if !m.Ready || m.Version != imageTag(upgradeImage) {
+			return false
+		}
+	}
+	return true
+}
+
+func imageTag(image string) string { return image[strings.LastIndex(image, ":")+1:] }
+
+func podReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func memberByPod(c *v1alpha1.ArcadeDBCluster, pod string) *v1alpha1.MemberStatus {
+	for i := range c.Status.Members {
+		if c.Status.Members[i].Pod == pod {
+			return &c.Status.Members[i]
+		}
+	}
+	return nil
+}
+
+func podNames(n int) []string {
+	names := make([]string, n)
+	for i := range n {
+		names[i] = fmt.Sprintf("%s-%d", clusterName, i)
+	}
+	return names
+}
+
+// podIdentities maps each pod to its UID and container restart count.
+func podIdentities(t *testing.T, ns string) map[string]string {
+	t.Helper()
+	pods := &corev1.PodList{}
+	if err := k8s.List(context.Background(), pods, client.InNamespace(ns)); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]string{}
+	for _, p := range pods.Items {
+		restarts := int32(0)
+		for _, cs := range p.Status.ContainerStatuses {
+			restarts += cs.RestartCount
+		}
+		ids[p.Name] = fmt.Sprintf("uid=%s restarts=%d", p.UID, restarts)
+	}
+	return ids
+}
+
+func waitWrites(t *testing.T, load *WriteLoad, n int) {
+	t.Helper()
+	waitFor(t, 2*time.Minute, fmt.Sprintf("%d acknowledged writes", n), func() (bool, string) {
+		return load.Acked() >= n, fmt.Sprintf("%d acknowledged", load.Acked())
+	})
+}
+
+type peer struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// clusterPeers reads the peers from GET /api/v1/cluster on pod.
+func clusterPeers(t *testing.T, ns, pod string) []peer {
+	t.Helper()
+	pf := startPortForward(t, ns, "pod/"+pod, 2480)
+	defer pf.stop()
+	var peers []peer
+	err := retry(30*time.Second, func() error {
+		req, err := http.NewRequest(http.MethodGet, pf.url()+"/api/v1/cluster", nil)
+		if err != nil {
+			return err
+		}
+		req.SetBasicAuth("root", rootPassword)
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, body)
+		}
+		var s struct {
+			Peers []peer `json:"peers"`
+		}
+		if err := json.Unmarshal(body, &s); err != nil {
+			return err
+		}
+		peers = s.Peers
+		return nil
+	})
 	if err != nil {
-		return "", err
+		t.Fatalf("GET /api/v1/cluster on %s: %v", pod, err)
 	}
-
-	var out string
-	verifyTokenCreation := func(g Gomega) {
-		By("executing kubectl command to create the token")
-		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
-			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
-			namespace,
-			serviceAccountName,
-		), "-f", tokenRequestFile)
-
-		output, err := cmd.CombinedOutput()
-		g.Expect(err).NotTo(HaveOccurred())
-
-		By("parsing the JSON output to extract the token")
-		var token tokenRequest
-		err = json.Unmarshal(output, &token)
-		g.Expect(err).NotTo(HaveOccurred())
-
-		out = token.Status.Token
-	}
-	Eventually(verifyTokenCreation).Should(Succeed())
-
-	return out, err
+	return peers
 }
 
-// getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
-func getMetricsOutput() (string, error) {
-	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-	return utils.Run(cmd)
+// clusterEvents returns the Events with reason on the ArcadeDBCluster last seen at or after since.
+func clusterEvents(t *testing.T, ns string, since time.Time, reason string) []corev1.Event {
+	t.Helper()
+	list := &corev1.EventList{}
+	if err := k8s.List(context.Background(), list, client.InNamespace(ns)); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := since.Truncate(time.Second)
+	var out []corev1.Event
+	for _, e := range list.Items {
+		if e.InvolvedObject.Kind != "ArcadeDBCluster" || e.Reason != reason {
+			continue
+		}
+		last := e.LastTimestamp.Time
+		if last.IsZero() {
+			last = e.EventTime.Time
+		}
+		if !last.Before(cutoff) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
-// tokenRequest is a simplified representation of the Kubernetes TokenRequest API response,
-// containing only the token field that we need to extract.
-type tokenRequest struct {
-	Status struct {
-		Token string `json:"token"`
-	} `json:"status"`
+func describe(c *v1alpha1.ArcadeDBCluster) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "phase=%s leader=%q gen=%d/%d",
+		c.Status.Phase, c.Status.Leader, c.Status.ObservedGeneration, c.Generation)
+	for _, cd := range c.Status.Conditions {
+		fmt.Fprintf(&b, " %s=%s(%s: %s)", cd.Type, cd.Status, cd.Reason, cd.Message)
+	}
+	for _, m := range c.Status.Members {
+		fmt.Fprintf(&b, " [%s ready=%v version=%s]", m.Pod, m.Ready, m.Version)
+	}
+	if u := c.Status.Upgrade; u != nil {
+		fmt.Fprintf(&b, " upgrade={step=%s pod=%s}", u.Step, u.CurrentPod)
+	}
+	if s := c.Status.ScaleDown; s != nil {
+		fmt.Fprintf(&b, " scaleDown={target=%d removing=%s step=%s}", s.TargetReplicas, s.Removing, s.Step)
+	}
+	return b.String()
+}
+
+func kubectl(args ...string) (string, error) {
+	out, err := exec.Command("kubectl", append([]string{"--kubeconfig", kubeconfig}, args...)...).CombinedOutput()
+	return string(out), err
+}
+
+func mustKubectl(t *testing.T, args ...string) {
+	t.Helper()
+	if out, err := kubectl(args...); err != nil {
+		t.Fatalf("kubectl %v: %v: %s", args, err, out)
+	}
+}
+
+// dumpDiagnostics logs the cluster, its pods, the Events and the operator log tail.
+func dumpDiagnostics(t *testing.T, ns string) {
+	for _, args := range [][]string{
+		{"-n", ns, kubectlGet, "arcadedbcluster", "-o", "yaml"},
+		{"-n", ns, kubectlGet, "pods", "-o", "wide"},
+		{"-n", ns, kubectlGet, "events", "--sort-by=.lastTimestamp"},
+		{"-n", operatorNS, "logs", "deploy/arcadedb-operator", "--tail=200"},
+	} {
+		out, err := kubectl(args...)
+		t.Logf("kubectl %s (err=%v):\n%s", strings.Join(args, " "), err, strings.Join(lines(out), "\n"))
+	}
 }
