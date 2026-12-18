@@ -249,3 +249,28 @@ func TestFakeStatusReturnsDeepCopy(t *testing.T) {
 		t.Errorf("fake mutated: %+v", o)
 	}
 }
+
+// A real 26.12.1 leader reports each follower's replicationRttMs as a float,
+// which the generated drivers type declares as an int: decoding through it
+// failed, so the leader was never observed and the cluster had no leader.
+func TestStatusDecodesRealLeaderAnswer(t *testing.T) {
+	b, err := os.ReadFile("testdata/cluster-status-26.12.1-leader.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, c := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+	m, err := c.Status(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const leader = "db-1.db-headless.probe.svc.cluster.local_2434"
+	if !m.IsLeader || m.PeerID != leader || m.LeaderID != leader || m.AppliedIndex != 6 {
+		t.Errorf("member %+v", m)
+	}
+	if len(m.Peers) != 3 || m.Peers[1].ID != "db-2.db-headless.probe.svc.cluster.local_2434" || len(m.Peers[1].Capabilities) == 0 {
+		t.Errorf("peers %+v", m.Peers)
+	}
+}

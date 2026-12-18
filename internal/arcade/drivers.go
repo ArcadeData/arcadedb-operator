@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -70,45 +71,70 @@ func statusError(what string, code int, body []byte) error {
 	return fmt.Errorf("%s: HTTP %d: %s", what, code, msg)
 }
 
+// clusterStatus is the part of GET /api/v1/cluster the operator reads. The
+// answer is decoded here rather than through the generated type, which fails
+// on fields the operator never reads (a 26.12.1 leader reports
+// peers[].replicationRttMs as a float where the generated type has an int).
+type clusterStatus struct {
+	LocalPeerID         string   `json:"localPeerId"`
+	IsLeader            bool     `json:"isLeader"`
+	LeaderID            *string  `json:"leaderId"`
+	RaftState           string   `json:"raftState"`
+	LocalAppliedIndex   int64    `json:"localAppliedIndex"`
+	LocalCommitIndex    int64    `json:"localCommitIndex"`
+	LeaderCommitIndex   int64    `json:"leaderCommitIndex"`
+	LocalReplicationLag int64    `json:"localReplicationLag"`
+	Capabilities        []string `json:"capabilities"`
+	Peers               []struct {
+		ID           string   `json:"id"`
+		Address      string   `json:"address"`
+		HTTPAddress  *string  `json:"httpAddress"`
+		Capabilities []string `json:"capabilities"`
+		Lagging      *bool    `json:"lagging"`
+	} `json:"peers"`
+}
+
 func (d *driversClient) Status(ctx context.Context, endpoint string) (*Member, error) {
 	what := "GET " + endpoint + "/api/v1/cluster"
 	api, err := d.api(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
 	}
-	resp, err := api.GetClusterStatusWithResponse(ctx, nil)
+	resp, err := api.GetClusterStatus(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
 	}
-	code := resp.StatusCode()
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("%s: read body: %w", what, err)
+	}
+	code := resp.StatusCode
 	if code < 200 || code > 299 {
-		return nil, statusError(what, code, resp.Body)
+		return nil, statusError(what, code, body)
 	}
-	if resp.JSON200 == nil {
-		return nil, fmt.Errorf("%s: HTTP %d: unexpected response body", what, code)
+	var s clusterStatus
+	if err := json.Unmarshal(body, &s); err != nil {
+		return nil, fmt.Errorf("%s: HTTP %d: unexpected response body: %w", what, code, err)
 	}
-	s := resp.JSON200
 	m := &Member{
-		PeerID:            s.LocalPeerId,
+		PeerID:            s.LocalPeerID,
 		IsLeader:          s.IsLeader,
 		RaftState:         s.RaftState,
-		AppliedIndex:      int64(s.LocalAppliedIndex),
-		CommitIndex:       int64(s.LocalCommitIndex),
-		LeaderCommitIndex: int64(s.LeaderCommitIndex),
-		Lag:               int64(s.LocalReplicationLag),
+		AppliedIndex:      s.LocalAppliedIndex,
+		CommitIndex:       s.LocalCommitIndex,
+		LeaderCommitIndex: s.LeaderCommitIndex,
+		Lag:               s.LocalReplicationLag,
 		Capabilities:      s.Capabilities,
 	}
-	if s.LeaderId != nil {
-		m.LeaderID = *s.LeaderId
+	if s.LeaderID != nil {
+		m.LeaderID = *s.LeaderID
 	}
 	m.Peers = make([]Peer, 0, len(s.Peers))
 	for _, p := range s.Peers {
-		peer := Peer{ID: p.Id, Address: p.Address}
-		if p.HttpAddress != nil {
-			peer.HTTPAddress = *p.HttpAddress
-		}
-		if p.Capabilities != nil {
-			peer.Capabilities = *p.Capabilities
+		peer := Peer{ID: p.ID, Address: p.Address, Capabilities: p.Capabilities}
+		if p.HTTPAddress != nil {
+			peer.HTTPAddress = *p.HTTPAddress
 		}
 		if p.Lagging != nil {
 			peer.Lagging = *p.Lagging
