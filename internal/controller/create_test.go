@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -294,7 +295,59 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
 		Expect(sts.Spec.Template.Spec.Containers[0].Command).To(Equal(before))
 	})
+
+	// On a real cluster the StatefulSet controller writes the StatefulSet's status
+	// between our read and our update: that conflict is a retry, not a reconcile error.
+	It("requeues without an error when the StatefulSet update conflicts", func() {
+		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
+		createCluster(3)
+		reconcileOnce()
+		c := get()
+		c.Spec.Image = "arcadedata/arcadedb:27.1.1"
+		Expect(k8sClient.Update(context.Background(), c)).To(Succeed())
+
+		r.Client = interceptor.NewClient(watchClient(), interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*appsv1.StatefulSet); ok {
+					return apierrors.NewConflict(appsv1.Resource("statefulsets"), obj.GetName(), fmt.Errorf("the object has been modified"))
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueConflict))
+	})
+
+	// Deleting a namespace removes the owned objects before the cluster: recreating
+	// them is refused, and the refusal is no reconcile error.
+	It("stops without an error while the namespace is terminating", func() {
+		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
+		createCluster(3)
+		r.Client = interceptor.NewClient(watchClient(), interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Service); ok {
+					return &apierrors.StatusError{ErrStatus: metav1.Status{
+						Status: metav1.StatusFailure, Code: 403, Reason: metav1.StatusReasonForbidden,
+						Message: "unable to create new content in namespace because it is being terminated",
+						Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{Type: corev1.NamespaceTerminatingCause}}},
+					}}
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		})
+		res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeZero())
+	})
 })
+
+// watchClient is a client of the test API server that interceptor.NewClient accepts.
+func watchClient() client.WithWatch {
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+	Expect(err).NotTo(HaveOccurred())
+	return c
+}
 
 // staleClient serves a stored, outdated ArcadeDBCluster on Get, as a lagging cache would.
 type staleClient struct {
