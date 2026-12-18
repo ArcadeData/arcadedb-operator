@@ -14,6 +14,7 @@ spec:
       port: {{ .Values.metrics.port }}
       targetPort: metrics
       protocol: TCP
+{{- if not .Values.watchNamespace }}
 ---
 {{- /* The secure metrics endpoint authenticates callers through the API server. */}}
 apiVersion: rbac.authorization.k8s.io/v1
@@ -44,4 +45,5 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "arcadedb-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

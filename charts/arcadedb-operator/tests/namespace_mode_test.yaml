@@ -49,3 +49,11 @@ tests:
           content:
             name: WATCH_NAMESPACE
             value: team-a
+  - it: serves metrics without the authn filter
+    template: templates/deployment.yaml
+    set:
+      metrics.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-secure=false
