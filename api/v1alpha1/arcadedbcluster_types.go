@@ -192,8 +192,10 @@ func (p UpgradePolicy) ShouldPauseOnFailure() bool {
 
 // MemberStatus is the observed state of one cluster member.
 type MemberStatus struct {
-	Pod          string   `json:"pod"`
-	PeerID       string   `json:"peerId,omitempty"`
+	Pod    string `json:"pod"`
+	PeerID string `json:"peerId,omitempty"`
+	// leaderId is the peer id of the leader this member reports; empty until it heard from one.
+	LeaderID     string   `json:"leaderId,omitempty"`
 	Version      string   `json:"version,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	AppliedIndex int64    `json:"appliedIndex,omitempty"`

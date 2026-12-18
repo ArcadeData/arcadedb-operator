@@ -69,6 +69,7 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		m := v1alpha1.MemberStatus{Pod: o.Pod.Name, Version: podVersion(o.Pod)}
 		if o.answered() {
 			m.PeerID = o.Member.PeerID
+			m.LeaderID = o.Member.LeaderID
 			m.Capabilities = o.Member.Capabilities
 			m.AppliedIndex = o.Member.AppliedIndex
 			m.Lag = max(0, o.Member.LeaderCommitIndex-o.Member.AppliedIndex)

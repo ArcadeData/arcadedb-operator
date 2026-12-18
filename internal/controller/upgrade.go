@@ -85,68 +85,69 @@ func (v *upgradeView) live(name string) *corev1.Pod {
 // member. Before every deletion it re-checks, on this reconcile's observation,
 // that the cluster is Available, that the pod does not lead and that the other
 // Ready members are a majority. Progress lives in status.upgrade, so a
-// restarted operator resumes from the recorded step.
-func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient) (done bool, err error) {
-	resume := c.Annotations[AnnotationResumeUpgrade] == "true"
-	if _, ok := c.Annotations[AnnotationResumeUpgrade]; ok {
-		if err := r.removeResumeAnnotation(ctx, c); err != nil {
-			if apierrors.IsConflict(err) {
-				// The status write fails on the same stale read and requeues.
-				return false, nil
-			}
-			return false, err
-		}
-	}
-
+// restarted operator resumes from the recorded step. resumed is true when a
+// paused step was resumed by the annotation, which the caller removes once
+// the status carrying the resume is stored.
+func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient) (done, resumed bool, err error) {
 	target := sts.Status.UpdateRevision
 	u := c.Status.Upgrade
-	if target == "" {
-		// No revision to compare with yet; an upgrade in progress waits for one.
+	if target == "" || sts.Status.ObservedGeneration < sts.Generation {
+		// The update revision is unknown, or stale until the StatefulSet controller observed the current spec.
 		if u == nil {
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
+		} else {
+			setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod,
+				fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", sts.Generation))
 		}
-		return u == nil, nil
+		return u == nil, false, nil
 	}
 	v, err := r.upgradeView(ctx, c, sts, target)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	if u == nil {
 		if !v.anyOutdated() {
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
-			return true, nil
+			return true, false, nil
 		}
 		if c.Status.ScaleDown != nil {
 			setUpgrading(c, metav1.ConditionFalse, reasonWaitingForScaleDown,
 				fmt.Sprintf("the upgrade to revision %s waits for the scale-down to finish", target))
-			return false, nil
+			return false, false, nil
 		}
 		// Only recorded: nothing is deleted before the status write that carries the start succeeds.
 		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		r.event(c, corev1.EventTypeNormal, reasonUpgradeStarted, "Started the upgrade to revision "+target)
-		return false, nil
+		return false, false, nil
 	}
 	if u.TargetRevision != target {
 		r.event(c, corev1.EventTypeNormal, "UpgradeRetargeted", fmt.Sprintf("Revision changed from %s to %s during the upgrade", u.TargetRevision, target))
 		*u = v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
-		return false, nil
+		return false, false, nil
 	}
 	if u.StartedAt.IsZero() {
 		u.StartedAt = r.metaNow()
 	}
 
 	v.pruneTimedOut(c, u)
+	// A step that is over in this reconcile completes, even when it crossed its
+	// timeout; once paused, it stays paused until resumed.
+	if !paused(c) {
+		r.finishStep(c, v, u)
+	}
 	if r.stepTimedOut(c, u) {
 		if c.Spec.UpgradePolicy.ShouldPauseOnFailure() {
-			if !resume {
+			if c.Annotations[AnnotationResumeUpgrade] != "true" {
 				r.pause(c, u)
-				return false, nil
+				return false, false, nil
 			}
-			u.StartedAt = r.metaNow()
+			resumed = true
 			r.event(c, corev1.EventTypeNormal, "UpgradeResumed", "Resumed the upgrade at step "+describeStep(u))
+			u.StartedAt = r.metaNow()
+			r.finishStep(c, v, u)
 		} else {
 			r.skipTimedOut(c, u)
 		}
@@ -155,20 +156,31 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	if c.Status.Upgrade != nil && len(c.Status.Upgrade.TimedOut) > 0 {
 		setScaleDegraded(c, reasonUpgradeStepTimedOut, "upgrade steps timed out on "+strings.Join(c.Status.Upgrade.TimedOut, ", "))
 	}
-	return done, err
+	return done, resumed, err
+}
+
+// finishStep ends a WaitReady whose pod settled, and records the end of a
+// leadership transfer once another member leads, observing how long each took.
+func (r *ArcadeDBClusterReconciler) finishStep(c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState) {
+	switch {
+	case u.Step == stepWaitReady && v.settled(c, u.CurrentPod) && available(c):
+		upgradeStepSeconds.WithLabelValues(stepWaitReady).Observe(r.now().Sub(u.StartedAt.Time).Seconds())
+		u.Step, u.CurrentPod, u.StartedAt = stepSelectPod, "", r.metaNow()
+	case u.Step == stepTransferLeader && u.TransferTarget != "" && c.Status.Leader != "" && c.Status.Leader != u.CurrentPod:
+		// The step goes on with the restart of the former leader, timed from now.
+		upgradeStepSeconds.WithLabelValues(stepTransferLeader).Observe(r.now().Sub(u.StartedAt.Time).Seconds())
+		u.TransferTarget, u.StartedAt = "", r.metaNow()
+	}
 }
 
 // advanceUpgrade runs the recorded step, and the selection of the next action once it is over.
 func (r *ArcadeDBClusterReconciler) advanceUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, v *upgradeView, u *v1alpha1.UpgradeState) (bool, error) {
 	switch u.Step {
 	case stepWaitReady:
-		if !v.settled(c, u.CurrentPod) || !available(c) {
-			setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod,
-				fmt.Sprintf("waiting for %s to be Ready, caught up and reporting capabilities on revision %s", u.CurrentPod, v.target))
-			return false, nil
-		}
-		upgradeStepSeconds.WithLabelValues(stepWaitReady).Observe(r.now().Sub(u.StartedAt.Time).Seconds())
-		u.Step, u.CurrentPod, u.StartedAt = stepSelectPod, "", r.metaNow()
+		// finishStep moved a settled pod on to SelectPod already.
+		setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod,
+			fmt.Sprintf("waiting for %s to be Ready, caught up, following leader %s and reporting capabilities on revision %s", u.CurrentPod, c.Status.Leader, v.target))
+		return false, nil
 	case stepTransferLeader:
 		return r.upgradeLeader(ctx, c, cl, v, u)
 	}
@@ -231,10 +243,7 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForQuorum, fmt.Sprintf("waiting for the cluster to be Available with a leader before moving the leadership off %s", old))
 		return false, nil
 	case leader != old:
-		if u.TransferTarget != "" {
-			upgradeStepSeconds.WithLabelValues(stepTransferLeader).Observe(r.now().Sub(u.StartedAt.Time).Seconds())
-			u.TransferTarget = ""
-		}
+		u.TransferTarget = ""
 		p := v.live(old)
 		if p == nil || v.revision(p) == v.target {
 			// Restarted meanwhile by someone else: choose again.
@@ -246,7 +255,11 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 		return false, nil
 	}
 
-	to := v.transferTarget(c, old)
+	// The target stays while it is settled, so the request does not chase lag noise.
+	to := memberOf(c, u.TransferTarget)
+	if to == nil || to.Pod == old || to.PeerID == "" || !v.settled(c, to.Pod) {
+		to = v.transferTarget(c, old)
+	}
 	if to == nil {
 		setUpgrading(c, metav1.ConditionTrue, reasonTransferringLeader, fmt.Sprintf("no upgraded, Ready and caught-up member to take the leadership from %s", old))
 		return false, nil
@@ -357,18 +370,16 @@ func (r *ArcadeDBClusterReconciler) skipTimedOut(c *v1alpha1.ArcadeDBCluster, u 
 	u.Step, u.CurrentPod, u.TransferTarget, u.StartedAt = stepSelectPod, "", "", r.metaNow()
 }
 
-// removeResumeAnnotation drops the resume annotation, failing with a conflict
-// if the cluster changed since it was read. c keeps its computed status and
-// takes the new resourceVersion, so the status write that follows is not stale.
+// removeResumeAnnotation drops the resume annotation once the status that
+// resumed the upgrade is stored. The merge patch touches only that key, so it
+// needs no resourceVersion; c is left as it is.
 func (r *ArcadeDBClusterReconciler) removeResumeAnnotation(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
 	cp := c.DeepCopy()
-	patch := client.MergeFromWithOptions(c.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	patch := client.MergeFrom(c.DeepCopy())
 	delete(cp.Annotations, AnnotationResumeUpgrade)
 	if err := r.Patch(ctx, cp, patch); err != nil {
 		return fmt.Errorf("remove annotation %s: %w", AnnotationResumeUpgrade, err)
 	}
-	c.Annotations = cp.Annotations
-	c.ResourceVersion = cp.ResourceVersion
 	return nil
 }
 
@@ -432,7 +443,12 @@ func (v *upgradeView) settled(c *v1alpha1.ArcadeDBCluster, name string) bool {
 		return false
 	}
 	m := memberOf(c, name)
-	return m != nil && m.Ready && m.Lag <= v.maxLag && len(m.Capabilities) > 0
+	if m == nil || !m.Ready || m.Lag > v.maxLag || len(m.Capabilities) == 0 {
+		return false
+	}
+	// A member that has not heard from the current leader reads lag 0 without being caught up.
+	leader := memberOf(c, c.Status.Leader)
+	return leader != nil && leader.PeerID != "" && m.LeaderID == leader.PeerID
 }
 
 // transferTarget returns the settled member other than leader with the lowest lag, then the lowest ordinal.
@@ -474,6 +490,12 @@ func podIsReady(p *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// paused reports whether the stored status has the upgrade paused.
+func paused(c *v1alpha1.ArcadeDBCluster) bool {
+	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
+	return up != nil && up.Status == metav1.ConditionTrue && up.Reason == reasonPaused
 }
 
 func available(c *v1alpha1.ArcadeDBCluster) bool {

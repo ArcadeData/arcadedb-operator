@@ -164,20 +164,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	upgradeDone, err := r.reconcileUpgrade(ctx, c, sts, cl)
+	upgradeDone, resumed, err := r.reconcileUpgrade(ctx, c, sts, cl)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
-	if cond != nil && prevDegraded != nil && prevDegraded.Status == cond.Status {
-		// Cleared and set again within this reconcile is no transition.
-		cond.LastTransitionTime = prevDegraded.LastTransitionTime
-	}
-	if cond != nil && cond.Status == metav1.ConditionTrue &&
-		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
-		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
-	}
+	r.reportDegraded(c, prevDegraded)
 
 	stamp(c)
 	if !apiStatusEqual(orig, &c.Status) {
@@ -186,6 +178,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 				return ctrl.Result{RequeueAfter: requeueConflict}, nil
 			}
 			return ctrl.Result{}, fmt.Errorf("write status: %w", err)
+		}
+	}
+	if resumed {
+		// Consumed only once the status carrying the resumed step is stored.
+		if err := r.removeResumeAnnotation(ctx, c); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -198,6 +196,20 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// reportDegraded keeps the transition time of a Degraded condition cleared and
+// set again within this reconcile, and emits a Warning when it turns True or changes reason.
+func (r *ArcadeDBClusterReconciler) reportDegraded(c *v1alpha1.ArcadeDBCluster, prevDegraded *metav1.Condition) {
+	cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
+	if cond != nil && prevDegraded != nil && prevDegraded.Status == cond.Status {
+		// Cleared and set again within this reconcile is no transition.
+		cond.LastTransitionTime = prevDegraded.LastTransitionTime
+	}
+	if cond != nil && cond.Status == metav1.ConditionTrue &&
+		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
+		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
+	}
 }
 
 // reader is the uncached reader, or the client when none is set.
@@ -318,7 +330,8 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 		selector = sts.Spec.Selector.MatchLabels
 	}
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(c.Namespace), client.MatchingLabels(selector)); err != nil {
+	// Uncached, like the cluster and the StatefulSet: actions are decided on these pods.
+	if err := r.reader().List(ctx, pods, client.InNamespace(c.Namespace), client.MatchingLabels(selector)); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
 	byName := make(map[string]corev1.Pod, len(pods.Items))

@@ -342,6 +342,10 @@ spec:
                     lag:
                       format: int64
                       type: integer
+                    leaderId:
+                      description: leaderId is the peer id of the leader this member
+                        reports; empty until it heard from one.
+                      type: string
                     peerId:
                       type: string
                     pod:

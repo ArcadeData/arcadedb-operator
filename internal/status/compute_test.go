@@ -130,7 +130,7 @@ func TestMemberFields(t *testing.T) {
 	g := NewWithT(t)
 	st := Compute(&v1alpha1.ArcadeDBCluster{}, []Observation{obs(0, true, "peer-0", 100), obs(1, false, "peer-0", 90), obs(2, false, "peer-0", 120)}, now)
 	g.Expect(st.Members[1]).To(Equal(v1alpha1.MemberStatus{
-		Pod: pod1, PeerID: "peer-1", Version: ver, Capabilities: []string{"cap"}, AppliedIndex: 90, Lag: 10, Ready: true,
+		Pod: pod1, PeerID: "peer-1", LeaderID: "peer-0", Version: ver, Capabilities: []string{"cap"}, AppliedIndex: 90, Lag: 10, Ready: true,
 	}))
 	g.Expect(st.Members[2].Lag).To(BeZero(), "lag never negative")
 }
