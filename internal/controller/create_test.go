@@ -238,4 +238,67 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		Expect(cond.Reason).To(Equal("Unauthorized"))
 		Expect(strings.Join(events(), "|")).To(ContainSubstring("Warning Unauthorized"))
 	})
+
+	It("clears Degraded once the Secret appears", func() {
+		createCluster(1)
+		reconcileOnce()
+		Expect(meta.IsStatusConditionTrue(get().Status.Conditions, v1alpha1.ConditionDegraded)).To(BeTrue())
+		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
+		reconcileOnce()
+		cond := meta.FindStatusCondition(get().Status.Conditions, v1alpha1.ConditionDegraded)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("AsExpected"))
+	})
+
+	It("keeps existing labels on owned objects", func() {
+		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
+		createCluster(1)
+		reconcileOnce()
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
+		sts.Labels["team"] = "db"
+		Expect(k8sClient.Update(context.Background(), sts)).To(Succeed())
+		reconcileOnce()
+		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
+		Expect(sts.Labels).To(HaveKeyWithValue("team", "db"))
+		Expect(sts.Labels).To(HaveKeyWithValue("app.kubernetes.io/managed-by", "arcadedb-operator"))
+	})
+
+	It("does not overwrite InitialPeers or the template from a stale read (TestStaleReadRequeues)", func() {
+		createSecret(map[string]string{resources.RootPasswordKey: "pw"})
+		createCluster(3)
+		stale := get() // InitialPeers 0, old resourceVersion
+		reconcileOnce()
+		Expect(get().Status.InitialPeers).To(Equal(int32(3)))
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
+		before := sts.Spec.Template.Spec.Containers[0].Command
+
+		fresh := get()
+		fresh.Spec.Replicas = 5
+		Expect(k8sClient.Update(context.Background(), fresh)).To(Succeed())
+		stale.Spec.Replicas = 5 // the newer spec seen with older status
+		r.Client = staleClient{Client: k8sClient, stale: stale}
+
+		res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueConflict))
+		Expect(get().Status.InitialPeers).To(Equal(int32(3)))
+		Expect(k8sClient.Get(context.Background(), key, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.Containers[0].Command).To(Equal(before))
+	})
 })
+
+// staleClient serves a stored, outdated ArcadeDBCluster on Get, as a lagging cache would.
+type staleClient struct {
+	client.Client
+	stale *v1alpha1.ArcadeDBCluster
+}
+
+func (s staleClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c, ok := obj.(*v1alpha1.ArcadeDBCluster); ok {
+		s.stale.DeepCopyInto(c)
+		return nil
+	}
+	return s.Client.Get(ctx, key, obj, opts...)
+}

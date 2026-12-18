@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -33,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -53,6 +53,8 @@ const (
 	requeueNotReady   = 15 * time.Second
 	requeueReady      = 60 * time.Second
 	requeueCredential = 30 * time.Second
+	// requeueConflict retries soon after a stale-read conflict (Result.Requeue is deprecated).
+	requeueConflict = 100 * time.Millisecond
 
 	reasonCredentialsMissing = "CredentialsMissing"
 	reasonUnauthorized       = "Unauthorized"
@@ -78,14 +80,13 @@ type ArcadeDBClusterReconciler struct {
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;delete
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile creates and updates the objects of an ArcadeDBCluster, observes
 // its members and reports the result in status.
@@ -111,7 +112,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	// The initial peer list is fixed before the StatefulSet is first built and never changes.
 	if c.Status.InitialPeers == 0 {
 		c.Status.InitialPeers = c.Spec.Replicas
+		// Written alone, before any owned object is built, from the resourceVersion this
+		// reconcile read: a stale read conflicts here and nothing is applied.
 		if err := r.writeStatus(ctx, c); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: requeueConflict}, nil
+			}
 			return ctrl.Result{}, fmt.Errorf("record initial peers: %w", err)
 		}
 		orig = c.Status.DeepCopy()
@@ -159,6 +165,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	stamp(c)
 	if !apiStatusEqual(orig, &c.Status) {
 		if err := r.writeStatus(ctx, c); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: requeueConflict}, nil
+			}
 			return ctrl.Result{}, fmt.Errorf("write status: %w", err)
 		}
 	}
@@ -213,22 +222,20 @@ func apiStatusEqual(a, b *v1alpha1.ArcadeDBClusterStatus) bool {
 	return apiequality.Semantic.DeepEqual(a, b)
 }
 
-// writeStatus stores c.Status, retrying on conflict against a fresh copy.
+// writeStatus stores c.Status using the resourceVersion c was read with. A
+// conflict means the input was stale; the caller requeues so the next
+// reconcile recomputes from fresh data instead of overwriting newer status.
 func (r *ArcadeDBClusterReconciler) writeStatus(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
-	desired := c.Status.DeepCopy()
-	key := client.ObjectKeyFromObject(c)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fresh := &v1alpha1.ArcadeDBCluster{}
-		if err := r.Get(ctx, key, fresh); err != nil {
-			return err
-		}
-		fresh.Status = *desired.DeepCopy()
-		if err := r.Status().Update(ctx, fresh); err != nil {
-			return err
-		}
-		c.ResourceVersion = fresh.ResourceVersion
-		return nil
-	})
+	return r.Status().Update(ctx, c)
+}
+
+// mergeLabels adds want to have, keeping labels set by others.
+func mergeLabels(have, want map[string]string) map[string]string {
+	if have == nil {
+		have = make(map[string]string, len(want))
+	}
+	maps.Copy(have, want)
+	return have
 }
 
 // readPassword returns the root password. credErr is set (and password empty)
@@ -319,7 +326,7 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 	desired := resources.StatefulSet(c)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
-		sts.Labels = desired.Labels
+		sts.Labels = mergeLabels(sts.Labels, desired.Labels)
 		if sts.CreationTimestamp.IsZero() {
 			// Replicas is written only here; scaling afterwards belongs to the scale state machine.
 			sts.Spec = desired.Spec
@@ -346,7 +353,7 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 func (r *ArcadeDBClusterReconciler) applyService(ctx context.Context, c *v1alpha1.ArcadeDBCluster, want *corev1.Service) error {
 	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: want.Name, Namespace: want.Namespace}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
-		svc.Labels = want.Labels
+		svc.Labels = mergeLabels(svc.Labels, want.Labels)
 		if svc.CreationTimestamp.IsZero() {
 			svc.Spec = want.Spec
 		} else {
@@ -384,7 +391,7 @@ func (r *ArcadeDBClusterReconciler) applyPDB(ctx context.Context, c *v1alpha1.Ar
 	}
 	pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: want.Name, Namespace: want.Namespace}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, pdb, func() error {
-		pdb.Labels = want.Labels
+		pdb.Labels = mergeLabels(pdb.Labels, want.Labels)
 		pdb.Spec = want.Spec
 		return controllerutil.SetControllerReference(c, pdb, r.Scheme)
 	})

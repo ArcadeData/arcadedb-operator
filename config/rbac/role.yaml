@@ -33,7 +33,6 @@ rules:
   - services
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
@@ -45,7 +44,6 @@ rules:
   - statefulsets
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
@@ -77,18 +75,6 @@ rules:
   - get
   - patch
   - update
-- apiGroups:
-  - coordination.k8s.io
-  resources:
-  - leases
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - policy
   resources:
