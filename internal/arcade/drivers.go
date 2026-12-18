@@ -37,7 +37,7 @@ type driversClient struct {
 // drivers client, using HTTP basic auth.
 func NewDriversClient(user, password string, httpClient *http.Client) ArcadeClient {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &driversClient{user: user, password: password, httpClient: httpClient}
 }
@@ -71,7 +71,7 @@ func statusError(what string, code int, body []byte) error {
 }
 
 func (d *driversClient) Status(ctx context.Context, endpoint string) (*Member, error) {
-	const what = "GET /api/v1/cluster"
+	what := "GET " + endpoint + "/api/v1/cluster"
 	api, err := d.api(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
@@ -119,14 +119,17 @@ func (d *driversClient) Status(ctx context.Context, endpoint string) (*Member, e
 }
 
 func (d *driversClient) TransferLeadership(ctx context.Context, endpoint, toPeerID string, timeout time.Duration) error {
-	const what = "POST /api/v1/cluster/leader"
+	what := "POST " + endpoint + "/api/v1/cluster/leader"
 	api, err := d.api(endpoint)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
-	timeoutMs := int(timeout.Milliseconds())
-	resp, err := api.TransferClusterLeadershipWithResponse(ctx, &generated.TransferClusterLeadershipParams{},
-		generated.TransferLeaderRequest{PeerId: &toPeerID, TimeoutMs: &timeoutMs})
+	req := generated.TransferLeaderRequest{PeerId: &toPeerID}
+	if timeout > 0 {
+		timeoutMs := int(timeout.Milliseconds())
+		req.TimeoutMs = &timeoutMs
+	}
+	resp, err := api.TransferClusterLeadershipWithResponse(ctx, &generated.TransferClusterLeadershipParams{}, req)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
@@ -137,7 +140,7 @@ func (d *driversClient) TransferLeadership(ctx context.Context, endpoint, toPeer
 }
 
 func (d *driversClient) RemovePeer(ctx context.Context, endpoint, peerID string) error {
-	what := "DELETE /api/v1/cluster/peer/" + peerID
+	what := "DELETE " + endpoint + "/api/v1/cluster/peer/" + peerID
 	api, err := d.api(endpoint)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)

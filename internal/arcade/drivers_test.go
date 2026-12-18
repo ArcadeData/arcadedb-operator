@@ -203,3 +203,48 @@ func TestFakeRecordsCallsAndErrors(t *testing.T) {
 		t.Errorf("calls=%v hook=%v", got, hook)
 	}
 }
+
+func TestErrorsNameTheEndpoint(t *testing.T) {
+	srv, c := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	for _, err := range []error{
+		func() error { _, e := c.Status(context.Background(), srv.URL); return e }(),
+		c.TransferLeadership(context.Background(), srv.URL, "x", 0),
+		c.RemovePeer(context.Background(), srv.URL, "x"),
+	} {
+		if err == nil || !strings.Contains(err.Error(), srv.URL) {
+			t.Errorf("error should name the endpoint: %v", err)
+		}
+	}
+}
+
+func TestTransferOmitsTimeoutWhenZero(t *testing.T) {
+	var body string
+	srv, c := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 256)
+		n, _ := r.Body.Read(b)
+		body = strings.TrimSpace(string(b[:n]))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":"ok"}`))
+	})
+	if err := c.TransferLeadership(context.Background(), srv.URL, "x", 0); err != nil {
+		t.Fatal(err)
+	}
+	if body != `{"peerId":"x"}` {
+		t.Errorf("body = %s", body)
+	}
+}
+
+func TestFakeStatusReturnsDeepCopy(t *testing.T) {
+	f := NewFake()
+	f.Members["a"] = &Member{Capabilities: []string{"c"}, Peers: []Peer{{ID: "p", Capabilities: []string{"x"}}}}
+	m, _ := f.Status(context.Background(), "a")
+	m.Capabilities[0] = "mut"
+	m.Peers[0].ID = "mut"
+	m.Peers[0].Capabilities[0] = "mut"
+	o := f.Members["a"]
+	if o.Capabilities[0] != "c" || o.Peers[0].ID != "p" || o.Peers[0].Capabilities[0] != "x" {
+		t.Errorf("fake mutated: %+v", o)
+	}
+}

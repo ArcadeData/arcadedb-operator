@@ -73,6 +73,12 @@ func (f *Fake) Status(_ context.Context, endpoint string) (*Member, error) {
 		return nil, fmt.Errorf("fake %s: %w", endpoint, ErrNotFound)
 	}
 	cp := *m
+	cp.Capabilities = append([]string(nil), m.Capabilities...)
+	cp.Peers = make([]Peer, len(m.Peers))
+	for i, p := range m.Peers {
+		p.Capabilities = append([]string(nil), p.Capabilities...)
+		cp.Peers[i] = p
+	}
 	return &cp, nil
 }
 
