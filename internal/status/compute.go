@@ -48,7 +48,9 @@ func (o Observation) answered() bool { return o.Member != nil && o.Err == nil }
 func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1alpha1.ArcadeDBClusterStatus {
 	sorted := make([]Observation, len(obs))
 	copy(sorted, obs)
-	slices.SortStableFunc(sorted, func(a, b Observation) int { return cmp.Compare(ordinal(a.Pod.Name), ordinal(b.Pod.Name)) })
+	slices.SortStableFunc(sorted, func(a, b Observation) int {
+		return cmp.Or(cmp.Compare(ordinal(a.Pod.Name), ordinal(b.Pod.Name)), cmp.Compare(a.Pod.Name, b.Pod.Name))
+	})
 
 	st := v1alpha1.ArcadeDBClusterStatus{
 		ObservedGeneration: c.Status.ObservedGeneration,
@@ -61,7 +63,7 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 	ready := 0
 	for _, o := range sorted {
 		m := v1alpha1.MemberStatus{Pod: o.Pod.Name, Version: podVersion(o.Pod)}
-		if o.Member != nil {
+		if o.answered() {
 			m.PeerID = o.Member.PeerID
 			m.Capabilities = o.Member.Capabilities
 			m.AppliedIndex = o.Member.AppliedIndex
@@ -107,17 +109,15 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 	return st
 }
 
-// leader returns the pod that leads: the one claiming leadership, else the one
-// the answering members agree on by peer ID.
-func leader(obs []Observation) string {
-	for _, o := range obs {
-		if o.answered() && o.Member.IsLeader {
-			return o.Pod.Name
-		}
-	}
+// healthy reports whether the pod is Ready and its ArcadeDB answered.
+func healthy(o Observation) bool { return podReady(o.Pod) && o.answered() }
+
+// agreedLeaderID returns the non-empty LeaderID that all healthy observations
+// (skipping index skip) report, or "" when none report one or they disagree.
+func agreedLeaderID(obs []Observation, skip int) string {
 	agreed := ""
-	for _, o := range obs {
-		if !o.answered() || o.Member.LeaderID == "" {
+	for i, o := range obs {
+		if i == skip || !healthy(o) || o.Member.LeaderID == "" {
 			continue
 		}
 		if agreed != "" && agreed != o.Member.LeaderID {
@@ -125,11 +125,34 @@ func leader(obs []Observation) string {
 		}
 		agreed = o.Member.LeaderID
 	}
+	return agreed
+}
+
+// leader returns the healthy pod that leads: the single one claiming
+// leadership that the others do not contradict, else the healthy pod the
+// healthy members agree on by peer ID.
+func leader(obs []Observation) string {
+	claimant := -1
+	for i, o := range obs {
+		if healthy(o) && o.Member.IsLeader {
+			if claimant >= 0 {
+				return ""
+			}
+			claimant = i
+		}
+	}
+	if claimant >= 0 {
+		if other := agreedLeaderID(obs, claimant); other != "" && other != obs[claimant].Member.PeerID {
+			return ""
+		}
+		return obs[claimant].Pod.Name
+	}
+	agreed := agreedLeaderID(obs, -1)
 	if agreed == "" {
 		return ""
 	}
 	for _, o := range obs {
-		if o.Member != nil && o.Member.PeerID == agreed {
+		if healthy(o) && o.Member.PeerID == agreed {
 			return o.Pod.Name
 		}
 	}

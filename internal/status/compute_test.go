@@ -33,12 +33,13 @@ import (
 )
 
 const (
-	reasonLeader = "LeaderElected"
-	phaseQuorum  = "QuorumLost"
-	phaseRun     = "Running"
-	pod0         = "c-0"
-	pod1         = "c-1"
-	ver          = "26.12.1"
+	reasonLeader   = "LeaderElected"
+	phaseQuorum    = "QuorumLost"
+	phaseRun       = "Running"
+	reasonNoLeader = "NoLeader"
+	pod0           = "c-0"
+	pod1           = "c-1"
+	ver            = "26.12.1"
 )
 
 var now = time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
@@ -90,13 +91,21 @@ func TestCompute(t *testing.T) {
 		{"one error keeps availability", []Observation{obs(0, true, "peer-0", 100), failing(1), obs(2, false, "peer-0", 100)},
 			phaseRun, pod0, metav1.ConditionTrue, metav1.ConditionFalse, reasonLeader, []bool{true, false, true}},
 		{"no leader", []Observation{obs(0, false, "", 100), obs(1, false, "", 100), obs(2, false, "", 100)},
-			phaseQuorum, "", metav1.ConditionFalse, metav1.ConditionTrue, "NoLeader", []bool{true, true, true}},
+			phaseQuorum, "", metav1.ConditionFalse, metav1.ConditionTrue, reasonNoLeader, []bool{true, true, true}},
 		{"two of three errors", []Observation{obs(0, true, "peer-0", 100), failing(1), failing(2)},
 			phaseQuorum, pod0, metav1.ConditionFalse, metav1.ConditionTrue, "MajorityUnreachable", []bool{true, false, false}},
 		{"leader known only by LeaderID", []Observation{obs(0, false, "peer-1", 100), obs(1, false, "peer-1", 100), failing(2)},
 			phaseRun, pod1, metav1.ConditionTrue, metav1.ConditionFalse, reasonLeader, []bool{true, true, false}},
 		{"unready pod with answer is not ready", []Observation{obs(0, true, "peer-0", 100), {Pod: pod(1, "a:1", false), Member: member(1, false, "peer-0", 100)}, failing(2)},
 			phaseQuorum, pod0, metav1.ConditionFalse, metav1.ConditionTrue, "MajorityUnreachable", []bool{true, false, false}},
+		{"two claimed leaders", []Observation{obs(0, true, "peer-0", 100), obs(1, true, "peer-1", 100), obs(2, false, "peer-0", 100)},
+			phaseQuorum, "", metav1.ConditionFalse, metav1.ConditionTrue, reasonNoLeader, []bool{true, true, true}},
+		{"claimant contradicted by the others", []Observation{obs(0, true, "peer-0", 100), obs(1, false, "peer-2", 100), obs(2, false, "peer-2", 100)},
+			phaseQuorum, "", metav1.ConditionFalse, metav1.ConditionTrue, reasonNoLeader, []bool{true, true, true}},
+		{"leader pod not ready", []Observation{{Pod: pod(0, "a:1", false), Member: member(0, true, "peer-0", 100)}, obs(1, false, "peer-0", 100), obs(2, false, "peer-0", 100)},
+			phaseQuorum, "", metav1.ConditionFalse, metav1.ConditionTrue, reasonNoLeader, []bool{false, true, true}},
+		{"LeaderID disagreement", []Observation{obs(0, false, "peer-1", 100), obs(1, false, "peer-2", 100), obs(2, false, "peer-1", 100)},
+			phaseQuorum, "", metav1.ConditionFalse, metav1.ConditionTrue, reasonNoLeader, []bool{true, true, true}},
 		{"zero observations", nil, "Pending", "", metav1.ConditionFalse, metav1.ConditionFalse, "NoMembers", nil},
 	}
 	for _, tc := range tests {
@@ -173,4 +182,27 @@ func TestCopiesOwnedElsewhere(t *testing.T) {
 	g.Expect(cond(st, v1alpha1.ConditionProgressing).LastTransitionTime).To(Equal(old))
 	g.Expect(cond(st, v1alpha1.ConditionAvailable).LastTransitionTime).To(Equal(old), "unchanged status keeps its time")
 	g.Expect(cond(st, v1alpha1.ConditionQuorumLost).LastTransitionTime).To(Equal(metav1.NewTime(now)))
+}
+
+func TestErroredMemberKeepsNoStaleData(t *testing.T) {
+	g := NewWithT(t)
+	o := Observation{Pod: pod(0, "a:1", true), Member: member(0, true, "peer-0", 50), Err: errors.New("boom")}
+	st := Compute(&v1alpha1.ArcadeDBCluster{}, []Observation{o}, now)
+	g.Expect(st.Members[0]).To(Equal(v1alpha1.MemberStatus{Pod: pod0, Version: "1"}))
+	g.Expect(st.Leader).To(BeEmpty())
+}
+
+func TestOddPodNamesSortByName(t *testing.T) {
+	g := NewWithT(t)
+	mk := func(n string) Observation {
+		o := obs(0, false, "peer-0", 1)
+		o.Pod.Name = n
+		return o
+	}
+	st := Compute(&v1alpha1.ArcadeDBCluster{}, []Observation{mk("zeta"), mk("alpha"), mk("c-3"), mk("")}, now)
+	names := make([]string, 0, len(st.Members))
+	for _, m := range st.Members {
+		names = append(names, m.Pod)
+	}
+	g.Expect(names).To(Equal([]string{"c-3", "", "alpha", "zeta"}))
 }
