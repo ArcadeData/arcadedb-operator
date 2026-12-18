@@ -732,6 +732,108 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
 	})
 
+	It("restarts the only member of a one-member cluster directly, without a transfer (R25)", func() {
+		startCluster(1, 0, nil)
+		upgrades := testutil.ToFloat64(actionsTotal.WithLabelValues("upgrade_pod"))
+		setUpdateRevision("rev-2")
+		drive(20)
+
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(0)}))
+		Expect(fake.CallsSnapshot()).To(BeEmpty(), "no leadership transfer: there is nobody to transfer to")
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("AsExpected"))
+		ev := strings.Join(events(), "|")
+		Expect(ev).To(ContainSubstring("Normal UpgradePod"))
+		Expect(ev).To(ContainSubstring("unavailable during the restart"))
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("upgrade_pod")) - upgrades).To(Equal(1.0))
+	})
+
+	// allowKey spells the annotation out, so a renamed constant fails here.
+	const allowKey = "arcadedb.com/allow-disruptive-upgrade"
+
+	It("waits on a two-member cluster until the disruptive upgrade is allowed, then restarts follower then leader (R25)", func() {
+		startCluster(2, 1, nil)
+		setUpdateRevision("rev-2")
+		for range 4 {
+			reconcileOnce()
+			restartMissing()
+		}
+		Expect(deletes()).To(BeEmpty())
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		up := condition(v1alpha1.ConditionUpgrading)
+		Expect(up.Reason).To(Equal("NeedsThreeMembers"))
+		Expect(up.Message).To(ContainSubstring("at least 3 members"))
+		Expect(up.Message).To(ContainSubstring(allowKey + `: "true"`))
+
+		By("waiting is not a step: it never times out into a pause")
+		now = now.Add(time.Hour)
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("NeedsThreeMembers"))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+		Expect(deletes()).To(BeEmpty())
+
+		By("with the annotation: the follower, then the leader after a transfer, without the majority check")
+		c := get()
+		c.Annotations = map[string]string{allowKey: "true"}
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		drive(30)
+		Expect(log.snapshot()).To(Equal([]string{
+			"delete:" + pod(0),
+			"transfer:" + pod(1) + "->" + pod(0),
+			"delete:" + pod(1),
+		}))
+		Expect(violated).To(BeEmpty(), "never delete the pod that leads")
+		Expect(get().Status.Upgrade).To(BeNil())
+		Expect(get().Annotations).NotTo(HaveKey(allowKey), "the annotation is consumed once the upgrade completes")
+	})
+
+	It("keeps the majority check on three members even with the disruptive annotation", func() {
+		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: "true"} })
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		fake.Lock()
+		fake.Errors[pod(0)] = fmt.Errorf("connection refused")
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).To(BeEmpty())
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForQuorum"))
+	})
+
+	It("does not delete the old leader after the transfer when that would leave fewer than a majority Ready (I9)", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		for range 30 {
+			reconcileOnce()
+			restartMissing()
+			if len(fake.CallsSnapshot()) > 0 {
+				break
+			}
+		}
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(1) + "->" + pod(0)}))
+		Expect(fakeLeader()).To(Equal(pod(0)), "the leadership moved off the old leader")
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+
+		By("pod-2 stops answering: deleting pod-1 would leave only pod-0 Ready")
+		fake.Lock()
+		fake.Errors[pod(2)] = fmt.Errorf("connection refused")
+		fake.Unlock()
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(deletes()).NotTo(ContainElement("delete:"+pod(1)), "the old leader is not deleted without a majority besides it")
+		Expect(condition(v1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionTrue), "2 of 3 Ready is Available")
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForQuorum"))
+
+		fake.Lock()
+		delete(fake.Errors, pod(2))
+		fake.Unlock()
+		reconcileOnce()
+		Expect(deletes()).To(ContainElement("delete:" + pod(1)))
+		Expect(violated).To(BeEmpty())
+	})
+
 	It("keeps the transfer target while it stays settled", func() {
 		startCluster(3, 1, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.MaxLag = 10 })
 		// The leader never moves: every reconcile asks again.

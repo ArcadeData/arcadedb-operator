@@ -186,9 +186,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, fmt.Errorf("write status: %w", err)
 		}
 	}
-	if resumed {
-		// Consumed only once the status carrying the resumed step is stored.
-		if err := r.removeResumeAnnotation(ctx, c); err != nil {
+	// One-shot annotations are consumed only once the status that used them is stored.
+	if consumed := consumedAnnotations(orig, c, resumed); len(consumed) > 0 {
+		if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -202,6 +202,23 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// consumedAnnotations returns the one-shot annotations this reconcile used up:
+// the resume of a paused upgrade, the force of a scale-down that finished, and
+// the disruptive upgrade allowance of an upgrade that completed.
+func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, resumed bool) []string {
+	var keys []string
+	if resumed {
+		keys = append(keys, AnnotationResumeUpgrade)
+	}
+	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil {
+		keys = append(keys, AnnotationForceScaleDown)
+	}
+	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil {
+		keys = append(keys, AnnotationAllowDisruptiveUpgrade)
+	}
+	return keys
 }
 
 // reportDegraded keeps the transition time of a Degraded condition cleared and

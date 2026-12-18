@@ -45,6 +45,10 @@ const (
 const (
 	// AnnotationResumeUpgrade resumes an upgrade paused by a step timeout. The operator removes it once read.
 	AnnotationResumeUpgrade = "arcadedb.com/resume-upgrade"
+	// AnnotationAllowDisruptiveUpgrade lets a two-member cluster upgrade one member at a
+	// time with a write outage, skipping the majority check. The operator removes it once
+	// the upgrade completes.
+	AnnotationAllowDisruptiveUpgrade = "arcadedb.com/allow-disruptive-upgrade"
 
 	defaultStepTimeout = 10 * time.Minute
 
@@ -55,7 +59,23 @@ const (
 	reasonWaitingForScaleDown = "WaitingForScaleDown"
 	reasonUpgradePaused       = "UpgradePaused"
 	reasonUpgradeStepTimedOut = "UpgradeStepTimedOut"
+	reasonNeedsThreeMembers   = "NeedsThreeMembers"
 )
+
+// needsThreeMembersMsg explains why a two-member cluster does not upgrade on its own.
+var needsThreeMembersMsg = fmt.Sprintf("an upgrade without downtime needs at least 3 members; set annotation %s: \"true\" "+
+	"to restart one member at a time with a write outage", AnnotationAllowDisruptiveUpgrade)
+
+// disruptiveTwoMembers reports whether the cluster has two members and the
+// disruptive upgrade annotation allows restarting them without a majority besides each.
+func disruptiveTwoMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
+	return v.replicas == 2 && c.Annotations[AnnotationAllowDisruptiveUpgrade] == "true"
+}
+
+// waitsForThreeMembers reports whether a two-member cluster must wait for the disruptive upgrade annotation.
+func waitsForThreeMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
+	return v.replicas == 2 && !disruptiveTwoMembers(c, v)
+}
 
 // upgradeView is the uncached state of the StatefulSet's pods in one reconcile.
 type upgradeView struct {
@@ -114,6 +134,11 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		if c.Status.ScaleDown != nil {
 			setUpgrading(c, metav1.ConditionFalse, reasonWaitingForScaleDown,
 				fmt.Sprintf("the upgrade to revision %s waits for the scale-down to finish", target))
+			return false, false, nil
+		}
+		if waitsForThreeMembers(c, v) {
+			// Not started, so no step runs and none can time out while it waits.
+			setUpgrading(c, metav1.ConditionFalse, reasonNeedsThreeMembers, needsThreeMembersMsg)
 			return false, false, nil
 		}
 		// Only recorded: nothing is deleted before the status write that carries the start succeeds.
@@ -223,6 +248,16 @@ func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForQuorum, "waiting for the cluster to be Available with a leader before the next restart")
 		return false, nil
 	}
+	if waitsForThreeMembers(c, v) {
+		// The annotation was removed mid-upgrade: wait again, with a step that cannot time out.
+		u.StartedAt = r.metaNow()
+		setUpgrading(c, metav1.ConditionTrue, reasonNeedsThreeMembers, needsThreeMembersMsg)
+		return false, nil
+	}
+	if v.replicas == 1 {
+		// Nobody to hand the leadership to: the single member restarts as it is.
+		return r.restartSingle(ctx, c, v, u, outdated[0])
+	}
 	// Followers first, highest ordinal first; outdated is in ascending ordinal order.
 	for _, p := range slices.Backward(outdated) {
 		if p.Name != leader {
@@ -285,10 +320,30 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 // restartPod deletes p so the StatefulSet recreates it on the update
 // revision, after re-checking that this is safe on this reconcile's observation.
 func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState, p *corev1.Pod) (bool, error) {
-	if why := restartBlocked(c, p.Name); why != "" {
+	if why := restartBlocked(c, p.Name, disruptiveTwoMembers(c, v)); why != "" {
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForQuorum, why)
 		return false, nil
 	}
+	msg := fmt.Sprintf("Deleted pod %s to restart it on revision %s", p.Name, v.target)
+	if disruptiveTwoMembers(c, v) {
+		msg += "; writes stop until it is back (" + AnnotationAllowDisruptiveUpgrade + ")"
+	}
+	return r.deleteForUpgrade(ctx, c, v, u, p, msg)
+}
+
+// restartSingle deletes the only member of a one-member cluster, which is its
+// leader: no transfer is possible, and the cluster is unavailable until it is back.
+func (r *ArcadeDBClusterReconciler) restartSingle(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState, p *corev1.Pod) (bool, error) {
+	if !available(c) || c.Status.Leader != p.Name {
+		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForQuorum, fmt.Sprintf("waiting for %s to be Available before restarting it", p.Name))
+		return false, nil
+	}
+	return r.deleteForUpgrade(ctx, c, v, u, p,
+		fmt.Sprintf("Deleted pod %s to restart it on revision %s; the cluster is unavailable during the restart", p.Name, v.target))
+}
+
+// deleteForUpgrade deletes p, reports it and waits for it on the target revision.
+func (r *ArcadeDBClusterReconciler) deleteForUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState, p *corev1.Pod, msg string) (bool, error) {
 	deleted, err := r.deletePod(ctx, p)
 	if err != nil {
 		return false, err
@@ -298,7 +353,7 @@ func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.
 		return false, nil
 	}
 	actionsTotal.WithLabelValues("upgrade_pod").Inc()
-	r.event(c, corev1.EventTypeNormal, "UpgradePod", fmt.Sprintf("Deleted pod %s to restart it on revision %s", p.Name, v.target))
+	r.event(c, corev1.EventTypeNormal, "UpgradePod", msg)
 	u.Step, u.CurrentPod, u.TransferTarget, u.StartedAt = stepWaitReady, p.Name, "", r.metaNow()
 	setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod, fmt.Sprintf("restarting %s on revision %s", p.Name, v.target))
 	return false, nil
@@ -306,14 +361,17 @@ func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.
 
 // restartBlocked returns why pod may not be restarted now, or "" when it may:
 // the cluster must be Available with a leader, pod must not lead, and the Ready
-// members other than pod must be a majority of all the members.
-func restartBlocked(c *v1alpha1.ArcadeDBCluster, pod string) string {
+// members other than pod must be a majority of all the members. skipMajority
+// drops only the last check (a two-member cluster with the disruptive annotation).
+func restartBlocked(c *v1alpha1.ArcadeDBCluster, pod string, skipMajority bool) string {
 	leader := c.Status.Leader
 	switch {
 	case !available(c) || leader == "":
 		return fmt.Sprintf("waiting for the cluster to be Available with a leader before restarting %s", pod)
 	case pod == leader:
 		return fmt.Sprintf("%s leads; not restarting it", pod)
+	case skipMajority:
+		return ""
 	}
 	ready, others := readyOthers(c, pod)
 	voters := others
@@ -370,15 +428,17 @@ func (r *ArcadeDBClusterReconciler) skipTimedOut(c *v1alpha1.ArcadeDBCluster, u 
 	u.Step, u.CurrentPod, u.TransferTarget, u.StartedAt = stepSelectPod, "", "", r.metaNow()
 }
 
-// removeResumeAnnotation drops the resume annotation once the status that
-// resumed the upgrade is stored. The merge patch touches only that key, so it
-// needs no resourceVersion; c is left as it is.
-func (r *ArcadeDBClusterReconciler) removeResumeAnnotation(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+// removeAnnotations drops one-shot annotations once the status that used them
+// is stored. The merge patch touches only those keys, so it needs no
+// resourceVersion; c is left as it is.
+func (r *ArcadeDBClusterReconciler) removeAnnotations(ctx context.Context, c *v1alpha1.ArcadeDBCluster, keys ...string) error {
 	cp := c.DeepCopy()
 	patch := client.MergeFrom(c.DeepCopy())
-	delete(cp.Annotations, AnnotationResumeUpgrade)
+	for _, k := range keys {
+		delete(cp.Annotations, k)
+	}
 	if err := r.Patch(ctx, cp, patch); err != nil {
-		return fmt.Errorf("remove annotation %s: %w", AnnotationResumeUpgrade, err)
+		return fmt.Errorf("remove annotations %s: %w", strings.Join(keys, ", "), err)
 	}
 	return nil
 }

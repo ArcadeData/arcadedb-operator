@@ -872,6 +872,43 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
 	})
 
+	It("consumes the force annotation once the forced scale-down finishes (TestForceScaleDownConsumed)", func() {
+		startCluster(3, 0, nil)
+		c := get()
+		c.Annotations = forceScaleDown()
+		c.Spec.Replicas = 1
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		simulate()
+		reconcileOnce() // records pod-2
+		Expect(get().Status.ScaleDown).NotTo(BeNil())
+		Expect(get().Annotations).To(HaveKeyWithValue("arcadedb.com/force-scale-down", "true"), "kept while the scale-down runs")
+
+		By("a status conflict on the reconcile that finishes keeps it for the retry")
+		for range 10 {
+			if get().Status.ScaleDown != nil && *getSts().Spec.Replicas == 2 && get().Status.ScaleDown.Removing == pod(1) {
+				break
+			}
+			reconcileOnce()
+			syncPods(2)
+		}
+		conflicts = 1
+		reconcileOnce() // removes pod-1 and shrinks to 1, but the status write conflicts
+		Expect(get().Status.ScaleDown).NotTo(BeNil())
+		Expect(get().Annotations).To(HaveKey("arcadedb.com/force-scale-down"))
+
+		drive(3, 20)
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(1)))
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(get().Annotations).NotTo(HaveKey("arcadedb.com/force-scale-down"), "a finished forced scale-down consumes the annotation")
+	})
+
+	It("leaves a pre-set force annotation alone while no scale-down runs", func() {
+		startCluster(3, 0, func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = forceScaleDown() })
+		reconcileOnce()
+		reconcileOnce()
+		Expect(get().Annotations).To(HaveKey("arcadedb.com/force-scale-down"))
+	})
+
 	It("ends the scale-down after the current pod when spec.replicas is raised", func() {
 		startCluster(5, 0, nil)
 		setReplicas(3)
