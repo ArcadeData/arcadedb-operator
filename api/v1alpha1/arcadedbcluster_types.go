@@ -43,6 +43,7 @@ const DefaultImageRepository = "arcadedata/arcadedb"
 
 // ArcadeDBClusterSpec defines the desired state of ArcadeDBCluster.
 // +kubebuilder:validation:XValidation:rule="has(self.image) || has(self.version)",message="one of image or version must be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls)",message="TLS arrives in a later phase; operator-to-pod traffic is plain HTTP in phase 1"
 type ArcadeDBClusterSpec struct {
 	// image is the full container image. It takes precedence over version.
 	// +kubebuilder:validation:MinLength=1
@@ -64,13 +65,16 @@ type ArcadeDBClusterSpec struct {
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitzero"`
 
-	// storage configures the persistent volumes of each member.
+	// storage configures the persistent volumes of each member. Immutable after creation:
+	// the volume claim templates of a StatefulSet cannot change.
 	// +kubebuilder:default={}
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storage is immutable: the volumes of the StatefulSet cannot change after creation"
 	// +optional
 	Storage StorageSpec `json:"storage,omitzero"`
 
-	// ha configures the Raft cluster.
+	// ha configures the Raft cluster. ha.clusterName is immutable after creation.
 	// +kubebuilder:default={}
+	// +kubebuilder:validation:XValidation:rule="(has(self.clusterName) ? self.clusterName : '') == (has(oldSelf.clusterName) ? oldSelf.clusterName : '')",message="ha.clusterName is immutable: the members of a running Raft group cannot change its name"
 	// +optional
 	HA HASpec `json:"ha,omitzero"`
 
@@ -79,7 +83,8 @@ type ArcadeDBClusterSpec struct {
 	// +required
 	CredentialsSecret string `json:"credentialsSecret"`
 
-	// tls enables TLS on the HTTP port with a certificate from a Secret.
+	// tls enables TLS on the HTTP port with a certificate from a Secret. Not available in
+	// phase 1: a cluster that sets it is rejected.
 	// +optional
 	TLS *TLSSpec `json:"tls,omitempty"`
 
@@ -98,7 +103,14 @@ type ArcadeDBClusterSpec struct {
 	// +optional
 	UpgradePolicy UpgradePolicy `json:"upgradePolicy,omitzero"`
 
-	// pvcRetention decides what happens to the volumes when the cluster is deleted or scaled down.
+	// pvcRetention decides what happens to the volumes of the members.
+	// Retain (default): the volumes are kept when the cluster is deleted and when a
+	// member is removed by a scale-down; a later scale-up reuses them.
+	// Delete: the volumes are deleted with the cluster (by the StatefulSet's
+	// persistentVolumeClaimRetentionPolicy.whenDeleted), and the volumes of a member
+	// removed by a scale-down are deleted by the operator once the member is out of
+	// the Raft group and its pod is gone. Changing it takes effect on the next scale-down
+	// and on the StatefulSet's deletion policy right away.
 	// +kubebuilder:validation:Enum=Retain;Delete
 	// +kubebuilder:default=Retain
 	// +optional
@@ -144,7 +156,7 @@ type StorageSpec struct {
 
 // HASpec configures the Raft cluster.
 type HASpec struct {
-	// clusterName is the Raft cluster name; defaults to the resource name when unset.
+	// clusterName is the Raft cluster name; defaults to the resource name when unset. Immutable.
 	// +optional
 	ClusterName string `json:"clusterName,omitempty"`
 

@@ -258,3 +258,108 @@ func TestEffectiveImage(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectsTLSInPhase1(t *testing.T) {
+	u := newCluster(func(spec map[string]any) {
+		spec["tls"] = map[string]any{"secretName": "arcadedb-tls"}
+	})
+	err := k8sClient.Create(context.Background(), u)
+	if err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+	if want := "TLS arrives in a later phase; operator-to-pod traffic is plain HTTP in phase 1"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q does not say %q", err, want)
+	}
+}
+
+// updateSpec creates a cluster from create, then applies change to its stored spec and updates it.
+func updateSpec(t *testing.T, create, change func(spec map[string]any)) error {
+	t.Helper()
+	ctx := context.Background()
+	u := newCluster(create)
+	if err := k8sClient.Create(ctx, u); err != nil {
+		t.Fatalf("create must be accepted: %v", err)
+	}
+	spec, _, _ := unstructured.NestedMap(u.Object, "spec")
+	change(spec)
+	if err := unstructured.SetNestedMap(u.Object, spec, "spec"); err != nil {
+		t.Fatal(err)
+	}
+	return k8sClient.Update(ctx, u)
+}
+
+func expectInvalid(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q does not say %q", err, want)
+	}
+}
+
+func TestStorageIsImmutable(t *testing.T) {
+	const want = "storage is immutable"
+	cases := map[string]struct{ create, change func(spec map[string]any) }{
+		"size": {
+			create: nil,
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["size"] = "20Gi" },
+		},
+		"storageClassName set": {
+			create: nil,
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["storageClassName"] = "fast" },
+		},
+		"storageClassName changed": {
+			create: func(spec map[string]any) { spec["storage"] = map[string]any{"storageClassName": "slow"} },
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["storageClassName"] = "fast" },
+		},
+		"backupsSize added": {
+			create: nil,
+			change: func(spec map[string]any) { spec["storage"].(map[string]any)["backupsSize"] = "5Gi" },
+		},
+		"backupsSize removed": {
+			create: func(spec map[string]any) { spec["storage"] = map[string]any{"backupsSize": "5Gi"} },
+			change: func(spec map[string]any) { delete(spec["storage"].(map[string]any), "backupsSize") },
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) { expectInvalid(t, updateSpec(t, tc.create, tc.change), want) })
+	}
+}
+
+func TestClusterNameIsImmutable(t *testing.T) {
+	const want = "ha.clusterName is immutable"
+	cases := map[string]struct{ create, change func(spec map[string]any) }{
+		"set later": {
+			create: nil,
+			change: func(spec map[string]any) { spec["ha"].(map[string]any)["clusterName"] = "other" },
+		},
+		"changed": {
+			create: func(spec map[string]any) { spec["ha"] = map[string]any{"clusterName": "one"} },
+			change: func(spec map[string]any) { spec["ha"].(map[string]any)["clusterName"] = "two" },
+		},
+		"removed": {
+			create: func(spec map[string]any) { spec["ha"] = map[string]any{"clusterName": "one"} },
+			change: func(spec map[string]any) { delete(spec["ha"].(map[string]any), "clusterName") },
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) { expectInvalid(t, updateSpec(t, tc.create, tc.change), want) })
+	}
+}
+
+// Immutability binds updates only: creation is free, and the rest of the spec stays mutable.
+func TestImmutableFieldsAreFreeAtCreationAndOtherFieldsStayMutable(t *testing.T) {
+	err := updateSpec(t,
+		func(spec map[string]any) {
+			spec["storage"] = map[string]any{"size": "20Gi", "storageClassName": "fast", "backupsSize": "5Gi"}
+			spec["ha"] = map[string]any{"clusterName": "c1"}
+		},
+		func(spec map[string]any) {
+			spec["replicas"] = int64(5)
+			spec["ha"].(map[string]any)["extraArgs"] = []any{"-Dfoo=bar"}
+		})
+	if err != nil {
+		t.Fatalf("changing replicas and ha.extraArgs must be accepted: %v", err)
+	}
+}
