@@ -190,8 +190,9 @@ func main() {
 	}
 
 	if err := (&controller.ArcadeDBClusterReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
 		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
 		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
 		Arcade: func(user, password string) arcade.ArcadeClient {

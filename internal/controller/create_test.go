@@ -61,12 +61,13 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		fake = arcade.NewFake()
 		rec = record.NewFakeRecorder(100)
 		r = &ArcadeDBClusterReconciler{
-			Client:   k8sClient,
-			Scheme:   k8sClient.Scheme(),
-			Recorder: rec,
-			Arcade:   func(_, _ string) arcade.ArcadeClient { return fake },
-			Endpoint: func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
-			Now:      func() time.Time { return now },
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Recorder:  rec,
+			Arcade:    func(_, _ string) arcade.ArcadeClient { return fake },
+			Endpoint:  func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Now:       func() time.Time { return now },
 		}
 	})
 
@@ -278,7 +279,9 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 		fresh.Spec.Replicas = 5
 		Expect(k8sClient.Update(context.Background(), fresh)).To(Succeed())
 		stale.Spec.Replicas = 5 // the newer spec seen with older status
+		// A stale read from any source: the optimistic status write must still refuse it.
 		r.Client = staleClient{Client: k8sClient, stale: stale}
+		r.APIReader = r.Client
 
 		res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
 		Expect(err).NotTo(HaveOccurred())

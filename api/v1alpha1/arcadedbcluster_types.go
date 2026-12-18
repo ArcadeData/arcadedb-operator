@@ -207,6 +207,9 @@ type ScaleDownState struct {
 	// removing is the pod being removed.
 	Removing string `json:"removing,omitempty"`
 	Step     string `json:"step,omitempty"`
+	// transferTarget is the pod the leadership was last requested to move to.
+	// +optional
+	TransferTarget string `json:"transferTarget,omitempty"`
 }
 
 // UpgradeState records the progress of an upgrade so it can resume after a restart.

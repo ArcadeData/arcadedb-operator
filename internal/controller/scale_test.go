@@ -156,6 +156,8 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 	bg := context.Background()
 
 	pod := func(i int) string { return fmt.Sprintf("%s-%d", name, i) }
+	// forceScaleDown spells the annotation out, so a renamed constant fails here.
+	forceScaleDown := func() map[string]string { return map[string]string{"arcadedb.com/force-scale-down": "true"} }
 
 	BeforeEach(func() {
 		seq++
@@ -167,12 +169,13 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		conflicts = 0
 		fake.OnCall = func(call string) { log.add(call) }
 		r = &ArcadeDBClusterReconciler{
-			Client:   recordingClient{Client: k8sClient, log: log, conflicts: &conflicts},
-			Scheme:   k8sClient.Scheme(),
-			Recorder: rec,
-			Arcade:   func(_, _ string) arcade.ArcadeClient { return fake },
-			Endpoint: func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
-			Now:      func() time.Time { return now },
+			Client:    recordingClient{Client: k8sClient, log: log, conflicts: &conflicts},
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Recorder:  rec,
+			Arcade:    func(_, _ string) arcade.ArcadeClient { return fake },
+			Endpoint:  func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Now:       func() time.Time { return now },
 		}
 	})
 
@@ -437,7 +440,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 
 		By("the annotation lets it proceed")
 		c = get()
-		c.Annotations = map[string]string{"arcadedb.com/force-scale-down": "true"}
+		c.Annotations = forceScaleDown()
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		drive(5, 30)
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
@@ -545,7 +548,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		c := get()
 		c.Spec.PVCRetention = v1alpha1.PVCRetain
 		c.Spec.Replicas = 1
-		c.Annotations = map[string]string{"arcadedb.com/force-scale-down": "true"}
+		c.Annotations = forceScaleDown()
 		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		drive(2, 20)
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(1)))
@@ -609,7 +612,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		r.Arcade = func(_, _ string) arcade.ArcadeClient { return fake }
 		fake.Lock()
 		for _, m := range fake.Members {
-			m.Peers = []arcade.Peer{{ID: "a"}, {ID: "b"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}
+			m.Peers = []arcade.Peer{{ID: "raft-0", Address: pod(0) + ".headless:2434"}, {ID: "b"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}
 		}
 		fake.Unlock()
 		reconcileOnce()
@@ -675,6 +678,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 			}
 		}
 		setReplicas(4)
+		transfersBefore := testutil.ToFloat64(actionsTotal.WithLabelValues("transfer_leader"))
 		reconcileOnce() // records pod-4
 		reconcileOnce() // first transfer, ignored
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(4) + "->" + pod(0)}))
@@ -691,6 +695,105 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 			"transfer:" + pod(4) + "->" + pod(0), "transfer:" + pod(4) + "->" + pod(0), "remove:" + pod(0) + ":" + pod(4),
 		}))
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
+		var transferEvents []string
+		for _, e := range events() {
+			if strings.Contains(e, "Normal TransferLeader") {
+				transferEvents = append(transferEvents, e)
+			}
+		}
+		Expect(transferEvents).To(Equal([]string{"Normal TransferLeader Requested leadership transfer to " + pod(0)}), "one event per target, not per re-ask")
+		Expect(testutil.ToFloat64(actionsTotal.WithLabelValues("transfer_leader")) - transfersBefore).To(Equal(1.0))
+	})
+
+	It("does not remove a peer when the remaining Ready members are not a majority of the new configuration", func() {
+		startCluster(5, 2, nil)
+		simulate()
+		fake.Lock()
+		fake.Errors[pod(0)] = fmt.Errorf("refused")
+		fake.Errors[pod(1)] = fmt.Errorf("refused")
+		fake.Unlock()
+		setReplicas(4)
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(meta.IsStatusConditionTrue(get().Status.Conditions, v1alpha1.ConditionAvailable)).To(BeTrue(), "3 of 5 Ready is Available")
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("WaitingForQuorum"))
+	})
+
+	It("removes a dead member when the others are a majority of the new configuration", func() {
+		startCluster(3, 0, nil)
+		simulate()
+		fake.Lock()
+		fake.Errors[pod(2)] = fmt.Errorf("refused")
+		fake.Unlock()
+		setReplicas(2)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+	})
+
+	It("transfers to a member that stays after the whole scale-down, else to one below the removed pod", func() {
+		startCluster(3, 2, func(c *v1alpha1.ArcadeDBCluster) {
+			c.Annotations = forceScaleDown()
+		})
+		simulate()
+		fake.Lock()
+		fake.Errors[pod(0)] = fmt.Errorf("refused")
+		fake.Unlock()
+		setReplicas(1)
+		reconcileOnce() // records pod-2
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(2) + "->" + pod(1)}), "pod-0 is not Ready, pod-1 is the fallback")
+	})
+
+	It("ignores a stale cached status and reads the cluster from the API server", func() {
+		startCluster(5, 0, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = v1alpha1.PVCDelete })
+		createPVC("data-" + pod(4))
+		simulate()
+		// The cache still holds an old scale-down of pod-4; the server has none and wants 5.
+		stale := get()
+		stale.Spec.Replicas = 3
+		stale.Status.ScaleDown = &v1alpha1.ScaleDownState{TargetReplicas: 3, Removing: pod(4), Step: stepRemovePeer}
+		r.Client = staleClient{Client: recordingClient{Client: k8sClient, log: log, conflicts: &conflicts}, stale: stale}
+
+		for range 3 {
+			reconcileOnce()
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(log.snapshot()).To(BeEmpty(), "no replica change")
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+		Expect(pvcExists("data-" + pod(4))).To(BeTrue())
+		Expect(get().Status.ScaleDown).To(BeNil())
+	})
+
+	It("does not trust a peer list that does not name the leader", func() {
+		shrunkBeforeRemove()
+		fake.Lock()
+		for _, m := range fake.Members {
+			m.Peers = []arcade.Peer{{ID: pod(1)}}
+		}
+		fake.Unlock()
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(get().Status.ScaleDown).NotTo(BeNil())
+		Expect(condition(v1alpha1.ConditionDegraded).Reason).To(Equal("PeerUnresolved"))
+	})
+
+	It("keeps a credentials Degraded reason over a scale one", func() {
+		startCluster(5, 0, nil)
+		fake.Lock()
+		fake.Errors[pod(4)] = fmt.Errorf("login: %w", arcade.ErrUnauthorized)
+		fake.Unlock()
+		setReplicas(2)
+		reconcileOnce()
+		reconcileOnce()
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Reason).To(Equal("Unauthorized"))
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
 	})
 
 	It("repeats a step after a status conflict without harm", func() {

@@ -377,6 +377,10 @@ spec:
                   targetReplicas:
                     format: int32
                     type: integer
+                  transferTarget:
+                    description: transferTarget is the pod the leadership was last
+                      requested to move to.
+                    type: string
                 required:
                 - targetReplicas
                 type: object

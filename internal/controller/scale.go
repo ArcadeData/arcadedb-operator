@@ -131,7 +131,7 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, cur, want int32) {
 	if majority := cur/2 + 1; want < majority && c.Annotations[AnnotationForceScaleDown] != "true" {
 		c.Status.ScaleDown = nil
-		setDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
+		setScaleDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")
 		return
 	}
@@ -179,7 +179,7 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 	default:
 		return false, fmt.Errorf("unknown scale-down step %q", sd.Step)
 	}
-	sd.Removing, sd.Step = "", ""
+	sd.Removing, sd.Step, sd.TransferTarget = "", "", ""
 	return true, nil
 }
 
@@ -197,7 +197,11 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("waiting for a leader among the remaining members before removing %s", sd.Removing))
 		return false, nil
 	}
-	target := lowestReadyBelow(c, ord)
+	// Prefer a member that stays after the whole scale-down, else one that stays after this pod.
+	target := lowestReadyBelow(c, min(sd.TargetReplicas, ord))
+	if target == nil {
+		target = lowestReadyBelow(c, ord)
+	}
 	if target == nil || target.PeerID == "" {
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("no Ready member to take the leadership from %s", sd.Removing))
 		return false, nil
@@ -207,9 +211,12 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 	if err := cl.TransferLeadership(cctx, r.Endpoint(c, ord), target.PeerID, transferTimeout); err != nil {
 		return false, fmt.Errorf("transfer leadership from %s to %s: %w", sd.Removing, target.Pod, err)
 	}
-	actionsTotal.WithLabelValues("transfer_leader").Inc()
-	r.event(c, corev1.EventTypeNormal, stepTransferLeader, fmt.Sprintf("Transferred leadership from %s to %s", sd.Removing, target.Pod))
-	sd.Step = stepTransferLeader
+	if sd.Step != stepTransferLeader || sd.TransferTarget != target.Pod {
+		// Counted once per target, not on every re-ask.
+		actionsTotal.WithLabelValues("transfer_leader").Inc()
+		r.event(c, corev1.EventTypeNormal, stepTransferLeader, "Requested leadership transfer to "+target.Pod)
+	}
+	sd.Step, sd.TransferTarget = stepTransferLeader, target.Pod
 	// Asked again on every reconcile until the observed leader is a remaining member.
 	setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("waiting for %s to hand the leadership to %s", sd.Removing, target.Pod))
 	return false, nil
@@ -223,6 +230,12 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 	leader := c.Status.Leader
 	if !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) || leader == "" || cl == nil {
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum, fmt.Sprintf("waiting for the cluster to be Available before removing %s", sd.Removing))
+		return false, nil
+	}
+	if remaining, need := readyRemaining(c, sd.Removing); remaining < need {
+		// Removing the pod must leave a majority of the new configuration alive, or it cannot commit.
+		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum,
+			fmt.Sprintf("waiting for %d Ready members besides %s before removing it, %d are", need, sd.Removing, remaining))
 		return false, nil
 	}
 	if ordinalOf(leader) >= ord {
@@ -240,7 +253,7 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		return true, nil
 	}
 	if peerID == "" {
-		setDegraded(c, reasonPeerUnresolved, fmt.Sprintf("cannot resolve the peer id of %s: not in status.members and the peers of leader %s cannot be read: %v", sd.Removing, leader, lookupErr))
+		setScaleDegraded(c, reasonPeerUnresolved, fmt.Sprintf("cannot resolve the peer id of %s: not in status.members and the peers of leader %s cannot be read or do not list the leader itself: %v", sd.Removing, leader, lookupErr))
 		return false, nil
 	}
 
@@ -273,6 +286,10 @@ func (r *ArcadeDBClusterReconciler) resolvePeerID(ctx context.Context, c *v1alph
 		logf.FromContext(ctx).Info("cannot read the leader's peers", "leader", c.Status.Leader, "error", err.Error())
 		return "", false, err
 	}
+	if !listsHost(m.Peers, c.Status.Leader) {
+		// A peer list that does not even name the leader cannot prove the pod is gone.
+		return "", false, fmt.Errorf("the peers of %s do not list %s itself", c.Status.Leader, c.Status.Leader)
+	}
 	for _, p := range m.Peers {
 		for _, s := range []string{p.ID, p.Address, p.HTTPAddress} {
 			if hostMatches(s, host) {
@@ -281,6 +298,32 @@ func (r *ArcadeDBClusterReconciler) resolvePeerID(ctx context.Context, c *v1alph
 		}
 	}
 	return "", true, nil
+}
+
+// listsHost reports whether a peer's id or address names host.
+func listsHost(peers []arcade.Peer, host string) bool {
+	for _, p := range peers {
+		if hostMatches(p.ID, host) || hostMatches(p.Address, host) || hostMatches(p.HTTPAddress, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// readyRemaining counts the Ready members other than removing, and the
+// majority of the configuration left once removing is out.
+func readyRemaining(c *v1alpha1.ArcadeDBCluster, removing string) (ready, need int) {
+	voters := 0
+	for _, m := range c.Status.Members {
+		if m.Pod == removing {
+			continue
+		}
+		voters++
+		if m.Ready {
+			ready++
+		}
+	}
+	return ready, voters/2 + 1
 }
 
 // hostMatches reports whether s is host, or starts with host followed by a
@@ -306,21 +349,22 @@ func (r *ArcadeDBClusterReconciler) handlePVC(ctx context.Context, c *v1alpha1.A
 		// The pod belongs to the StatefulSet again: its volumes are in use.
 		return true, nil
 	}
-	err = r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: sd.Removing}, &corev1.Pod{})
-	if err == nil {
-		setProgressing(c, metav1.ConditionTrue, reasonScalingDown, fmt.Sprintf("waiting for pod %s to terminate before deleting its volumes", sd.Removing))
-		return false, nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return false, fmt.Errorf("get pod %s: %w", sd.Removing, err)
-	}
 	claims := []string{"data-" + sd.Removing}
 	if c.Spec.Storage.BackupsSize != nil {
 		claims = append(claims, "backups-"+sd.Removing)
 	}
 	for _, name := range claims {
+		// Checked uncached right before each delete: a pod that exists again is using the volume.
+		gone, err := r.podGone(ctx, c.Namespace, sd.Removing)
+		if err != nil {
+			return false, err
+		}
+		if !gone {
+			setProgressing(c, metav1.ConditionTrue, reasonScalingDown, fmt.Sprintf("waiting for pod %s to terminate before deleting its volumes", sd.Removing))
+			return false, nil
+		}
 		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: c.Namespace, Name: name}}
-		err := r.Delete(ctx, pvc)
+		err = r.Delete(ctx, pvc)
 		if apierrors.IsNotFound(err) {
 			continue
 		}
@@ -331,6 +375,18 @@ func (r *ArcadeDBClusterReconciler) handlePVC(ctx context.Context, c *v1alpha1.A
 		r.event(c, corev1.EventTypeNormal, "DeletePVC", "Deleted PersistentVolumeClaim "+name)
 	}
 	return true, nil
+}
+
+// podGone reports, from the API server, whether the pod does not exist.
+func (r *ArcadeDBClusterReconciler) podGone(ctx context.Context, namespace, name string) (bool, error) {
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &corev1.Pod{})
+	if err == nil {
+		return false, nil
+	}
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return false, fmt.Errorf("get pod %s: %w", name, err)
 }
 
 // setReplicas patches only the StatefulSet's replica count.

@@ -67,8 +67,12 @@ var errCredentialsMissing = errors.New("credentials unavailable")
 // ArcadeDBClusterReconciler reconciles a ArcadeDBCluster object
 type ArcadeDBClusterReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	// APIReader reads from the API server, bypassing the cache. The cluster and
+	// its StatefulSet are read through it on every reconcile, so membership
+	// actions are never decided on a stale cached status or replica count.
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 	// Arcade builds the client that talks to the members.
 	Arcade func(user, password string) arcade.ArcadeClient
 	// Endpoint is the HTTP base URL of the member with the given ordinal.
@@ -101,7 +105,7 @@ func (r *ArcadeDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	c := &v1alpha1.ArcadeDBCluster{}
-	if err := r.Get(ctx, req.NamespacedName, c); err != nil {
+	if err := r.reader().Get(ctx, req.NamespacedName, c); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !c.DeletionTimestamp.IsZero() {
@@ -166,11 +170,11 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
-	if prevDegraded != nil && prevDegraded.Status == cond.Status {
+	if cond != nil && prevDegraded != nil && prevDegraded.Status == cond.Status {
 		// Cleared and set again within this reconcile is no transition.
 		cond.LastTransitionTime = prevDegraded.LastTransitionTime
 	}
-	if cond.Status == metav1.ConditionTrue &&
+	if cond != nil && cond.Status == metav1.ConditionTrue &&
 		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
 		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
 	}
@@ -194,6 +198,34 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// reader is the uncached reader, or the client when none is set.
+func (r *ArcadeDBClusterReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// readThrough is a client whose Get goes to reader; writes go to the embedded client.
+type readThrough struct {
+	client.Client
+	reader client.Reader
+}
+
+func (rt readThrough) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return rt.reader.Get(ctx, key, obj, opts...)
+}
+
+// setScaleDegraded marks the cluster Degraded for a scale reason, unless it
+// already is for a credentials problem, which is the cause to report.
+func setScaleDegraded(c *v1alpha1.ArcadeDBCluster, reason, msg string) {
+	if cur := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded); cur != nil && cur.Status == metav1.ConditionTrue &&
+		(cur.Reason == reasonCredentialsMissing || cur.Reason == reasonUnauthorized) {
+		return
+	}
+	setDegraded(c, reason, msg)
 }
 
 func (r *ArcadeDBClusterReconciler) now() time.Time {
@@ -330,7 +362,8 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 
 	desired := resources.StatefulSet(c)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
-	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
+	// Read uncached: the scale state machine decides on this replica count.
+	op, err := controllerutil.CreateOrUpdate(ctx, readThrough{Client: r.Client, reader: r.reader()}, sts, func() error {
 		sts.Labels = mergeLabels(sts.Labels, desired.Labels)
 		if sts.CreationTimestamp.IsZero() {
 			// Replicas is written only here; scaling afterwards belongs to the scale state machine.
