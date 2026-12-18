@@ -12,7 +12,27 @@ tests:
           content:
             apiGroups: [arcadedb.com]
             resources: [arcadedbclusters]
-            verbs: [create, delete, get, list, patch, update, watch]
+            verbs: [get, list, patch, watch]
+      # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
+      # OwnerReferencesPermissionEnforcement admission plugin checks against it.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters/finalizers]
+            verbs: [update]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [pods]
+            verbs: [delete, get, list]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [persistentvolumeclaims]
+            verbs: [delete]
       - contains:
           path: rules
           content:
@@ -29,7 +49,27 @@ tests:
           content:
             apiGroups: [arcadedb.com]
             resources: [arcadedbclusters]
-            verbs: [create, delete, get, list, patch, update, watch]
+            verbs: [get, list, patch, watch]
+      # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
+      # OwnerReferencesPermissionEnforcement admission plugin checks against it.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters/finalizers]
+            verbs: [update]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [pods]
+            verbs: [delete, get, list]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [persistentvolumeclaims]
+            verbs: [delete]
       - contains:
           path: rules
           content:

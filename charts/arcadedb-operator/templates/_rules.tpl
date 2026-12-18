@@ -11,12 +11,16 @@
   - ""
   resources:
   - persistentvolumeclaims
+  verbs:
+  - delete
+- apiGroups:
+  - ""
+  resources:
   - pods
   verbs:
   - delete
   - get
   - list
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -50,12 +54,9 @@
   resources:
   - arcadedbclusters
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - arcadedb.com

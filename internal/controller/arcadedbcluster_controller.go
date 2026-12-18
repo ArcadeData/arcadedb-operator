@@ -78,12 +78,18 @@ type ArcadeDBClusterReconciler struct {
 	Now func() time.Time
 }
 
-// +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;create;update;patch;delete
+// Least privilege: each verb below has a caller.
+// - arcadedbclusters: watched and read; patch removes one-shot annotations. Never created, updated or deleted.
+// - arcadedbclusters/finalizers update: SetControllerReference sets blockOwnerDeletion on the owned
+//   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
+// - pods: read uncached (get, list) and deleted for an upgrade; never watched.
+// - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
+// +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
