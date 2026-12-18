@@ -1,0 +1,83 @@
+{
+  "alerts": [],
+  "bootstrapDeciding": {"count": 0, "databases": [], "inProgress": false},
+  "bootstrapInstalls": {"count": 0, "databases": [], "inProgress": false},
+  "capabilities": ["ha-v2", "raft-transfer-leader", "remove-peer"],
+  "clusterName": "arcadedb",
+  "crashLoopEscalated": false,
+  "criticalHalt": null,
+  "databases": [
+    {"name": "Orders", "acquireStatus": "OK", "bootstrapLastTxId": 1042}
+  ],
+  "electionCount": 1,
+  "implementation": "raft",
+  "isLeader": true,
+  "lastElectionTime": 1781784000000,
+  "leaderCommitIndex": 1520,
+  "leaderContactElapsedMs": 0,
+  "leaderHttpAddress": "arcadedb-0.arcadedb-headless.db.svc:2480",
+  "leaderId": "arcadedb-0.arcadedb-headless.db.svc_2424",
+  "leaderReady": true,
+  "localAppliedIndex": 1520,
+  "localCommitIndex": 1520,
+  "localInPlaceRestarts": {"recovered": 0, "reformatted": 0},
+  "localLeaderUnreachableSinceRestart": false,
+  "localPeerId": "arcadedb-0.arcadedb-headless.db.svc_2424",
+  "localReplicationLag": 0,
+  "localReplicationPathUnproven": false,
+  "localResync": {
+    "databaseAppliedFloors": {},
+    "divergedDatabases": [],
+    "divergenceCauses": {},
+    "inProgress": false,
+    "snapshotAppliedFloor": 0,
+    "snapshotDownloadInProgress": false,
+    "snapshotDownloadQueued": false
+  },
+  "localStalledBehindLeader": false,
+  "localStuckAtStaleTerm": false,
+  "peers": [
+    {
+      "id": "arcadedb-0.arcadedb-headless.db.svc_2424",
+      "address": "arcadedb-0.arcadedb-headless.db.svc:2424",
+      "httpAddress": "arcadedb-0.arcadedb-headless.db.svc:2480",
+      "role": "LEADER",
+      "capabilities": ["ha-v2", "raft-transfer-leader", "remove-peer"],
+      "lagging": false,
+      "matchIndex": 1520,
+      "replicationLag": 0
+    },
+    {
+      "id": "arcadedb-1.arcadedb-headless.db.svc_2424",
+      "address": "arcadedb-1.arcadedb-headless.db.svc:2424",
+      "httpAddress": "arcadedb-1.arcadedb-headless.db.svc:2480",
+      "role": "FOLLOWER",
+      "capabilities": ["ha-v2", "raft-transfer-leader", "remove-peer"],
+      "lagging": false,
+      "matchIndex": 1520,
+      "replicationLag": 0
+    },
+    {
+      "id": "arcadedb-2.arcadedb-headless.db.svc_2424",
+      "address": "arcadedb-2.arcadedb-headless.db.svc:2424",
+      "httpAddress": "arcadedb-2.arcadedb-headless.db.svc:2480",
+      "role": "FOLLOWER",
+      "capabilities": ["ha-v2", "raft-transfer-leader", "remove-peer"],
+      "lagging": true,
+      "matchIndex": 1518,
+      "replicationLag": 2
+    }
+  ],
+  "raftLogFailure": null,
+  "raftState": "LEADER",
+  "securityConvergence": {
+    "armed": false,
+    "gaveUp": false,
+    "held": false,
+    "sinceIndex": 0,
+    "skippedBecauseLeading": false,
+    "unconvergedDocuments": [],
+    "windowOpenedAt": 0
+  },
+  "uptime": 86400
+}
