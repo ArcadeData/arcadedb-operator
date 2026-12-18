@@ -1,0 +1,37 @@
+suite: cluster-wide mode
+templates:
+  - templates/rbac.yaml
+  - templates/deployment.yaml
+set:
+  metrics.enabled: false
+tests:
+  - it: creates a ClusterRole and a ClusterRoleBinding
+    template: templates/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: ClusterRole
+        documentIndex: 0
+      - isKind:
+          of: ClusterRoleBinding
+        documentIndex: 1
+  - it: does not set WATCH_NAMESPACE
+    template: templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env
+  - it: passes --leader-elect by default
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect
+  - it: drops --leader-elect when disabled
+    template: templates/deployment.yaml
+    set:
+      leaderElection.enabled: false
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect

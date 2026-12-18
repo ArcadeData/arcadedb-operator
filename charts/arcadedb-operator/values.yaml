@@ -1,0 +1,49 @@
+# Namespace to watch. Empty (default) watches every namespace and installs a ClusterRole;
+# set it to watch only that namespace with a namespaced Role and RoleBinding.
+watchNamespace: ""
+
+image:
+  repository: arcadedata/arcadedb-operator
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+replicaCount: 1
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 128Mi
+  requests:
+    cpu: 10m
+    memory: 64Mi
+
+leaderElection:
+  enabled: true
+
+metrics:
+  # Serves the controller-runtime metrics (HTTPS, authenticated) and creates a Service for them.
+  enabled: true
+  port: 8443
+
+serviceAccount:
+  create: true
+  name: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -31,6 +32,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -55,6 +57,16 @@ func init() {
 
 	utilruntime.Must(arcadedbv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
+}
+
+// cacheOptions restricts the manager cache to one namespace when watchNamespace is set, and watches
+// every namespace otherwise. It backs the namespace-scoped install of the Helm chart.
+func cacheOptions(watchNamespace string) cache.Options {
+	ns := strings.TrimSpace(watchNamespace)
+	if ns == "" {
+		return cache.Options{}
+	}
+	return cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}}
 }
 
 // nolint:gocyclo
@@ -169,6 +181,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		// Secrets are read with a plain GET (RBAC allows get only), never through an informer.
+		Cache:            cacheOptions(os.Getenv("WATCH_NAMESPACE")),
 		Client:           client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}},
 		LeaderElection:   enableLeaderElection,
 		LeaderElectionID: "647436a8.com",

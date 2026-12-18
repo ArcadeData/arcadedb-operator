@@ -1,0 +1,38 @@
+suite: rules shared between modes
+templates:
+  - templates/rbac.yaml
+tests:
+  - it: gives the ClusterRole the generated rules
+    set:
+      metrics.enabled: false
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters]
+            verbs: [create, delete, get, list, patch, update, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [get]
+  - it: gives the Role the same rules
+    set:
+      watchNamespace: team-a
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbclusters]
+            verbs: [create, delete, get, list, patch, update, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [get]

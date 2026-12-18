@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -29,9 +30,24 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Check generated manifests and chart are in sync
+        run: |
+          make manifests generate
+          hack/sync-chart-crds.sh
+          git diff --exit-code
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint and unit-test the chart
+        run: |
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version v0.5.2
+          helm lint charts/arcadedb-operator
+          helm unittest charts/arcadedb-operator
+
       - name: Check license headers
         run: |
-          go install github.com/google/addlicense@latest
+          go install github.com/google/addlicense@v1.1.1
           "$(go env GOPATH)/bin/addlicense" -check -c "Arcade Data Ltd" -l apache \
             -ignore 'bin/**' -ignore 'config/**' -ignore '**/*.yml' -ignore '**/*.yaml' \
             -ignore '**/*.md' -ignore 'Dockerfile' -ignore 'Makefile' -ignore 'PROJECT' \
