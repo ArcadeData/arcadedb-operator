@@ -58,6 +58,7 @@ const (
 	reasonWaitingForLeader = "WaitingForLeader"
 	reasonBelowMajority    = "BelowMajority"
 	reasonPeerUnresolved   = "PeerUnresolved"
+	reasonPeerStillPresent = "PeerStillPresent"
 	reasonScaleDeferred    = "ScaleDeferred"
 )
 
@@ -186,7 +187,7 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 	default:
 		return false, fmt.Errorf("unknown scale-down step %q", sd.Step)
 	}
-	sd.Removing, sd.Step, sd.TransferTarget = "", "", ""
+	sd.Removing, sd.Step, sd.TransferTarget, sd.StartedAt = "", "", "", metav1.Time{}
 	return true, nil
 }
 
@@ -247,7 +248,7 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 	}
 	if ordinalOf(leader) >= ord {
 		// The leadership moved back onto a member being removed: transfer it again.
-		sd.Step = ""
+		sd.Step, sd.StartedAt = "", metav1.Time{}
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("%s leads again; moving the leadership before removing it", leader))
 		return false, nil
 	}
@@ -256,7 +257,12 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 	peerID, gone, lookupErr := r.resolvePeerID(ctx, c, cl, leaderEndpoint)
 	if gone {
 		// The leader answered and lists no peer for this pod: it is out of the group.
-		sd.Step = stepShrinkStatefulSet
+		if !sd.StartedAt.IsZero() {
+			// A removal requested by an earlier reconcile is confirmed now.
+			actionsTotal.WithLabelValues("remove_peer").Inc()
+			r.event(c, corev1.EventTypeNormal, stepRemovePeer, fmt.Sprintf("Removed %s from the Raft group", sd.Removing))
+		}
+		sd.Step, sd.StartedAt = stepShrinkStatefulSet, metav1.Time{}
 		return true, nil
 	}
 	if peerID == "" {
@@ -264,15 +270,39 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		return false, nil
 	}
 
+	if sd.StartedAt.IsZero() {
+		sd.StartedAt = r.metaNow()
+	}
 	cctx, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
-	if err := cl.RemovePeer(cctx, leaderEndpoint, peerID); err != nil && !errors.Is(err, arcade.ErrNotFound) {
-		return false, fmt.Errorf("remove peer %s (%s) through %s: %w", peerID, sd.Removing, leader, err)
+	// A 404 or a success is not taken on trust: the leader must stop listing the peer.
+	removeErr := cl.RemovePeer(cctx, leaderEndpoint, peerID)
+	if errors.Is(removeErr, arcade.ErrNotFound) {
+		removeErr = nil
 	}
-	actionsTotal.WithLabelValues("remove_peer").Inc()
-	r.event(c, corev1.EventTypeNormal, stepRemovePeer, fmt.Sprintf("Removed peer %s (%s) from the Raft group", peerID, sd.Removing))
-	sd.Step = stepShrinkStatefulSet
-	return true, nil
+	peers, lookupErr := r.leaderPeers(ctx, c, cl, leaderEndpoint)
+	if removeErr == nil && lookupErr == nil && !peerListed(peers, sd.Removing, peerID) {
+		actionsTotal.WithLabelValues("remove_peer").Inc()
+		r.event(c, corev1.EventTypeNormal, stepRemovePeer, fmt.Sprintf("Removed peer %s (%s) from the Raft group", peerID, sd.Removing))
+		sd.Step, sd.StartedAt = stepShrinkStatefulSet, metav1.Time{}
+		return true, nil
+	}
+
+	// Unconfirmed: stay in RemovePeer and ask again on the next reconcile.
+	why := fmt.Sprintf("leader %s still lists it", leader)
+	switch {
+	case removeErr != nil:
+		why = fmt.Sprintf("the removal through %s failed: %v", leader, removeErr)
+	case lookupErr != nil:
+		why = fmt.Sprintf("the peers of leader %s cannot be read: %v", leader, lookupErr)
+	}
+	logf.FromContext(ctx).Info("peer removal not confirmed", "pod", sd.Removing, "peer", peerID, "reason", why)
+	if r.now().After(sd.StartedAt.Add(stepTimeout(c))) {
+		setScaleDegraded(c, reasonPeerStillPresent, fmt.Sprintf("%s (peer %s) is still in the Raft group %s after its removal was requested: %s",
+			sd.Removing, peerID, stepTimeout(c), why))
+	}
+	setProgressing(c, metav1.ConditionTrue, reasonScalingDown, fmt.Sprintf("waiting for leader %s to confirm that %s left the Raft group: %s", leader, sd.Removing, why))
+	return false, nil
 }
 
 // resolvePeerID returns the Raft peer id of status.scaleDown.removing: the one
@@ -286,18 +316,11 @@ func (r *ArcadeDBClusterReconciler) resolvePeerID(ctx context.Context, c *v1alph
 			return m.PeerID, false, nil
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, observeTimeout)
-	defer cancel()
-	m, err := cl.Status(cctx, leaderEndpoint)
+	peers, err := r.leaderPeers(ctx, c, cl, leaderEndpoint)
 	if err != nil {
-		logf.FromContext(ctx).Info("cannot read the leader's peers", "leader", c.Status.Leader, "error", err.Error())
 		return "", false, err
 	}
-	if !listsHost(m.Peers, c.Status.Leader) {
-		// A peer list that does not even name the leader cannot prove the pod is gone.
-		return "", false, fmt.Errorf("the peers of %s do not list %s itself", c.Status.Leader, c.Status.Leader)
-	}
-	for _, p := range m.Peers {
+	for _, p := range peers {
 		for _, s := range []string{p.ID, p.Address, p.HTTPAddress} {
 			if hostMatches(s, host) {
 				return p.ID, false, nil
@@ -305,6 +328,32 @@ func (r *ArcadeDBClusterReconciler) resolvePeerID(ctx context.Context, c *v1alph
 		}
 	}
 	return "", true, nil
+}
+
+// leaderPeers returns the peers the leader lists, only when the list names the
+// leader itself: a list that does not cannot prove that a pod is gone.
+func (r *ArcadeDBClusterReconciler) leaderPeers(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, leaderEndpoint string) ([]arcade.Peer, error) {
+	cctx, cancel := context.WithTimeout(ctx, observeTimeout)
+	defer cancel()
+	m, err := cl.Status(cctx, leaderEndpoint)
+	if err != nil {
+		logf.FromContext(ctx).Info("cannot read the leader's peers", "leader", c.Status.Leader, "error", err.Error())
+		return nil, err
+	}
+	if !listsHost(m.Peers, c.Status.Leader) {
+		return nil, fmt.Errorf("the peers of %s do not list %s itself", c.Status.Leader, c.Status.Leader)
+	}
+	return m.Peers, nil
+}
+
+// peerListed reports whether peers still hold the peer id or a peer whose id or address names host.
+func peerListed(peers []arcade.Peer, host, peerID string) bool {
+	for _, p := range peers {
+		if p.ID == peerID || hostMatches(p.ID, host) || hostMatches(p.Address, host) || hostMatches(p.HTTPAddress, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // listsHost reports whether a peer's id or address names host.

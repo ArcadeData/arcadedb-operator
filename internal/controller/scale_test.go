@@ -152,7 +152,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		log       *scaleLog
 		conflicts int
 	)
-	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	var now time.Time
 	bg := context.Background()
 
 	pod := func(i int) string { return fmt.Sprintf("%s-%d", name, i) }
@@ -167,6 +167,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		rec = record.NewFakeRecorder(1000)
 		log = &scaleLog{}
 		conflicts = 0
+		now = time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 		fake.OnCall = func(call string) { log.add(call) }
 		r = &ArcadeDBClusterReconciler{
 			Client:    recordingClient{Client: k8sClient, log: log, conflicts: &conflicts},
@@ -636,6 +637,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 
 	It("removes a peer the leader still lists even when the StatefulSet is already below it", func() {
 		shrunkBeforeRemove()
+		simulate()
 		reconcileOnce()
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
 		Expect(get().Status.ScaleDown).To(BeNil())
@@ -675,6 +677,9 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 				if transfers > 1 { // the first request is lost
 					moveLeader(call[strings.Index(call, "->")+2:])
 				}
+			}
+			if strings.HasPrefix(call, "remove:") {
+				dropPeer(strings.Split(call, ":")[2])
 			}
 		}
 		setReplicas(4)
@@ -822,6 +827,49 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 			}
 		}
 		Expect(slices.Index(log.snapshot(), "replicas:4")).To(BeNumerically(">", slices.Index(log.snapshot(), "remove:"+pod(0)+":"+pod(4))))
+	})
+
+	It("does not shrink until the leader confirms the peer is gone (TestRemovePeerUnconfirmedNoShrink)", func() {
+		startCluster(3, 0, nil)
+		// RemovePeer "succeeds" (or answers 404), but the leader keeps listing pod-2.
+		setReplicas(2)
+		for range 4 {
+			reconcileOnce()
+		}
+		Expect(removes(fake.CallsSnapshot())).To(BeNumerically(">=", 2), "the removal is asked again while unconfirmed")
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)), "no shrink before the leader confirms")
+		sd := get().Status.ScaleDown
+		Expect(sd).NotTo(BeNil())
+		Expect(sd.Removing).To(Equal(pod(2)))
+		Expect(sd.Step).To(Equal(stepRemovePeer))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse), "not Degraded before the step timeout")
+		Expect(strings.Join(events(), "|")).NotTo(ContainSubstring("Normal RemovePeer"), "no removal is reported before it is confirmed")
+
+		By("still listed after the step timeout: Degraded PeerStillPresent, and still no shrink")
+		now = now.Add(11 * time.Minute)
+		reconcileOnce()
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+		Expect(deg.Reason).To(Equal("PeerStillPresent"))
+		Expect(deg.Message).To(ContainSubstring(pod(2)))
+
+		By("once the leader no longer lists it, the StatefulSet shrinks")
+		dropPeer(pod(2))
+		reconcileOnce()
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+		Expect(strings.Join(events(), "|")).To(ContainSubstring("Normal RemovePeer"))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("confirms the removal from the leader in the reconcile that asked for it", func() {
+		startCluster(3, 0, nil)
+		simulate()
+		setReplicas(2)
+		reconcileOnce() // records pod-2
+		reconcileOnce() // removes, confirms, shrinks
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
 	})
 
 	It("ends the scale-down after the current pod when spec.replicas is raised", func() {

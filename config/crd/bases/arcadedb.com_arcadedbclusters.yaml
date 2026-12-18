@@ -399,6 +399,13 @@ spec:
                   removing:
                     description: removing is the pod being removed.
                     type: string
+                  startedAt:
+                    description: |-
+                      startedAt is when the removal of the peer was first requested. The leader must
+                      confirm it before the StatefulSet shrinks; the cluster is Degraded once it has not
+                      for longer than upgradePolicy.stepTimeout.
+                    format: date-time
+                    type: string
                   step:
                     type: string
                   targetReplicas:
