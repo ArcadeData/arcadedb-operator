@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Lint, test and license headers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Lint
+        run: make lint
+
+      - name: Test
+        run: make test
+
+      - name: Check license headers
+        run: |
+          go install github.com/google/addlicense@latest
+          "$(go env GOPATH)/bin/addlicense" -check -c "Arcade Data Ltd" -l apache \
+            -ignore 'bin/**' -ignore 'config/**' -ignore '**/*.yml' -ignore '**/*.yaml' \
+            -ignore '**/*.md' -ignore 'Dockerfile' -ignore 'Makefile' -ignore 'PROJECT' \
+            -ignore '.devcontainer/**' -ignore '.superpowers/**' -ignore 'docs/**' .

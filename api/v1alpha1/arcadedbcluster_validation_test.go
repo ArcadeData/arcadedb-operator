@@ -1,0 +1,217 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+)
+
+const (
+	testVersion = "26.12.1"
+	testImage   = "reg.example.com/arcadedb:x"
+)
+
+var k8sClient client.Client
+
+func TestMain(m *testing.M) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		panic(err)
+	}
+	if err := AddToScheme(scheme); err != nil {
+		panic(err)
+	}
+
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	// Allow running from an IDE: pick the binaries `make setup-envtest` downloaded.
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		base := filepath.Join("..", "..", "bin", "k8s")
+		if entries, err := os.ReadDir(base); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					testEnv.BinaryAssetsDirectory = filepath.Join(base, e.Name())
+					break
+				}
+			}
+		}
+	}
+
+	cfg, err := testEnv.Start()
+	if err != nil {
+		panic(err)
+	}
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		panic(err)
+	}
+
+	code := m.Run()
+	if err := testEnv.Stop(); err != nil {
+		panic(err)
+	}
+	os.Exit(code)
+}
+
+// newCluster builds a minimal valid ArcadeDBCluster as the API server receives it from kubectl,
+// so that defaulting and CEL rules see exactly what a user YAML produces.
+func newCluster(mutateSpec func(spec map[string]any)) *unstructured.Unstructured {
+	spec := map[string]any{
+		"version":           testVersion,
+		"replicas":          int64(3),
+		"credentialsSecret": "arcadedb-root",
+	}
+	if mutateSpec != nil {
+		mutateSpec(spec)
+	}
+	u := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+	u.SetGroupVersionKind(schema.GroupVersionKind{Group: "arcadedb.com", Version: "v1alpha1", Kind: "ArcadeDBCluster"})
+	u.SetNamespace("default")
+	u.SetGenerateName("validation-")
+	return u
+}
+
+func TestRejectsPreUpgradeBackupInPhase1(t *testing.T) {
+	u := newCluster(func(spec map[string]any) {
+		spec["upgradePolicy"] = map[string]any{"preUpgradeBackup": true}
+	})
+	err := k8sClient.Create(context.Background(), u)
+	if err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+	if want := "phase 2"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q does not mention %q", err, want)
+	}
+}
+
+func TestRejectsZeroReplicas(t *testing.T) {
+	u := newCluster(func(spec map[string]any) { spec["replicas"] = int64(0) })
+	err := k8sClient.Create(context.Background(), u)
+	if err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+}
+
+func TestRequiresCredentialsSecret(t *testing.T) {
+	u := newCluster(func(spec map[string]any) { delete(spec, "credentialsSecret") })
+	err := k8sClient.Create(context.Background(), u)
+	if err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "credentialsSecret") {
+		t.Fatalf("error %q does not name credentialsSecret", err)
+	}
+}
+
+func TestRequiresImageOrVersion(t *testing.T) {
+	ctx := context.Background()
+
+	neither := newCluster(func(spec map[string]any) { delete(spec, "version") })
+	if err := k8sClient.Create(ctx, neither); err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error when neither image nor version is set, got %v", err)
+	}
+
+	onlyImage := newCluster(func(spec map[string]any) {
+		delete(spec, "version")
+		spec["image"] = "registry.example.com/arcadedb:custom"
+	})
+	if err := k8sClient.Create(ctx, onlyImage); err != nil {
+		t.Fatalf("image alone must be accepted: %v", err)
+	}
+
+	onlyVersion := newCluster(nil)
+	if err := k8sClient.Create(ctx, onlyVersion); err != nil {
+		t.Fatalf("version alone must be accepted: %v", err)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	ctx := context.Background()
+	u := newCluster(nil)
+	if err := k8sClient.Create(ctx, u); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	got := &ArcadeDBCluster{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(u), got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	spec := got.Spec
+
+	if spec.PodDisruptionBudget.MaxUnavailable != 1 {
+		t.Errorf("PDB maxUnavailable = %d, want 1", spec.PodDisruptionBudget.MaxUnavailable)
+	}
+	if spec.PodDisruptionBudget.Enabled == nil || !*spec.PodDisruptionBudget.Enabled {
+		t.Errorf("PDB enabled = %v, want true", spec.PodDisruptionBudget.Enabled)
+	}
+	if !spec.UpgradePolicy.PauseOnFailure {
+		t.Error("upgradePolicy.pauseOnFailure = false, want true")
+	}
+	if spec.UpgradePolicy.StepTimeout.Duration.String() != "10m0s" {
+		t.Errorf("upgradePolicy.stepTimeout = %s, want 10m0s", spec.UpgradePolicy.StepTimeout.Duration)
+	}
+	if spec.UpgradePolicy.MaxLag != 0 {
+		t.Errorf("upgradePolicy.maxLag = %d, want 0", spec.UpgradePolicy.MaxLag)
+	}
+	if spec.PVCRetention != "Retain" {
+		t.Errorf("pvcRetention = %q, want Retain", spec.PVCRetention)
+	}
+	if spec.Storage.Size.String() != "10Gi" {
+		t.Errorf("storage.size = %s, want 10Gi", spec.Storage.Size.String())
+	}
+}
+
+func TestRejectsUnknownPVCRetention(t *testing.T) {
+	u := newCluster(func(spec map[string]any) { spec["pvcRetention"] = "Forever" })
+	if err := k8sClient.Create(context.Background(), u); err == nil || !errors.IsInvalid(err) {
+		t.Fatalf("expected an invalid error, got %v", err)
+	}
+}
+
+func TestEffectiveImage(t *testing.T) {
+	cases := []struct {
+		name string
+		spec ArcadeDBClusterSpec
+		want string
+	}{
+		{"version only", ArcadeDBClusterSpec{Version: testVersion}, "arcadedata/arcadedb:26.12.1"},
+		{"image only", ArcadeDBClusterSpec{Image: testImage}, testImage},
+		{"image wins over version", ArcadeDBClusterSpec{Image: testImage, Version: testVersion}, testImage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &ArcadeDBCluster{Spec: tc.spec}
+			if got := c.EffectiveImage(); got != tc.want {
+				t.Errorf("EffectiveImage() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
