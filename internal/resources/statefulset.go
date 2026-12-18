@@ -1,0 +1,179 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package resources
+
+import (
+	"fmt"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+)
+
+const (
+	credentialsDir = "/etc/arcadedb/secrets"
+	dataDir        = "/home/arcadedb/data"
+	backupsDir     = "/home/arcadedb/backups"
+	zoneKey        = "topology.kubernetes.io/zone"
+	hostKey        = "kubernetes.io/hostname"
+)
+
+// serverCount is the size of the initial HA server list. It is fixed at create
+// time (status.InitialPeers) so scaling never changes the pod template.
+func serverCount(c *v1alpha1.ArcadeDBCluster) int32 {
+	if c.Status.InitialPeers > 0 {
+		return c.Status.InitialPeers
+	}
+	return c.Spec.Replicas
+}
+
+func serverList(c *v1alpha1.ArcadeDBCluster) string {
+	hosts := make([]string, 0, serverCount(c))
+	for i := range serverCount(c) {
+		hosts = append(hosts, fmt.Sprintf("%s-%d.%s.%s.svc.cluster.local:%d:%d", c.Name, i, HeadlessName(c), c.Namespace, RaftPort, HTTPPort))
+	}
+	return strings.Join(hosts, ",")
+}
+
+func serverArgs(c *v1alpha1.ArcadeDBCluster) []string {
+	backups := dataDir + "/backups"
+	if c.Spec.Storage.BackupsSize != nil {
+		backups = backupsDir
+	}
+	clusterName := c.Spec.HA.ClusterName
+	if clusterName == "" {
+		clusterName = c.Name
+	}
+	base := []string{
+		"bin/server.sh",
+		"-Darcadedb.dumpConfigAtStartup=true",
+		"-Darcadedb.server.name=$(HOSTNAME)",
+		fmt.Sprintf("-Darcadedb.server.httpIncomingPort=%d", HTTPPort),
+		"-Darcadedb.server.rootPasswordPath=" + credentialsDir + "/" + RootPasswordKey,
+		"-Darcadedb.server.databaseDirectory=" + dataDir + "/databases",
+		"-Darcadedb.server.backupDirectory=" + backups,
+		"-Darcadedb.server.readinessRequiresHA=true",
+		"-Darcadedb.ha.enabled=true",
+		"-Darcadedb.ha.k8s=true",
+		fmt.Sprintf("-Darcadedb.ha.k8sSuffix=.%s.%s.svc.cluster.local", HeadlessName(c), c.Namespace),
+		"-Darcadedb.ha.serverList=" + serverList(c),
+		fmt.Sprintf("-Darcadedb.ha.raftPort=%d", RaftPort),
+		"-Darcadedb.ha.raftStorageDirectory=" + dataDir + "/raft",
+		"-Darcadedb.ha.clusterName=" + clusterName,
+	}
+	args := make([]string, 0, len(base)+len(c.Spec.HA.ExtraArgs))
+	args = append(args, base...)
+	return append(args, c.Spec.HA.ExtraArgs...)
+}
+
+func spread(key string, c *v1alpha1.ArcadeDBCluster) corev1.TopologySpreadConstraint {
+	return corev1.TopologySpreadConstraint{
+		MaxSkew:           1,
+		TopologyKey:       key,
+		WhenUnsatisfiable: corev1.ScheduleAnyway,
+		LabelSelector:     &metav1.LabelSelector{MatchLabels: Labels(c)},
+	}
+}
+
+func zoneSpreadOn(c *v1alpha1.ArcadeDBCluster) bool {
+	if z := c.Spec.Topology.ZoneSpread; z != nil {
+		return *z
+	}
+	return c.Spec.Replicas >= 3
+}
+
+func claim(name string, size resource.Quantity, class *string) corev1.PersistentVolumeClaim {
+	return corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: class,
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: size}},
+		},
+	}
+}
+
+// StatefulSet renders the cluster's StatefulSet. UpdateStrategy is OnDelete so
+// the operator alone decides the order pods restart in.
+func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
+	mounts := []corev1.VolumeMount{
+		{Name: "data", MountPath: dataDir},
+		{Name: "credentials", MountPath: credentialsDir, ReadOnly: true},
+	}
+	claims := []corev1.PersistentVolumeClaim{claim("data", c.Spec.Storage.Size, c.Spec.Storage.StorageClassName)}
+	if b := c.Spec.Storage.BackupsSize; b != nil {
+		mounts = append(mounts, corev1.VolumeMount{Name: "backups", MountPath: backupsDir})
+		claims = append(claims, claim("backups", *b, c.Spec.Storage.StorageClassName))
+	}
+
+	var spreads []corev1.TopologySpreadConstraint
+	if zoneSpreadOn(c) {
+		spreads = []corev1.TopologySpreadConstraint{spread(zoneKey, c), spread(hostKey, c)}
+	}
+
+	replicas := c.Spec.Replicas
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: c.Name, Namespace: c.Namespace, Labels: Labels(c)},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas:            &replicas,
+			ServiceName:         HeadlessName(c),
+			PodManagementPolicy: appsv1.ParallelPodManagement,
+			UpdateStrategy:      appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType},
+			Selector:            &metav1.LabelSelector{MatchLabels: SelectorLabels(c)},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: Labels(c)},
+				Spec: corev1.PodSpec{
+					TopologySpreadConstraints: spreads,
+					Containers: []corev1.Container{{
+						Name:    "arcadedb",
+						Image:   c.EffectiveImage(),
+						Command: serverArgs(c),
+						Ports: []corev1.ContainerPort{
+							{Name: "http", ContainerPort: HTTPPort, Protocol: corev1.ProtocolTCP},
+							{Name: "rpc", ContainerPort: RaftPort, Protocol: corev1.ProtocolTCP},
+						},
+						Env: []corev1.EnvVar{{
+							Name:      "HOSTNAME",
+							ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+						}},
+						Resources:      c.Spec.Resources,
+						VolumeMounts:   mounts,
+						LivenessProbe:  httpProbe("/api/v1/health"),
+						ReadinessProbe: httpProbe("/api/v1/ready"),
+					}},
+					Volumes: []corev1.Volume{{
+						Name: "credentials",
+						VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+							SecretName: c.Spec.CredentialsSecret,
+							Items:      []corev1.KeyToPath{{Key: RootPasswordKey, Path: RootPasswordKey}},
+						}},
+					}},
+				},
+			},
+			VolumeClaimTemplates: claims,
+		},
+	}
+}
+
+func httpProbe(path string) *corev1.Probe {
+	return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromString("http")}}}
+}
