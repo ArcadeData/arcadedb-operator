@@ -72,6 +72,7 @@ func serverArgs(c *v1alpha1.ArcadeDBCluster) []string {
 		"-Darcadedb.server.databaseDirectory=" + dataDir + "/databases",
 		"-Darcadedb.server.backupDirectory=" + backups,
 		"-Darcadedb.server.readinessRequiresHA=true",
+		// HA stays on for one replica so a later 1 -> 3 scale needs no template change.
 		"-Darcadedb.ha.enabled=true",
 		"-Darcadedb.ha.k8s=true",
 		fmt.Sprintf("-Darcadedb.ha.k8sSuffix=.%s.%s.svc.cluster.local", HeadlessName(c), c.Namespace),
@@ -131,6 +132,8 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 	}
 
 	replicas := c.Spec.Replicas
+	// The server hands off leadership on shutdown, which needs time.
+	grace := int64(60)
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: c.Name, Namespace: c.Namespace, Labels: Labels(c)},
 		Spec: appsv1.StatefulSetSpec{
@@ -142,7 +145,8 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: Labels(c)},
 				Spec: corev1.PodSpec{
-					TopologySpreadConstraints: spreads,
+					TerminationGracePeriodSeconds: &grace,
+					TopologySpreadConstraints:     spreads,
 					Containers: []corev1.Container{{
 						Name:    "arcadedb",
 						Image:   c.EffectiveImage(),
@@ -155,8 +159,13 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 							Name:      "HOSTNAME",
 							ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
 						}},
-						Resources:      c.Spec.Resources,
-						VolumeMounts:   mounts,
+						Resources:    c.Spec.Resources,
+						VolumeMounts: mounts,
+						StartupProbe: &corev1.Probe{
+							ProbeHandler:     httpProbe("/api/v1/health").ProbeHandler,
+							PeriodSeconds:    10,
+							FailureThreshold: 60,
+						},
 						LivenessProbe:  httpProbe("/api/v1/health"),
 						ReadinessProbe: httpProbe("/api/v1/ready"),
 					}},
