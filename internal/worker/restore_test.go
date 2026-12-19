@@ -124,6 +124,19 @@ func (e *env) listedBy(pods ...string) {
 	}
 }
 
+// runs makes an operation on "orders" run on the pod, ends ends it.
+func (e *env) runs(pod string) {
+	e.client.Lock()
+	defer e.client.Unlock()
+	e.client.Operations[pod+"/orders"] = []string{"restore database"}
+}
+
+func (e *env) ends(pod string) {
+	e.client.Lock()
+	defer e.client.Unlock()
+	delete(e.client.Operations, pod+"/orders")
+}
+
 // loses makes the answer to the next restore command of "orders" get lost, after effect.
 func (e *env) loses(effect func()) {
 	e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: effect})
@@ -506,16 +519,14 @@ func TestMajorityIsNoProofWhileTheRestoreRuns(t *testing.T) {
 			running := func() *env {
 				e := newRestoreEnv(t, "orders")
 				e.stored("orders")
-				e.client.Operations["db-0/orders"] = []string{"restore database"}
+				e.runs(db0)
 				e.loses(func() { e.listedBy(listing...) })
 				return e
 			}
 			// ends is the end of the operation, after which these pods list the target.
 			ends := func(e *env, pods ...string) {
 				e.listedBy(pods...)
-				e.client.Lock()
-				defer e.client.Unlock()
-				delete(e.client.Operations, "db-0/orders")
+				e.ends(db0)
 			}
 
 			e := running()
@@ -597,26 +608,93 @@ func TestMajorityIsOfTheMembersOfTheCluster(t *testing.T) {
 	}
 }
 
+// The leader can have the target from the snapshot of an old leader, which is still at work on it and can drop it.
+func TestMemberAtWorkOnTheTargetDoesNotCount(t *testing.T) {
+	const unconfirmedText, runsText = "not confirmed on a majority of the members", "an operation on it still runs on "
+	atWork := func() *env {
+		e := newRestoreEnv(t, "orders")
+		e.stored("orders")
+		e.runs(db1)
+		e.loses(func() { e.listedBy(db0, db1) })
+		return e
+	}
+	fails := func(e *env, want, not string) {
+		t.Helper()
+		rep := e.restore(context.Background())
+		e.wantItems(rep, 1, "orders"+fail)
+		e.wantMessage(rep, want, stillFinish)
+		if strings.Contains(rep.Items[0].Message, not) {
+			t.Fatalf("message %q", rep.Items[0].Message)
+		}
+		e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+	}
+
+	// It drops its copy, and then its operation ends.
+	e := atWork()
+	e.onWait = func(n int) {
+		if n == 4 {
+			e.listedBy(db0)
+			e.ends(db1)
+		}
+	}
+	fails(e, unconfirmedText, runsText)
+
+	// The same between the question about the operation and the one about the databases.
+	e = atWork()
+	e.ends(db1)
+	e.client.OnCall = func(call string) {
+		if strings.HasPrefix(call, "operations:db-1") {
+			e.listedBy(db0)
+		}
+	}
+	fails(e, unconfirmedText, runsText)
+
+	// It does not say whether an operation runs, but lists its databases.
+	e = atWork()
+	e.client.OnCall = func(call string) {
+		e.client.Lock()
+		defer e.client.Unlock()
+		switch {
+		case strings.HasPrefix(call, "operations:db-1"):
+			e.client.Errors[db1] = errBoom
+		case strings.HasPrefix(call, "databases:db-1"):
+			delete(e.client.Errors, db1)
+		}
+	}
+	fails(e, unconfirmedText, runsText)
+
+	// It never ends.
+	fails(atWork(), runsText+db1, unconfirmedText)
+
+	// It ends, and the member still has the target.
+	e = atWork()
+	e.onWait = func(n int) {
+		if n == 4 {
+			e.ends(db1)
+		}
+	}
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+	if e.waits != 4 {
+		t.Fatalf("waited %d times, the operation ended after 4", e.waits)
+	}
+}
+
 // A single member commits on its own, and drops the database if that fails: the restore must have ended.
 func TestOneMemberConfirmsWhenNothingRunsAnyMore(t *testing.T) {
 	single := func() *env {
 		e := newRestoreEnv(t, "orders")
 		e.configuration(db0)
 		e.stored("orders")
-		e.client.Operations["db-0/orders"] = []string{"restore database"}
+		e.runs(db0)
 		e.loses(func() { e.listedBy(db0) })
 		return e
-	}
-	idle := func(e *env) {
-		e.client.Lock()
-		defer e.client.Unlock()
-		delete(e.client.Operations, "db-0/orders")
 	}
 
 	e := single()
 	e.onWait = func(n int) {
 		if n == 4 {
-			idle(e)
+			e.ends(db0)
 		}
 	}
 	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
@@ -629,14 +707,14 @@ func TestOneMemberConfirmsWhenNothingRunsAnyMore(t *testing.T) {
 	e = single()
 	rep := e.restore(context.Background())
 	e.wantItems(rep, 1, "orders"+fail)
-	e.wantMessage(rep, "not confirmed", stillFinish)
+	e.wantMessage(rep, "exists on the leader, and an operation on it still runs on db-0", stillFinish)
 	e.wantCalls(e.calls("restore"), "restore:db-0:orders")
 
 	// The database is dropped between the first look and the end of the operation.
 	e = single()
 	e.client.OnCall = func(call string) {
 		if strings.HasPrefix(call, "operations:") {
-			idle(e)
+			e.ends(db0)
 			e.listedBy()
 		}
 	}

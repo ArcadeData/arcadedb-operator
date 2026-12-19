@@ -207,6 +207,8 @@ type targetRun struct {
 	// foreign says that a command was refused because somebody else was working on a database of this name, before any
 	// answer was lost. A target that appears after that can be theirs.
 	foreign bool
+	// busy is the pod that kept the last look from a confirmation, because an operation on the target ran there, or empty.
+	busy string
 	// compared is empty, or the warning that the size of the archive was not compared.
 	compared string
 }
@@ -370,7 +372,11 @@ func (d *targetRun) taken() error {
 // the leader has and has not committed, and with arcadedb.ha.quorum=all the leader drops one that is on a majority when
 // another member does not answer in time. It is the majority of the members in the leader's own view of the cluster,
 // which the worker's list is not: that one can have ordinals without a server, and can lack members added since.
+//
+// A member counts only when it, too, says that nothing runs on the target, and then lists it. It can be the old leader,
+// whose restore is still at work and can drop its copy, while the new leader has the target from a snapshot of it.
 func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
+	d.busy = ""
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
 	view, err := d.client.Status(ctx, d.members[leader])
@@ -395,6 +401,9 @@ func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
 	running, err := d.restores.RunningOperations(ctx, d.members[leader], d.target)
 	if err != nil || len(running) > 0 {
 		d.log.V(1).Info("The leader has not finished", "leader", leader, "running", running, "error", fmt.Sprint(err))
+		if err == nil {
+			d.busy = leader
+		}
 		return unconfirmed
 	}
 	listed, err := d.lists(ctx, leader)
@@ -407,28 +416,42 @@ func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
 
 	var wg sync.WaitGroup
 	var lock sync.Mutex
-	having := 1
+	var busy []string
+	counted := map[string]bool{view.PeerID: true}
 	for pod, endpoint := range d.members {
 		if pod == leader || size == 1 {
 			continue
 		}
 		wg.Go(func() {
 			m, err := d.client.Status(ctx, endpoint)
+			if err != nil || !others[m.PeerID] {
+				return
+			}
+			running, err := d.restores.RunningOperations(ctx, endpoint, d.target)
 			if err != nil {
 				return
 			}
-			listed, err := d.lists(ctx, pod)
+			listed := false
+			if len(running) == 0 {
+				listed, err = d.lists(ctx, pod)
+			}
 			lock.Lock()
 			defer lock.Unlock()
-			if err == nil && listed && others[m.PeerID] {
-				delete(others, m.PeerID) // counted once
-				having++
+			switch {
+			case len(running) > 0:
+				busy = append(busy, pod)
+			case err == nil && listed:
+				counted[m.PeerID] = true
 			}
 		})
 	}
 	wg.Wait()
-	d.log.V(1).Info("The leader lists the target", "leader", leader, "members", size, "having", having)
+	having := len(counted)
+	d.log.V(1).Info("The leader lists the target", "leader", leader, "members", size, "having", having, "busy", busy)
 	if having <= size/2 {
+		if len(busy) > 0 {
+			d.busy = slices.Min(busy)
+		}
 		return unconfirmed
 	}
 	d.log.Info("The leader has finished and a majority of the members has the target: the restore whose answer was lost succeeded",
@@ -458,7 +481,11 @@ func (d *targetRun) await(ctx context.Context, limit time.Duration) (leader stri
 		}
 		waited := d.now().Sub(start)
 		if waited >= runningWait || (waited >= limit && !listed) {
-			if err == nil && seen == unconfirmed {
+			switch {
+			case err != nil || seen != unconfirmed:
+			case d.busy != "":
+				err = finalf("a database %q exists on the leader, and an operation on it still runs on %s", d.target, d.busy)
+			default:
 				err = finalf("a database %q exists on the leader, not confirmed on a majority of the members", d.target)
 			}
 			return leader, seen, err
