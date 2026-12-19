@@ -317,8 +317,9 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 	})
 
 	t.Run("the leader dies during a restore", func(t *testing.T) {
-		// A restore takes a few seconds, so the server can have answered before it dies. Such a restore must be right
-		// too, but it proves nothing here: only the log of the worker says that the answer was lost.
+		// What the status says must be true, whatever the server did at that moment. The server can have answered before
+		// it died, and a restore may fail when the second command meets a cluster that has not settled. So this goes on
+		// until a restore has lost its answer, which the log of the worker says, and has succeeded.
 		for try := range 4 {
 			target := fmt.Sprintf("copy%d", try)
 			r := restoreAndKill(t, ns, db, target)
@@ -329,9 +330,19 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 				}
 				return finished(r.Status.Phase), describeStatus(&r.Status.RunStatus)
 			})
-			wantPhase(t, r, v1alpha1.PhaseSucceeded, "1 databases")
 			waitAvailable(t, ns, 3)
-			checkRecords(t, ns, podNames(3), map[string]int{target: records, db: records})
+			checkRecords(t, ns, podNames(3), map[string]int{db: records})
+			if msg := r.Status.Databases[0].Message; r.Status.Phase == v1alpha1.PhaseFailed {
+				t.Logf("%s failed: %s", r.Name, msg)
+				for _, pod := range podNames(3) {
+					if slices.Contains(listDatabases(t, ns, pod), target) && !strings.Contains(msg, "may still finish") {
+						t.Errorf("%s has %s, which the status calls not restored: %s", pod, target, msg)
+					}
+				}
+				continue
+			}
+			wantPhase(t, r, v1alpha1.PhaseSucceeded, "1 databases")
+			checkRecords(t, ns, podNames(3), map[string]int{target: records})
 			log, err := kubectl("-n", ns, "logs", "-l", "arcadedb.com/run-uid="+string(r.UID), "--tail=-1")
 			if err != nil {
 				t.Fatalf("read the log of the worker: %v: %s", err, log)
