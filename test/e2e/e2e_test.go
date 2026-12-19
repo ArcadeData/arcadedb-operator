@@ -21,6 +21,7 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -320,9 +321,87 @@ func TestKillTwoOfThree(t *testing.T) {
 	}
 }
 
+// TestUsersSurviveRestart: a user created through the API can still log in on
+// every member after all the pods were deleted at once. With every pod gone no
+// member is left to hand the users to the others: they must be on the volumes.
+func TestUsersSurviveRestart(t *testing.T) {
+	const user, password = "appuser", "app-password-1"
+	for _, n := range []int{1, 3} {
+		t.Run(fmt.Sprintf("%d members", n), func(t *testing.T) {
+			ns := newClusterOf(t, fmt.Sprintf("e2e-users-%d", n), startImage, int32(n))
+			c := waitAvailable(t, ns, n)
+
+			command := fmt.Sprintf(`create user {"name":%q,"password":%q,"databases":{"*":["admin"]}}`, user, password)
+			body, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			leader := c.Status.Leader
+			if err := callServer(t, ns, leader, http.MethodPost, "/api/v1/server", "root", rootPassword, body); err != nil {
+				t.Fatalf("create user: %v", err)
+			}
+			for _, pod := range podNames(n) {
+				if err := callServer(t, ns, pod, http.MethodGet, "/api/v1/databases", user, password, nil); err != nil {
+					t.Fatalf("login on %s before the restart: %v", pod, err)
+				}
+			}
+
+			before := podIdentities(t, ns)
+			mustKubectl(t, append([]string{"-n", ns, "delete", "pod", "--wait=true"}, podNames(n)...)...)
+			waitFor(t, stepTimeout, "every pod replaced", func() (bool, string) {
+				after := podIdentities(t, ns)
+				for pod, id := range before {
+					if after[pod] == "" || after[pod] == id {
+						return false, fmt.Sprintf("pods %v, before %v", after, before)
+					}
+				}
+				return true, ""
+			})
+			waitAvailable(t, ns, n)
+
+			for _, pod := range podNames(n) {
+				if err := callServer(t, ns, pod, http.MethodGet, "/api/v1/databases", user, password, nil); err != nil {
+					t.Errorf("login on %s after the restart: %v", pod, err)
+				}
+			}
+		})
+	}
+}
+
+// callServer sends one request to pod as user, retrying for a minute until it answers 200.
+func callServer(t *testing.T, ns, pod, method, path, user, password string, body []byte) error {
+	t.Helper()
+	pf := startPortForward(t, ns, "pod/"+pod)
+	defer pf.stop()
+	return retry(time.Minute, func() error {
+		req, err := http.NewRequest(method, pf.url()+path, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.SetBasicAuth(user, password)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			answer, _ := io.ReadAll(resp.Body)
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, answer)
+		}
+		return nil
+	})
+}
+
 // newCluster creates namespace ns with the credentials Secret and a
 // three-member ArcadeDBCluster, and deletes the namespace when the test ends.
 func newCluster(t *testing.T, ns, image string) string {
+	t.Helper()
+	return newClusterOf(t, ns, image, 3)
+}
+
+// newClusterOf is newCluster with the given number of members.
+func newClusterOf(t *testing.T, ns, image string, replicas int32) string {
 	t.Helper()
 	ctx := context.Background()
 	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
@@ -348,7 +427,7 @@ func newCluster(t *testing.T, ns, image string) string {
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: clusterName},
 		Spec: v1alpha1.ArcadeDBClusterSpec{
 			Image:             image,
-			Replicas:          3,
+			Replicas:          replicas,
 			CredentialsSecret: secretName,
 			Storage:           v1alpha1.StorageSpec{Size: resource.MustParse("1Gi")},
 			Resources: corev1.ResourceRequirements{
@@ -521,7 +600,7 @@ type peer struct {
 // clusterPeers reads the peers from GET /api/v1/cluster on pod.
 func clusterPeers(t *testing.T, ns, pod string) []peer {
 	t.Helper()
-	pf := startPortForward(t, ns, "pod/"+pod, 2480)
+	pf := startPortForward(t, ns, "pod/"+pod)
 	defer pf.stop()
 	var peers []peer
 	err := retry(30*time.Second, func() error {

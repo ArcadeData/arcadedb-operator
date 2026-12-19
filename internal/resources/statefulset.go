@@ -36,7 +36,6 @@ const (
 	credentialsDir = "/etc/arcadedb/secrets"
 	dataDir        = "/home/arcadedb/data"
 	backupsDir     = "/home/arcadedb/backups"
-	configDir      = "/home/arcadedb/config"
 	logDir         = "/home/arcadedb/log"
 	tmpDir         = "/tmp"
 	// arcadedbID is the uid and gid of the arcadedb user of the ArcadeDB image.
@@ -77,6 +76,8 @@ func serverArgs(c *v1alpha1.ArcadeDBCluster) []string {
 		"-Darcadedb.server.name=$(HOSTNAME)",
 		fmt.Sprintf("-Darcadedb.server.httpIncomingPort=%d", HTTPPort),
 		"-Darcadedb.server.rootPasswordPath=" + credentialsDir + "/" + RootPasswordKey,
+		// Users, groups and API tokens are here and in no backup, so they go on the data volume.
+		"-Darcadedb.server.configDirectory=" + dataDir + "/config",
 		"-Darcadedb.server.databaseDirectory=" + dataDir + "/databases",
 		"-Darcadedb.server.backupDirectory=" + backups,
 		"-Darcadedb.server.readinessRequiresHA=true",
@@ -129,7 +130,6 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 	mounts := []corev1.VolumeMount{
 		{Name: "data", MountPath: dataDir},
 		{Name: "credentials", MountPath: credentialsDir, ReadOnly: true},
-		{Name: "config", MountPath: configDir},
 		{Name: "log", MountPath: logDir},
 		{Name: "tmp", MountPath: tmpDir},
 	}
@@ -198,7 +198,6 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 								Items:      []corev1.KeyToPath{{Key: RootPasswordKey, Path: RootPasswordKey}},
 							}},
 						},
-						emptyDir("config"),
 						emptyDir("log"),
 						emptyDir("tmp"),
 					},
