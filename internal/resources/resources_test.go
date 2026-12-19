@@ -230,11 +230,22 @@ func TestWritableDirectoriesOnReadOnlyRoot(t *testing.T) {
 			empty[v.Name] = true
 		}
 	}
-	for _, dir := range []string{"/home/arcadedb/config", "/home/arcadedb/log", "/tmp"} {
+	for _, dir := range []string{"/home/arcadedb/log", "/tmp"} {
 		g.Expect(mounts).To(HaveKey(dir))
 		g.Expect(empty[mounts[dir]]).To(BeTrue(), "%s must be an emptyDir", dir)
 	}
 	g.Expect(mounts).To(HaveKeyWithValue("/home/arcadedb/data", "data"))
+}
+
+// Users, groups and API tokens are in the config directory and in no backup: they must be on the data volume.
+// Nothing is mounted over the image's own config directory, which holds the logging configuration.
+func TestConfigDirectoryIsOnTheDataVolume(t *testing.T) {
+	g := NewWithT(t)
+	container := StatefulSet(cluster(3)).Spec.Template.Spec.Containers[0]
+	g.Expect(container.Command).To(ContainElement("-Darcadedb.server.configDirectory=/home/arcadedb/data/config"))
+	for _, m := range container.VolumeMounts {
+		g.Expect(m.MountPath).NotTo(Equal("/home/arcadedb/config"))
+	}
 }
 
 // The operator deletes the volumes of a scaled-down member itself (after the

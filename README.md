@@ -214,6 +214,12 @@ Conditions:
 - **No cluster token.** No `arcadedb.ha.clusterToken` is configured, so the server derives the token the members use
   to authenticate each other from the cluster name and the root password: choose a strong root password, and know
   that the token cannot be rotated on its own.
+- **Editing the credentials Secret does not change the root password.** The members read it only on their first start;
+  after that the password is kept with the other users on the data volume. Change it in ArcadeDB first, then put the
+  same value in the Secret: in between, the operator cannot log in and reports `Unauthorized`. The members also derive
+  their shared token from that Secret, so they all have to be restarted on the new value, which is an outage.
+- **Users, groups and API tokens** are on each member's data volume (`config/`), so they survive restarts, but no
+  ArcadeDB database backup contains them.
 - **1 and 2 members** cannot upgrade without downtime (see Upgrading).
 - **`pauseOnFailure: false`** moves past a timed-out step, but the upgrade completes only once every member runs the
   new revision and the cluster is Available: a timed-out pod that never comes back keeps the upgrade, and the
