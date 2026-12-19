@@ -79,6 +79,12 @@ the same status shape. The `s3` source needs no `ArcadeDBBackup` object, because
 Object key: `<prefix>/<namespace>/<cluster>/<backup name>-<short uid>/<database>.zip`. The uid keeps a re-created
 backup of the same name from overwriting the earlier one.
 
+**The bucket says whether a backup is complete (call).** The first Job writes `run.json` (backup name, cluster, server
+version, every database expected) before it triggers anything, so wrong credentials fail with no archive created. Each
+archive gets a `<database>.json` (size, SHA-256, time) after its upload is verified. A backup is complete when every
+database in `run.json` has one. A restore of the whole source refuses an incomplete one and names what is missing;
+listing `databases` explicitly restores the ones that are there. A source without `run.json` needs an explicit list.
+
 ## Part 3: how a run works
 
 The operator creates Jobs that run a second command of the operator's own image **(call)**: one image to release and
@@ -89,13 +95,18 @@ Databases are processed one at a time, so at most one archive per run takes spac
 
 Backup, per database:
 
-1. `trigger backup` through the client Service.
+1. `trigger backup` on the leader's own address, not through the client Service.
 2. Download from the node named in the answer and multipart-upload while streaming; nothing is stored in the Job.
 3. Compare size and SHA-256 with the server's. Complete the upload only if they match, otherwise abort it.
-4. Delete the archive from that node. A failed delete is a warning, not a failed backup.
+4. Delete the archive from that node, also when the upload failed or the Job is told to stop. A failed delete is a
+   warning in the status, not a failed backup.
 
-Restore, per database: presign a GET URL, run `restore database <target> <url>`, and read its progress stream to the
-end. A stream that ends without a success message is a failure.
+Restore, per database: check that the target does not exist, presign a GET URL, run `restore database <target> <url>`
+on the leader, and read its progress stream to the end.
+
+**Lost connections (call).** The server finishes an operation even if its client disconnects. The Job therefore waits
+until that operation is no longer in progress. A backup is then triggered again. A restore is a success if the target
+now exists, because the server puts a restored database in place only once it is whole; otherwise it is tried again.
 
 **Results.** A Job reports through its container termination message, which Kubernetes limits to 4096 bytes, so each Job
 handles up to 10 databases and a run uses as many Jobs as it needs, one after the other **(call)**. Job names derive
@@ -105,8 +116,10 @@ without a message marks its databases failed.
 **Retries.** The Job tries a database twice, then records the failure and moves on. A finished run is never re-run;
 create a new object.
 
-**Concurrency.** One backup or restore runs per cluster at a time; others wait in `Pending`. A run does not start while
-the cluster is upgrading or scaling, and an upgrade or scale-down waits for a running one.
+**Concurrency (call).** One backup or restore runs per cluster at a time; others wait in `Pending`. A run does not start
+while pods are being upgraded or removed, and an upgrade or scale-down waits for a running one, saying so in its
+condition. Two exceptions: the pre-upgrade backup goes ahead of waiting runs, and a **paused** upgrade does not block
+backups. Every run has a `timeout` (default 12h), and deleting the object cancels it, so nothing waits without limit.
 
 **Versions.** Backup needs the server release that ships part 1. On an older server it fails at once with reason
 `ServerTooOld`, before triggering anything. Restore works on 26.12.1.
@@ -118,6 +131,10 @@ the cluster is upgrading or scaling, and an upgrade or scale-down waits for a ru
   `ArcadeDBBackup` and waits for `Succeeded`. Anything else pauses the upgrade with `Degraded`; the existing
   resume annotation retries the backup. This includes upgrading away from a server too old to back up: the user turns
   the option off for that upgrade.
+- Until that backup succeeds the StatefulSet keeps its **old pod template**, so a pod that crashes meanwhile comes back
+  on the old image. Other template changes made in that window wait too **(call)**.
+- Going back to the last image that completed an upgrade, while the current upgrade is unfinished, needs no backup
+  **(call)**: a broken new version must not block its own rollback.
 - `BackupFailing` is True when, for any schedule of the cluster, the last finished run was not `Succeeded`, or no run
   has succeeded for two schedule intervals. It names the schedule and the databases.
 - Metrics per cluster and schedule: last success time, duration, bytes, failed databases. No per-database label
@@ -131,6 +148,10 @@ the cluster is upgrading or scaling, and an upgrade or scale-down waits for a ru
   `-Darcadedb.server.restoreImportAllowLocalUrls=true` in `spec.ha.extraArgs`, which also allows `file://` URLs and
   rolls the cluster once. The operator never sets it on its own.
 - A backup set is consistent per database, not across databases.
+- A backup holds databases only. Users, groups and API tokens are not in it: after a rebuild only the root user exists
+  and the others must be created again.
+- A Job killed outright (node lost, out of memory) can leave its current archive on the database node. The status says
+  so; `delete backup` removes it.
 - Dependencies must be Apache-2.0 compatible (AWS SDK for Go v2, a cron parser). RBAC grows only by Jobs and the new
   CRDs. Namespace-scoped install keeps working.
 
@@ -141,7 +162,8 @@ the cluster is upgrading or scaling, and an upgrade or scale-down waits for a ru
 - Operator: unit and envtest with a fake ArcadeDB and a fake S3.
 - E2E on kind with MinIO: scheduled backup of several databases; restore under a new name; delete the cluster and its
   volumes, then rebuild it from the bucket alone; change the leader between trigger and download; a wrong S3 credential
-  sets `BackupFailing`; an upgrade with `preUpgradeBackup`.
+  sets `BackupFailing` and leaves no archive behind; an incomplete backup is refused as a whole; an upgrade with
+  `preUpgradeBackup`, and its rollback.
 
 ## Order of work
 
