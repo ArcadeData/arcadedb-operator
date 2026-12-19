@@ -1,0 +1,1 @@
+{"error":"Security error","requestId":"92bef592a5d42a0c-7","exception":"com.arcadedb.server.ServerControlPlane$RestoreImportUrlNotAllowedException","detail":"Restore/import from private, loopback or link-local hosts is blocked. Enable 'arcadedb.server.restoreImportAllowLocalUrls' to override"}

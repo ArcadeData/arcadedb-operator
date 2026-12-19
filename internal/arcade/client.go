@@ -20,6 +20,7 @@ package arcade
 import (
 	"context"
 	"errors"
+	"io"
 	"time"
 )
 
@@ -61,4 +62,67 @@ type ArcadeClient interface {
 	// RemovePeer removes a peer from the Raft group. Removing a peer that is
 	// already gone succeeds.
 	RemovePeer(ctx context.Context, endpoint, peerID string) error
+}
+
+// ErrInProgress means the server refused because a backup or a restore of the same database is already running
+// (HTTP 409). The running one finishes whether or not its client is still connected.
+var ErrInProgress = errors.New("arcadedb: operation already in progress")
+
+// ErrConnectionLost means the request may have reached the server and no answer arrived, or a progress stream ended
+// without a result. The server may have done the work: the caller looks before it repeats. A refused connection, where
+// nothing was sent, is a plain error, and a cancelled context is the context's own error.
+var ErrConnectionLost = errors.New("arcadedb: connection lost before the answer")
+
+// ErrUnsupported means the server is too old to answer the call: it has no download endpoint, or its answer to
+// trigger backup lacks the fields the operator needs.
+var ErrUnsupported = errors.New("arcadedb: not supported by this server version")
+
+// Archive is one backup archive on a database node.
+type Archive struct {
+	FileName string
+	// Server is the name of the node that wrote the archive and holds it: the download comes from that node, not from
+	// the leader. Empty in a listing, which does not say.
+	Server string
+	// SHA256 is lower-case hex, empty when the archive has no digest (written by an older server).
+	SHA256 string
+	Size   int64
+}
+
+// BackupClient is the operator's view of the backup and restore calls of an ArcadeDB server. The endpoint is the
+// base URL of one node. Every call goes to the node it names, and the server forwards some of them: each method says
+// which node answers.
+//
+// Context deadlines are the only limit on TriggerBackup, OpenArchive and Restore, which run for as long as the
+// database is big. The other calls keep the timeout of the HTTP client.
+//
+// Database names are passed through as they are. The server reads the rest of a command line as the name, so no
+// quoting exists; a name that is empty, has leading or trailing white space, or a line break is refused, and Restore
+// also refuses a space, because the server ends the name at the first one.
+type BackupClient interface {
+	// ServerVersion is the version of the node asked, for example "27.1.1-SNAPSHOT", without the build suffix.
+	ServerVersion(ctx context.Context, endpoint string) (string, error)
+	// ListDatabases lists the databases of the node asked; it is not forwarded.
+	ListDatabases(ctx context.Context, endpoint string) ([]string, error)
+	// ListArchives lists the archives of the database. A follower forwards the command to the leader, so the answer
+	// is the leader's directory whichever node is asked, and Archive.Server is empty.
+	ListArchives(ctx context.Context, endpoint, db string) ([]Archive, error)
+	// TriggerBackup writes an archive of the database. A follower forwards the command to the leader and the archive
+	// stays on the leader; Archive.Server names it. An answer without that name (a server older than 27.1.1) is
+	// ErrUnsupported. A backup or restore of the database already running is ErrInProgress.
+	TriggerBackup(ctx context.Context, endpoint, db string) (Archive, error)
+	// OpenArchive streams the archive from the node asked, never forwarded: ask the node Archive.Server names. The
+	// size is the Content-Length, and the caller compares what it read with it.
+	OpenArchive(ctx context.Context, endpoint, db, file string) (io.ReadCloser, int64, error)
+	// DeleteArchive removes the archive from the node asked, never forwarded. An archive that is gone is a success.
+	DeleteArchive(ctx context.Context, endpoint, db, file string) error
+	// Restore creates the database from the archive at url and reads the server's progress stream to its end; it
+	// returns nil only after the success message. A follower forwards the command to the leader. The server refuses a
+	// name that exists. progress gets each line with any URL reduced to scheme, host and path.
+	Restore(ctx context.Context, endpoint, db, url string, progress func(string)) error
+}
+
+// Client is what the default implementation offers: the HA calls and the backup calls.
+type Client interface {
+	ArcadeClient
+	BackupClient
 }
