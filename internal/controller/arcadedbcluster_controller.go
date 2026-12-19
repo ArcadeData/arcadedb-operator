@@ -77,6 +77,10 @@ type ArcadeDBClusterReconciler struct {
 	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32) string
 	// Now is the clock; tests fix it.
 	Now func() time.Time
+
+	// waitingSince is when this process first looked at a backup that had not started; firstWait sets it.
+	waitingSince time.Time
+	firstWait    sync.Once
 }
 
 // Least privilege: each verb below has a caller.
@@ -85,9 +89,9 @@ type ArcadeDBClusterReconciler struct {
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
 // - pods: read uncached (get, list) and deleted for an upgrade; never watched.
 // - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
-// - arcadedbbackups: read and created for the backup before an upgrade, and watched.
+// - arcadedbbackups: read, created, watched, and deleted before its start when not wanted any more, for the backup before an upgrade.
 // - arcadedbbackupschedules are listed and watched with the permissions of their own controller.
-// +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update

@@ -103,8 +103,43 @@ func (r *ArcadeDBClusterReconciler) gateUpgrade(ctx context.Context, c *v1alpha1
 		return upgradeGate{}, r.dropResume(ctx, c)
 	}
 	// Nothing is wanted any more; a backup that runs may finish.
+	removeErr := r.removeUnstarted(ctx, c)
+	if apierrors.IsConflict(removeErr) {
+		// It changed since it was read, and may have started.
+		return upgradeGate{}, removeErr
+	}
 	c.Status.PreUpgrade = nil
-	return upgradeGate{}, r.storeGate(ctx, c)
+	// Whatever else refuses the deletion must not keep the upgrade from going on: this is the way out of a pause.
+	return upgradeGate{err: removeErr}, r.storeGate(ctx, c)
+}
+
+// removeUnstarted deletes the backup of the stored attempt if it never started. Left alone it would run some day as an
+// ordinary one, maybe after the upgrade, and an object named after the state before the upgrade would hold the data of the
+// new version. The preconditions keep one that records its start at this moment. One that has only claimed the cluster by
+// then goes before its first Job, and gives the claim back on the way.
+func (r *ArcadeDBClusterReconciler) removeUnstarted(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+	p := c.Status.PreUpgrade
+	b := &v1alpha1.ArcadeDBBackup{}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: p.BackupName}, b)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("get backup %s, which is not wanted any more: %w", p.BackupName, err)
+	case (p.BackupUID != "" && b.UID != p.BackupUID) || !metav1.IsControlledBy(b, c) || !b.DeletionTimestamp.IsZero():
+		return nil
+	case (b.Status.Phase != "" && b.Status.Phase != v1alpha1.PhasePending) || b.Status.StartTime != nil:
+		return nil
+	case c.Status.ActiveRun != nil && ownBackup(c, *c.Status.ActiveRun):
+		// Its start is about to be recorded.
+		return nil
+	}
+	err = r.Delete(ctx, b, client.Preconditions{UID: &b.UID, ResourceVersion: &b.ResourceVersion})
+	if client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("delete backup %s, which is not wanted any more: %w", b.Name, err)
+	}
+	r.event(c, corev1.EventTypeNormal, "PreUpgradeBackupDeleted", "Deleted backup "+b.Name+", which had not started: no upgrade waits for it any more")
+	return nil
 }
 
 // closeGate starts with the backup when the spec has another image than the pods, unless that upgrade is under way already.
@@ -266,10 +301,12 @@ func (r *ArcadeDBClusterReconciler) awaitBackup(ctx context.Context, c *v1alpha1
 // awaitStart waits for a backup that has not started, and pauses the upgrade after upgradePolicy.stepTimeout: what keeps it
 // from starting may never end by itself, such as a cluster that the new image is meant to repair. The time that something
 // else is at work does not count. It is taken off in steps of at least half the timeout, not with a status write on every
-// look, so that at least the other half is left when that work ends.
+// look, so that at least the other half is left when that work ends. Nor does the time count in which no operator ran, as
+// nothing could start the backup then: the wait is measured from the first look of this process at the earliest.
 func (r *ArcadeDBClusterReconciler) awaitStart(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have, why string) (upgradeGate, error) {
+	r.firstWait.Do(func() { r.waitingSince = r.now() })
 	p, limit := c.Status.PreUpgrade, stepTimeout(c)
-	waited, busy := r.now().Sub(p.StartedAt.Time), r.clusterAtWork(c)
+	waited, busy := min(r.now().Sub(p.StartedAt.Time), r.now().Sub(r.waitingSince)), r.clusterAtWork(c)
 	switch {
 	case p.StartedAt.IsZero(), busy && waited > limit/2:
 		p.StartedAt = r.metaNow()
@@ -284,12 +321,15 @@ func (r *ArcadeDBClusterReconciler) awaitStart(ctx context.Context, c *v1alpha1.
 	return waitingGate(c, have, why), nil
 }
 
-// clusterAtWork reports whether the backup waits for something that comes to an end: another run, by its timeout, a
-// scale-down, or the restart of a pod for another change. Such a restart counts as long as no step of it timed out, also
-// with pauseOnFailure false, where a stuck one goes on looking for something to do and never pauses.
+// clusterAtWork reports whether the time the backup has waited does not count, because the cluster is busy:
+//   - A run holds the claim. Another one ends by its timeout. When it is the backup itself, it has started, and only the
+//     record of that is missing.
+//   - A scale-down is in progress. It has no timeout: a stuck one shows in its own condition, and the backup waits with it.
+//   - A pod restarts for another change. This counts as long as no step of that restart timed out, also with pauseOnFailure
+//     false, where a stuck one goes on looking for something to do and never pauses.
 func (r *ArcadeDBClusterReconciler) clusterAtWork(c *v1alpha1.ArcadeDBCluster) bool {
-	run, u := c.Status.ActiveRun, c.Status.Upgrade
-	return (run != nil && !ownBackup(c, *run)) || c.Status.ScaleDown != nil ||
+	u := c.Status.Upgrade
+	return c.Status.ActiveRun != nil || c.Status.ScaleDown != nil ||
 		(u != nil && u.CurrentPod != "" && len(u.TimedOut) == 0 && !paused(c) && !r.stepTimedOut(c, u))
 }
 

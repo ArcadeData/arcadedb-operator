@@ -41,6 +41,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -76,6 +77,9 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		writesLeft int
 		// createError, when it is set, is the answer to the creation of a backup by the cluster reconciler.
 		createError error
+		// deleteError is the same for the deletion of a backup, and beforeDelete runs once just before it.
+		deleteError  error
+		beforeDelete func()
 	)
 	bg := context.Background()
 	start := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
@@ -111,6 +115,15 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 				return write(func() error { return c.Patch(ctx, obj, patch, opts...) })
 			},
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*v1alpha1.ArcadeDBBackup); ok {
+					if do := beforeDelete; do != nil {
+						beforeDelete = nil
+						do()
+					}
+					if deleteError != nil {
+						return deleteError
+					}
+				}
 				return write(func() error { return c.Delete(ctx, obj, opts...) })
 			},
 			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
@@ -143,7 +156,7 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		now = start
 		writesLeft = -1
 		staleAt, staleHit = 0, false
-		createError = nil
+		createError, deleteError, beforeDelete = nil, nil, nil
 		startOperator()
 	})
 
@@ -1413,6 +1426,181 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 			}
 			Expect(n).To(BeNumerically("<", 20))
 		}
+	})
+
+	// claim writes the claim of the backup without its start, as when the operator stops between the two.
+	claim := func(b string) {
+		GinkgoHelper()
+		claimed, err := br.claimRun(bg, getCluster(), v1alpha1.RunRef{Kind: kindBackup, Name: b, UID: getBackup(b).UID})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(claimed).To(BeTrue())
+	}
+
+	It("does not pause while the backup holds the claim and its start is not recorded yet", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		claim(b)
+		for range 3 {
+			now = now.Add(11 * time.Minute)
+			reconcileCluster()
+			Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+			Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+		}
+		succeed(b)
+		other := userBackup("other")
+		reconcileBackup(other)
+		Expect(phaseOf(other)).To(Equal(v1alpha1.PhasePending))
+		settle()
+		Expect(podImages()).To(Equal([]string{image(newVersion)}))
+	})
+
+	It("gives the backup its time after the operator was away for long", func() {
+		startCluster(nil, "a")
+		comeBack := loseQuorum()
+		reconcileCluster()
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		now = now.Add(time.Hour)
+		startOperator()
+		reconcileCluster()
+		before := getCluster().ResourceVersion
+		now = now.Add(10 * time.Minute)
+		reconcileCluster()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+		Expect(getCluster().ResourceVersion).To(Equal(before), "no write on every look")
+		reconcileBackup(b)
+		now = now.Add(time.Second)
+		reconcileCluster()
+		expectNotStarted(b, "to be Available")
+		startOperator()
+		reconcileCluster()
+		expectNotStarted(b, "to be Available")
+		comeBack()
+		reconcileCluster()
+		succeed(b)
+		settle()
+		expectQuiet()
+	})
+
+	// The two ways in which the backup is not wanted any more.
+	optionOff := func() { option(false) }
+	setBack := func() { setVersion(oldVersion) }
+
+	DescribeTable("deletes a backup that never started when it is not wanted any more", func(unwant func(), paused bool) {
+		startCluster(nil, "a")
+		comeBack := loseQuorum()
+		reconcileCluster()
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		Expect(phaseOf(b)).To(Equal(v1alpha1.PhasePending))
+		if paused {
+			now = now.Add(11 * time.Minute)
+			reconcileCluster()
+			expectNotStarted(b, "to be Available")
+		}
+		events()
+		unwant()
+		reconcileCluster()
+		Expect(getCluster().Status.PreUpgrade).To(BeNil())
+		Expect(events()).To(ContainSubstring("Deleted backup " + b))
+		reconcileBackup(b)
+		Expect(ownBackups()).To(BeEmpty())
+		comeBack()
+		settle()
+		expectQuiet()
+	},
+		Entry("option off while it waits", optionOff, false),
+		Entry("option off while it is paused", optionOff, true),
+		Entry("image set back while it waits", setBack, false),
+		Entry("image set back while it is paused", setBack, true),
+	)
+
+	DescribeTable("keeps a backup that starts at the moment it is not wanted any more", func(unwant func()) {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		tried := false
+		beforeDelete = func() {
+			tried = true
+			reconcileBackup(b)
+			Expect(phaseOf(b)).To(Equal(v1alpha1.PhaseRunning))
+		}
+		unwant()
+		reconcileCluster()
+		Expect(tried).To(BeTrue())
+		Expect(getCluster().Status.PreUpgrade).To(BeNil())
+		Expect(getBackup(b).DeletionTimestamp).To(BeNil())
+		succeed(b)
+		settle()
+		Expect(theBackup()).To(Equal(b))
+		expectQuiet()
+	},
+		Entry("option off", optionOff),
+		Entry("image set back", setBack),
+	)
+
+	It("leaves no claim behind when only the claim was written before the backup was deleted", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		Expect(br.patchFinalizer(bg, getBackup(b), controllerutil.AddFinalizer)).To(Succeed())
+		beforeDelete = func() { claim(b) }
+		option(false)
+		reconcileCluster()
+		Expect(getCluster().Status.ActiveRun).NotTo(BeNil())
+		reconcileBackup(b)
+		Expect(getCluster().Status.ActiveRun).To(BeNil())
+		Expect(ownBackups()).To(BeEmpty())
+		settle()
+		Expect(podImages()).To(Equal([]string{image(newVersion)}))
+	})
+
+	It("keeps a backup that holds the claim when it is not wanted any more", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		claim(b)
+		option(false)
+		reconcileCluster()
+		Expect(getCluster().Status.PreUpgrade).To(BeNil())
+		succeed(b)
+		settle()
+		Expect(theBackup()).To(Equal(b))
+	})
+
+	It("does not delete a backup that does not belong to the cluster", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := getBackup(theBackup())
+		owned := b.DeepCopy()
+		b.OwnerReferences = nil
+		Expect(k8sClient.Patch(bg, b, client.MergeFrom(owned))).To(Succeed())
+		option(false)
+		reconcileCluster()
+		Expect(getCluster().Status.PreUpgrade).To(BeNil())
+		Expect(getBackup(b.Name).DeletionTimestamp).To(BeNil())
+	})
+
+	It("releases the upgrade also when the backup cannot be deleted", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		deleteError = errors.New("no deletions today")
+		option(false)
+		_, err := cr.Reconcile(bg, reconcile.Request{NamespacedName: nsName(name)})
+		Expect(err).To(MatchError(And(ContainSubstring(b), ContainSubstring("no deletions today"))))
+		Expect(stsImage()).To(Equal(image(newVersion)))
+		Expect(getCluster().Status.PreUpgrade).To(BeNil())
 	})
 
 	// The operator stops after each of its writes in turn, and another one goes on.
