@@ -81,7 +81,9 @@ func waitsForThreeMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
 
 // upgradeView is the uncached state of the StatefulSet's pods in one reconcile.
 type upgradeView struct {
-	target   string
+	target string
+	// image is the one of the pod template, which the target revision stands for.
+	image    string
 	replicas int32
 	// pods holds the existing pods by name, ordinals 0..replicas-1 only.
 	pods   map[string]*corev1.Pod
@@ -130,6 +132,9 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 
 	if u == nil {
 		if !v.anyOutdated() {
+			if v.allAtTarget(c) && v.allReady() && available(c) {
+				completeImage(c, v.image)
+			}
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
 			return true, false, nil
 		}
@@ -151,6 +156,7 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		// Only recorded: nothing is deleted before the status write that carries the start succeeds.
 		// That write fails if a backup or restore claimed the cluster since this reconcile read it.
 		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
+		startPreUpgrade(c)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		r.event(c, corev1.EventTypeNormal, reasonUpgradeStarted, "Started the upgrade to revision "+target)
 		return false, false, nil
@@ -165,6 +171,7 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	if u.TargetRevision != target {
 		r.event(c, corev1.EventTypeNormal, "UpgradeRetargeted", fmt.Sprintf("Revision changed from %s to %s during the upgrade", u.TargetRevision, target))
 		*u = v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
+		startPreUpgrade(c)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		return false, false, nil
 	}
@@ -267,6 +274,7 @@ func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.
 			return false, nil
 		}
 		c.Status.Upgrade = nil
+		completeImage(c, v.image)
 		setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "upgrade to revision "+v.target+" complete")
 		r.event(c, corev1.EventTypeNormal, "UpgradeComplete", "Every member runs revision "+v.target)
 		return true, nil
@@ -481,7 +489,7 @@ func (r *ArcadeDBClusterReconciler) upgradeView(ctx context.Context, c *v1alpha1
 	if err := r.reader().List(ctx, list, client.InNamespace(c.Namespace), client.MatchingLabels(selector)); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
-	v := &upgradeView{target: target, replicas: replicasOf(sts), pods: map[string]*corev1.Pod{}, maxLag: c.Spec.UpgradePolicy.MaxLag}
+	v := &upgradeView{target: target, image: templateImage(sts), replicas: replicasOf(sts), pods: map[string]*corev1.Pod{}, maxLag: c.Spec.UpgradePolicy.MaxLag}
 	for i := range list.Items {
 		p := &list.Items[i]
 		if o := ordinalOf(p.Name); o >= 0 && o < v.replicas && p.Name == podName(c, o) {
@@ -517,6 +525,15 @@ func (v *upgradeView) allAtTarget(c *v1alpha1.ArcadeDBCluster) bool {
 	for i := range v.replicas {
 		p := v.live(podName(c, i))
 		if p == nil || v.revision(p) != v.target {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *upgradeView) allReady() bool {
+	for _, p := range v.pods {
+		if !podIsReady(p) {
 			return false
 		}
 	}

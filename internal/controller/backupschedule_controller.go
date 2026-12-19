@@ -98,7 +98,16 @@ func (r *ArcadeDBBackupScheduleReconciler) Reconcile(ctx context.Context, req ct
 // SetupWithManager sets up the controller with the Manager. It wakes up for a change of the spec, the end or the deletion of
 // one of its backups, and by itself at the next due time.
 func (r *ArcadeDBBackupScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	ended := predicate.Funcs{
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.ArcadeDBBackupSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&v1alpha1.ArcadeDBBackup{}, builder.WithPredicates(backupEnded())).
+		Named("arcadedbbackupschedule").
+		Complete(r)
+}
+
+// backupEnded lets the end and the deletion of a backup through, for its owner.
+func backupEnded() predicate.Predicate {
+	return predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			before, ok := e.ObjectOld.(*v1alpha1.ArcadeDBBackup)
@@ -106,11 +115,6 @@ func (r *ArcadeDBBackupScheduleReconciler) SetupWithManager(mgr ctrl.Manager) er
 			return ok && ok2 && runFinished(before.Status.Phase) != runFinished(after.Status.Phase)
 		},
 	}
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.ArcadeDBBackupSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Owns(&v1alpha1.ArcadeDBBackup{}, builder.WithPredicates(ended)).
-		Named("arcadedbbackupschedule").
-		Complete(r)
 }
 
 func (r *ArcadeDBBackupScheduleReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

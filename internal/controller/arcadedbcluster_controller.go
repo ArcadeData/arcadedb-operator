@@ -85,7 +85,9 @@ type ArcadeDBClusterReconciler struct {
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
 // - pods: read uncached (get, list) and deleted for an upgrade; never watched.
 // - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
+// - arcadedbbackups: read and created for the backup before an upgrade, and watched.
 // - arcadedbbackupschedules are listed and watched with the permissions of their own controller.
+// +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
@@ -136,11 +138,20 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	sts, err := r.applyOwned(ctx, c)
+	// Before the pod template is touched. Its writes store all of the status, so what is to be written is counted from them.
+	read := c.ResourceVersion
+	gate, err := r.gateUpgrade(ctx, c)
+	if c.ResourceVersion != read {
+		orig = c.Status.DeepCopy()
+	}
+	var sts *appsv1.StatefulSet
+	if err == nil {
+		sts, err = r.applyOwned(ctx, c, gate.image)
+	}
 	switch {
 	case apierrors.IsConflict(err):
-		// The StatefulSet controller wrote the object since it was read: retry on a fresh read.
-		log.V(1).Info("owned object changed since it was read; requeueing", "error", err.Error())
+		// The cluster changed, or the StatefulSet controller wrote its object, since it was read: retry on a fresh read.
+		log.V(1).Info("object changed since it was read; requeueing", "error", err.Error())
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
 		// The namespace is being deleted, with this cluster in it: nothing is left to do.
@@ -185,7 +196,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	upgradeDone, resumed, err := r.reconcileUpgrade(ctx, c, sts, cl)
+	upgradeDone, resumed, err := r.upgradeBehindGate(ctx, c, sts, cl, gate)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -207,8 +218,8 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
-	if backupsErr != nil {
-		return ctrl.Result{}, backupsErr
+	if err := errors.Join(backupsErr, gate.err); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	after := requeueReady
@@ -267,7 +278,8 @@ func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.Arcad
 	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil {
 		keys = append(keys, AnnotationForceScaleDown)
 	}
-	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil {
+	// One that a backup is taken for is still to come.
+	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil && c.Status.PreUpgrade == nil {
 		keys = append(keys, AnnotationAllowDisruptiveUpgrade)
 	}
 	return keys
@@ -440,8 +452,9 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 	return obs, nil
 }
 
-// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet.
-func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (*appsv1.StatefulSet, error) {
+// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet. With keepImage the pod
+// template stays as it is, or has that image when somebody deleted the StatefulSet.
+func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster, keepImage string) (*appsv1.StatefulSet, error) {
 	for _, want := range []*corev1.Service{resources.HeadlessService(c), resources.ClientService(c)} {
 		if err := r.applyService(ctx, c, want); err != nil {
 			return nil, err
@@ -456,8 +469,13 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 		if sts.CreationTimestamp.IsZero() {
 			// Replicas is written only here; scaling afterwards belongs to the scale state machine.
 			sts.Spec = desired.Spec
+			if keepImage != "" {
+				setTemplateImage(sts, keepImage)
+			}
 		} else {
-			sts.Spec.Template = desired.Spec.Template
+			if keepImage == "" {
+				sts.Spec.Template = desired.Spec.Template
+			}
 			sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
 			sts.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
 		}
@@ -535,6 +553,8 @@ func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
+		// The backup before an upgrade, when it ends or is deleted.
+		Owns(&v1alpha1.ArcadeDBBackup{}, builder.WithPredicates(backupEnded())).
 		Watches(&v1alpha1.ArcadeDBBackupSchedule{}, clusterOfSchedule(), builder.WithPredicates(backupEvidencePredicate())).
 		Named("arcadedbcluster").
 		Complete(r)

@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Condition types reported in ArcadeDBCluster.status.conditions.
@@ -190,8 +191,11 @@ type TLSSpec struct {
 
 // UpgradePolicy configures rolling upgrades.
 type UpgradePolicy struct {
-	// preUpgradeBackup takes a backup before an upgrade that changes the image. Needs spec.backup
-	// (enforced on the cluster spec, where both fields are visible).
+	// preUpgradeBackup takes a backup of every database before an upgrade that changes the image. Until it
+	// has succeeded the pods keep their template, also the changes of it that have nothing to do with the
+	// image. When it fails the upgrade is paused, whatever pauseOnFailure says, until the annotation
+	// arcadedb.com/resume-upgrade asks for another one. Needs spec.backup (enforced on the cluster spec,
+	// where both fields are visible).
 	// +optional
 	PreUpgradeBackup bool `json:"preUpgradeBackup,omitempty"`
 
@@ -263,6 +267,38 @@ type UpgradeState struct {
 	TimedOut []string `json:"timedOut,omitempty"`
 }
 
+// Phases of status.preUpgrade.
+const (
+	// PreUpgradeBackup: the backup is wanted and has not succeeded. The pods keep their template.
+	PreUpgradeBackup = "Backup"
+	// PreUpgradePaused: the backup did not succeed or is gone. The pods keep their template until a new attempt.
+	PreUpgradePaused = "Paused"
+	// PreUpgradeReady: the backup succeeded, and the upgrade has not started yet.
+	PreUpgradeReady = "Ready"
+	// PreUpgradeStarted: the upgrade the backup was taken for is under way.
+	PreUpgradeStarted = "Started"
+)
+
+// PreUpgradeState is the backup taken before an upgrade that changes the image.
+type PreUpgradeState struct {
+	// image is the image the cluster is to be upgraded to. It follows the spec until the upgrade is complete.
+	Image string `json:"image"`
+	// backupName is the ArcadeDBBackup of the current attempt. It is stored before that object is created.
+	BackupName string `json:"backupName"`
+	// backupUID is set once the backup exists, so that one that was deleted is not created again.
+	// +optional
+	BackupUID types.UID `json:"backupUID,omitempty"`
+	// phase is Backup, Paused, Ready or Started.
+	// +kubebuilder:validation:Enum=Backup;Paused;Ready;Started
+	Phase string `json:"phase"`
+	// message says why the upgrade is paused.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// resumed is true from a new attempt until the annotation that asked for it is removed, so that it asks for one only.
+	// +optional
+	Resumed bool `json:"resumed,omitempty"`
+}
+
 // ArcadeDBClusterStatus defines the observed state of ArcadeDBCluster.
 type ArcadeDBClusterStatus struct {
 	// phase is a short summary of the cluster state.
@@ -301,6 +337,16 @@ type ArcadeDBClusterStatus struct {
 	// upgrade is set while an upgrade is in progress.
 	// +optional
 	Upgrade *UpgradeState `json:"upgrade,omitempty"`
+
+	// preUpgrade is set from the moment an upgrade needs a backup first (upgradePolicy.preUpgradeBackup)
+	// until that upgrade is complete or no longer wanted.
+	// +optional
+	PreUpgrade *PreUpgradeState `json:"preUpgrade,omitempty"`
+
+	// lastCompletedImage is the last image that every member ran with no upgrade open. Going back to it
+	// during an upgrade needs no backup.
+	// +optional
+	LastCompletedImage string `json:"lastCompletedImage,omitempty"`
 
 	// activeRun is the backup or restore that holds the claim on the cluster. Runs and topology
 	// changes exclude each other through it.

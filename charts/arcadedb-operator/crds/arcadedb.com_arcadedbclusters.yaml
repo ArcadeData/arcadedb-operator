@@ -304,8 +304,11 @@ spec:
                     type: boolean
                   preUpgradeBackup:
                     description: |-
-                      preUpgradeBackup takes a backup before an upgrade that changes the image. Needs spec.backup
-                      (enforced on the cluster spec, where both fields are visible).
+                      preUpgradeBackup takes a backup of every database before an upgrade that changes the image. Until it
+                      has succeeded the pods keep their template, also the changes of it that have nothing to do with the
+                      image. When it fails the upgrade is paused, whatever pauseOnFailure says, until the annotation
+                      arcadedb.com/resume-upgrade asks for another one. Needs spec.backup (enforced on the cluster spec,
+                      where both fields are visible).
                     type: boolean
                   stepTimeout:
                     default: 10m
@@ -424,6 +427,11 @@ spec:
                   with.
                 format: int32
                 type: integer
+              lastCompletedImage:
+                description: |-
+                  lastCompletedImage is the last image that every member ran with no upgrade open. Going back to it
+                  during an upgrade needs no backup.
+                type: string
               leader:
                 description: leader is the pod currently leading the Raft group.
                 type: string
@@ -470,6 +478,43 @@ spec:
               phase:
                 description: phase is a short summary of the cluster state.
                 type: string
+              preUpgrade:
+                description: |-
+                  preUpgrade is set from the moment an upgrade needs a backup first (upgradePolicy.preUpgradeBackup)
+                  until that upgrade is complete or no longer wanted.
+                properties:
+                  backupName:
+                    description: backupName is the ArcadeDBBackup of the current attempt.
+                      It is stored before that object is created.
+                    type: string
+                  backupUID:
+                    description: backupUID is set once the backup exists, so that
+                      one that was deleted is not created again.
+                    type: string
+                  image:
+                    description: image is the image the cluster is to be upgraded
+                      to. It follows the spec until the upgrade is complete.
+                    type: string
+                  message:
+                    description: message says why the upgrade is paused.
+                    type: string
+                  phase:
+                    description: phase is Backup, Paused, Ready or Started.
+                    enum:
+                    - Backup
+                    - Paused
+                    - Ready
+                    - Started
+                    type: string
+                  resumed:
+                    description: resumed is true from a new attempt until the annotation
+                      that asked for it is removed, so that it asks for one only.
+                    type: boolean
+                required:
+                - backupName
+                - image
+                - phase
+                type: object
               scaleDown:
                 description: scaleDown is set while a scale-down is in progress.
                 properties:

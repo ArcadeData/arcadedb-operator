@@ -207,7 +207,7 @@ func (r *RunReconciler) start(ctx context.Context, run Run, c *v1alpha1.ArcadeDB
 	if reason, msg := runBlocked(c, ref); reason != "" {
 		return r.wait(ctx, run, c, reason, msg)
 	}
-	if c.Status.ActiveRun == nil {
+	if c.Status.ActiveRun == nil && !isPreUpgradeBackup(c, ref) {
 		pending, err := r.pendingRuns(ctx, c)
 		if err != nil {
 			return ctrl.Result{}, err
