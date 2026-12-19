@@ -19,6 +19,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -66,81 +67,148 @@ func (r *ArcadeDBClusterReconciler) reportBackups(ctx context.Context, c *v1alph
 		Type: v1alpha1.ConditionBackupFailing, Status: metav1.ConditionFalse, Reason: reasonAsExpected,
 		Message: "no backup schedule has a problem", ObservedGeneration: c.Generation,
 	}
-	var problems []string
+	var problems []backupProblem
 	var lookAgain time.Time
 	for i := range schedules {
-		reason, msg, at := backupProblem(&schedules[i], r.now())
+		problem, at := problemOf(&schedules[i], r.now())
 		if !at.IsZero() && (lookAgain.IsZero() || at.Before(lookAgain)) {
 			lookAgain = at
 		}
-		if reason == "" {
-			continue
-		}
-		problems = append(problems, fmt.Sprintf("schedule %s: %s", schedules[i].Name, msg))
-		if cond.Status != metav1.ConditionTrue || reason == reasonBackupFailed {
-			cond.Status, cond.Reason = metav1.ConditionTrue, reason
+		if problem != nil {
+			problem.message = "schedule " + schedules[i].Name + ": " + problem.message
+			problems = append(problems, *problem)
 		}
 	}
 	if len(problems) > 0 {
-		more := len(problems) - namedSchedules
-		cond.Message = strings.Join(problems[:min(len(problems), namedSchedules)], "; ")
-		if more > 0 {
-			cond.Message += fmt.Sprintf("; %d more schedules have a problem", more)
+		// Within a rank they stay in the order of their names.
+		slices.SortStableFunc(problems, func(a, b backupProblem) int { return cmp.Compare(a.rank, b.rank) })
+		var messages []string
+		for _, p := range problems[:min(len(problems), namedSchedules)] {
+			messages = append(messages, p.message)
 		}
-		cond.Message = bounded(cond.Message, maxConditionMessage)
+		if more := len(problems) - namedSchedules; more > 0 {
+			messages = append(messages, fmt.Sprintf("%d more schedules have a problem", more))
+		}
+		cond.Status, cond.Reason = metav1.ConditionTrue, problems[0].reason
+		cond.Message = bounded(strings.Join(messages, "; "), maxConditionMessage)
 	}
 	meta.SetStatusCondition(&c.Status.Conditions, cond)
 	return lookAgain, nil
 }
 
-// backupProblem returns why the backups of a schedule are failing, or "", and else when they will be for lack of a success.
-// Two due times without a success are too many. They count from the last success, or from the moment the schedule started
-// to count when that is later. Only a schedule that can run can be late.
-func backupProblem(s *v1alpha1.ArcadeDBBackupSchedule, now time.Time) (reason, msg string, lookAgain time.Time) {
+// The order of the problems in the condition.
+const (
+	rankFailed = iota
+	rankBlocked
+	rankLate
+)
+
+// backupProblem is why the backups of a schedule are failing.
+type backupProblem struct {
+	rank            int
+	reason, message string
+}
+
+// problemOf returns what is wrong with a schedule, or nil and when it will be for lack of a success: the last backup
+// failed, the schedule can create none, or it is late. A suspended schedule creates none on purpose, so that only its last
+// backup counts.
+func problemOf(s *v1alpha1.ArcadeDBBackupSchedule, now time.Time) (problem *backupProblem, lookAgain time.Time) {
 	st, counting := &s.Status, s.Status.Counting
-	if counting == nil || counting.ClusterRef != s.Spec.Template.ClusterRef {
-		// The schedule controller did not see the schedule yet, or its results are about another cluster.
-		return "", "", time.Time{}
-	}
-	if run := st.LastRun; run != nil && run.Phase != v1alpha1.PhaseSucceeded {
-		msg = fmt.Sprintf("backup %s ended %s", run.Name, run.Phase)
-		if run.Reason != "" {
-			msg += " (" + run.Reason + ")"
+	// Without this the schedule controller did not see the schedule yet, or its results are about another cluster.
+	known := counting != nil && counting.ClusterRef == s.Spec.Template.ClusterRef
+	blocked := blockedSchedule(s, now)
+	if run := st.LastRun; known && run != nil && run.Phase != v1alpha1.PhaseSucceeded {
+		msg := describeFailure(run)
+		if blocked != nil {
+			msg += "; " + blocked.message
 		}
-		if len(run.FailedDatabaseNames) > 0 {
-			msg += ", failed databases: " + strings.Join(run.FailedDatabaseNames, ", ")
-			if int(run.FailedDatabases) > len(run.FailedDatabaseNames) {
-				msg += ", ..."
-			}
-		}
-		return reasonBackupFailed, msg, time.Time{}
+		return &backupProblem{rankFailed, reasonBackupFailed, msg}, time.Time{}
 	}
-	if s.Spec.Suspend || counting.From == nil || counting.Schedule != s.Spec.Schedule || counting.TimeZone != s.Spec.TimeZone {
-		return "", "", time.Time{}
+	if blocked != nil || s.Spec.Suspend || !known {
+		return blocked, time.Time{}
 	}
-	due, err := parseDueTimes(s.Spec.Schedule, s.Spec.TimeZone, now)
+	since, late, lookAgain := lateness(counting, st.LastSuccessfulTime, now)
+	if !late {
+		return nil, lookAgain
+	}
+	return &backupProblem{rankLate, reasonNoRecentBackup,
+		fmt.Sprintf("no backup succeeded since %s, and two were due", since.UTC().Format(time.RFC3339))}, time.Time{}
+}
+
+func describeFailure(run *v1alpha1.ScheduledRunResult) string {
+	msg := fmt.Sprintf("backup %s ended %s", run.Name, run.Phase)
+	if run.Reason != "" {
+		msg += " (" + run.Reason + ")"
+	}
+	if len(run.FailedDatabaseNames) == 0 {
+		return msg
+	}
+	names := strings.Join(run.FailedDatabaseNames, ", ")
+	if int(run.FailedDatabases) > len(run.FailedDatabaseNames) {
+		names += ", ..."
+	}
+	return fmt.Sprintf("%s, failed databases: %d (%s)", msg, run.FailedDatabases, names)
+}
+
+// blockedSchedule returns why a schedule that is not suspended creates no backups, nil when it does.
+func blockedSchedule(s *v1alpha1.ArcadeDBBackupSchedule, now time.Time) *backupProblem {
+	if s.Spec.Suspend {
+		return nil
+	}
+	_, err := parseDueTimes(s.Spec.Schedule, s.Spec.TimeZone, now)
+	if invalid, ok := errors.AsType[*runError](err); ok {
+		return &backupProblem{rankBlocked, invalid.reason, invalid.message}
+	}
+	if msg := nameTaken(s); msg != "" {
+		return &backupProblem{rankBlocked, reasonNameTaken, msg}
+	}
+	return nil
+}
+
+// nameTaken returns what the Scheduled condition says about another object with the name of the backup, or "".
+func nameTaken(s *v1alpha1.ArcadeDBBackupSchedule) string {
+	if cond := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionScheduled); cond != nil && cond.Reason == reasonNameTaken {
+		return cond.Message
+	}
+	return ""
+}
+
+// lateness reports whether two due times passed without a success, and since when there is none, or else when that will be
+// the case. They count from the last success, or from the moment the schedule started to count when that is later. It goes
+// by what is in counting and not by the spec: an edit takes effect when the schedule controller has handled it.
+func lateness(counting *v1alpha1.ScheduleCounting, lastSuccess *metav1.Time, now time.Time) (since time.Time, late bool, lookAgain time.Time) {
+	if since = latest(now, counting.OverdueSince); !since.IsZero() && !latest(now, lastSuccess).After(since) {
+		return since, true, time.Time{}
+	}
+	since = latest(now, counting.From, lastSuccess)
+	if counting.From == nil || since.IsZero() {
+		return time.Time{}, false, time.Time{}
+	}
+	due, err := parseDueTimes(counting.Schedule, counting.TimeZone, now)
 	if err != nil {
-		return "", "", time.Time{}
+		return time.Time{}, false, time.Time{}
 	}
-	since := latest(counting.From, st.LastSuccessfulTime)
 	second := due.next(since)
 	if !second.IsZero() {
 		second = due.next(second)
 	}
-	switch {
-	case second.IsZero():
-		return "", "", time.Time{}
-	case now.Before(second):
-		return "", "", second
+	if second.IsZero() || now.Before(second) {
+		return time.Time{}, false, second
 	}
-	return reasonNoRecentBackup, fmt.Sprintf("no backup succeeded since %s, and two were due", since.UTC().Format(time.RFC3339)), time.Time{}
+	return since, true, time.Time{}
 }
 
-// latest returns the latest of the times that are set, zero when none is.
-func latest(times ...*metav1.Time) time.Time {
+// clockTolerance is how far the clocks of two nodes may differ: the operator can move from one to the other.
+const clockTolerance = time.Minute
+
+// isAhead reports whether t was recorded with a clock that was ahead.
+func isAhead(t, now time.Time) bool { return t.After(now.Add(clockTolerance)) }
+
+// latest returns the latest of the times that are set and not ahead of the clock, zero when none is.
+func latest(now time.Time, times ...*metav1.Time) time.Time {
 	var out time.Time
 	for _, t := range times {
-		if t != nil && t.After(out) {
+		if t != nil && t.After(out) && !isAhead(t.Time, now) {
 			out = t.Time
 		}
 	}
@@ -152,7 +220,7 @@ func latest(times ...*metav1.Time) time.Time {
 func backupEvidenceChanged(a, b *v1alpha1.ArcadeDBBackupSchedule) bool {
 	return a.Spec.Template.ClusterRef != b.Spec.Template.ClusterRef || a.Spec.Schedule != b.Spec.Schedule ||
 		a.Spec.TimeZone != b.Spec.TimeZone || a.Spec.Suspend != b.Spec.Suspend ||
-		a.DeletionTimestamp.IsZero() != b.DeletionTimestamp.IsZero() ||
+		a.DeletionTimestamp.IsZero() != b.DeletionTimestamp.IsZero() || nameTaken(a) != nameTaken(b) ||
 		!apiequality.Semantic.DeepEqual(a.Status.LastRun, b.Status.LastRun) ||
 		!apiequality.Semantic.DeepEqual(a.Status.LastSuccessfulTime, b.Status.LastSuccessfulTime) ||
 		!apiequality.Semantic.DeepEqual(a.Status.Counting, b.Status.Counting)

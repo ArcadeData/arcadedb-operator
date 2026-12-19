@@ -131,10 +131,15 @@ func (r *ArcadeDBBackupScheduleReconciler) reconcile(ctx context.Context, req ct
 	now := r.Now()
 	before := s.Status.DeepCopy()
 	due, invalid := parseDueTimes(s.Spec.Schedule, s.Spec.TimeZone, now)
-	if countFrom(s, invalid == nil, now) {
+	otherCluster := s.Status.Counting != nil && s.Status.Counting.ClusterRef != s.Spec.Template.ClusterRef
+	if otherCluster {
+		// The results are about the one before.
+		s.Status.LastRun, s.Status.LastSuccessfulTime = nil, nil
 		dropBackupMetrics(s.Namespace, s.Name)
 	}
-	recordResults(s, backups)
+	recordSuccess(s, backups, now)
+	count(s, invalid == nil, otherCluster, now)
+	recordLastRun(s, backups, now)
 	active := activeBackup(backups)
 	s.Status.Active = nil
 	if active != nil {
@@ -145,27 +150,31 @@ func (r *ArcadeDBBackupScheduleReconciler) reconcile(ctx context.Context, req ct
 	var skipped string
 	var problem *runError
 	var createErr error
+	// The condition is set once, with the outcome: a True in between would move its transition time.
+	status, reason, msg := metav1.ConditionFalse, "", ""
 	switch {
 	case errors.As(invalid, &problem):
-		setScheduled(s, metav1.ConditionFalse, problem.reason, problem.message)
+		reason, msg = problem.reason, problem.message
 	case s.Spec.Suspend:
-		setScheduled(s, metav1.ConditionFalse, reasonSuspended, "the schedule is suspended")
+		reason, msg = reasonSuspended, "the schedule is suspended"
 	default:
 		next := due.next(now)
 		res.RequeueAfter = next.Sub(now)
-		setScheduled(s, metav1.ConditionTrue, reasonAsExpected, "the next backup is due at "+next.UTC().Format(time.RFC3339))
 		skipped, createErr = r.runDue(ctx, s, due, backups, active, now)
 		switch {
 		case errors.As(createErr, &problem):
-			setScheduled(s, metav1.ConditionFalse, problem.reason, problem.message)
+			reason, msg = problem.reason, problem.message
 			res.RequeueAfter, createErr = min(res.RequeueAfter, requeueNameTaken), nil
 		case apierrors.HasStatusCause(createErr, corev1.NamespaceTerminatingCause):
 			// The schedule goes away with its namespace.
 			return ctrl.Result{}, nil
 		case createErr != nil:
-			setScheduled(s, metav1.ConditionFalse, reasonCreateFailed, createErr.Error())
+			reason, msg = reasonCreateFailed, createErr.Error()
+		default:
+			status, reason, msg = metav1.ConditionTrue, reasonAsExpected, "the next backup is due at "+next.UTC().Format(time.RFC3339)
 		}
 	}
+	setScheduled(s, status, reason, msg)
 
 	if !apiequality.Semantic.DeepEqual(before, &s.Status) {
 		if err := r.Status().Update(ctx, s); err != nil {
@@ -177,11 +186,11 @@ func (r *ArcadeDBBackupScheduleReconciler) reconcile(ctx context.Context, req ct
 	if skipped != "" {
 		r.event(s, corev1.EventTypeWarning, reasonSkipped, skipped)
 	}
-	setBackupMetrics(s)
+	setBackupMetrics(s, now)
 	if createErr != nil {
 		return ctrl.Result{}, createErr
 	}
-	return res, r.deleteHistory(ctx, s, backups)
+	return res, r.deleteHistory(ctx, s, backups, now)
 }
 
 // backupsOf returns the backups the schedule controls, in the order they were due.
@@ -216,45 +225,105 @@ func activeBackup(backups []v1alpha1.ArcadeDBBackup) *v1alpha1.ArcadeDBBackup {
 	return nil
 }
 
-// countFrom keeps status.counting in line with the spec. The due times count from the creation of the schedule, and start
-// anew when it is resumed, corrected or changed: a time that was due only under another spec gives no run. It reports
-// whether the schedule got another cluster, about which the recorded results say nothing.
-func countFrom(s *v1alpha1.ArcadeDBBackupSchedule, valid bool, now time.Time) (otherCluster bool) {
+// count keeps status.counting in line with the spec. The due times count from the creation of the schedule, and start anew
+// when it is resumed, corrected or changed: a time that was due only under another spec gives no run. They also start anew
+// when the recorded times are ahead of the clock, because nobody knows then which of the times before now had their run.
+// A schedule that is late at that moment stays late until a success.
+func count(s *v1alpha1.ArcadeDBBackupSchedule, valid, otherCluster bool, now time.Time) {
 	st, old := &s.Status, s.Status.Counting
 	counting := &v1alpha1.ScheduleCounting{ClusterRef: s.Spec.Template.ClusterRef, Schedule: s.Spec.Schedule, TimeZone: s.Spec.TimeZone}
-	if old != nil && old.ClusterRef != counting.ClusterRef {
-		otherCluster = true
-		st.LastRun, st.LastSuccessfulTime = nil, nil
+	st.Counting = counting
+	if s.Spec.Suspend {
+		return
+	}
+	fromNow := &metav1.Time{Time: now.Truncate(time.Second)}
+	if old == nil {
+		if valid {
+			counting.From = s.CreationTimestamp.DeepCopy()
+			if isAhead(counting.From.Time, now) {
+				counting.From = fromNow
+			}
+		}
+		return
+	}
+
+	ahead := func(t *metav1.Time) bool { return t != nil && isAhead(t.Time, now) }
+	anew := otherCluster || old.Schedule != counting.Schedule || old.TimeZone != counting.TimeZone
+	if ahead(old.From) || ahead(st.LastScheduleTime) || ahead(st.LastSkippedTime) {
+		anew = true
+		if ahead(st.LastScheduleTime) {
+			st.LastScheduleTime = nil
+		}
+		if ahead(st.LastSkippedTime) {
+			st.LastSkippedTime = nil
+		}
+	}
+	if !otherCluster && (anew || old.OverdueSince != nil) {
+		if since, late, _ := lateness(old, st.LastSuccessfulTime, now); late {
+			counting.OverdueSince = &metav1.Time{Time: since}
+		}
 	}
 	switch {
-	case s.Spec.Suspend || !valid:
-	case old == nil:
-		counting.From = s.CreationTimestamp.DeepCopy()
-	case old.From == nil || otherCluster || old.Schedule != counting.Schedule || old.TimeZone != counting.TimeZone:
-		counting.From = &metav1.Time{Time: now.Truncate(time.Second)}
+	case !valid:
+	case anew || old.From == nil:
+		counting.From = fromNow
 	default:
 		counting.From = old.From
 	}
-	st.Counting = counting
-	return otherCluster
 }
 
-// recordResults takes over what the finished backups of the cluster say, in the order they were due. The status keeps it
-// when they are deleted.
-func recordResults(s *v1alpha1.ArcadeDBBackupSchedule, backups []v1alpha1.ArcadeDBBackup) {
-	st := &s.Status
+// resultsOf returns the finished backups of the cluster the schedule is for.
+func resultsOf(s *v1alpha1.ArcadeDBBackupSchedule, backups []v1alpha1.ArcadeDBBackup) []*v1alpha1.ArcadeDBBackup {
+	var out []*v1alpha1.ArcadeDBBackup
 	for i := range backups {
-		b := &backups[i]
-		if !runFinished(b.Status.Phase) || b.Spec.ClusterRef != s.Spec.Template.ClusterRef {
+		if b := &backups[i]; runFinished(b.Status.Phase) && b.Spec.ClusterRef == s.Spec.Template.ClusterRef {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// recordSuccess takes over the end of the last backup that Succeeded. The status keeps it when the backup is deleted.
+func recordSuccess(s *v1alpha1.ArcadeDBBackupSchedule, backups []v1alpha1.ArcadeDBBackup, now time.Time) {
+	for _, b := range resultsOf(s, backups) {
+		end := b.Status.EndTime
+		if b.Status.Phase == v1alpha1.PhaseSucceeded && latest(now, end).After(latest(now, s.Status.LastSuccessfulTime)) {
+			s.Status.LastSuccessfulTime = end.DeepCopy()
+		}
+	}
+}
+
+// recordLastRun takes over the result of the last finished backup. One from a clock that was ahead stays only until a backup
+// ends that was due after the schedule started to count anew: the ones before are older, whatever their times say.
+func recordLastRun(s *v1alpha1.ArcadeDBBackupSchedule, backups []v1alpha1.ArcadeDBBackup, now time.Time) {
+	st := &s.Status
+	for _, b := range resultsOf(s, backups) {
+		at := ranAt(b)
+		var after time.Time
+		switch {
+		case st.LastRun == nil:
+		case isAhead(at, now):
 			continue
+		case !isAhead(st.LastRun.ScheduleTime.Time, now):
+			after = st.LastRun.ScheduleTime.Time
+		case st.Counting.From == nil:
+			continue
+		default:
+			after = st.Counting.From.Time
 		}
-		if end := b.Status.EndTime; b.Status.Phase == v1alpha1.PhaseSucceeded && end != nil && end.After(latest(st.LastSuccessfulTime)) {
-			st.LastSuccessfulTime = end.DeepCopy()
-		}
-		if at := scheduleTime(b); st.LastRun == nil || at.After(st.LastRun.ScheduleTime.Time) {
+		if at.After(after) {
 			st.LastRun = resultOf(b, at)
 		}
 	}
+}
+
+// ranAt is when a finished backup was due, or when it ended if that is earlier: then the clock was ahead when it was created.
+func ranAt(b *v1alpha1.ArcadeDBBackup) time.Time {
+	due := scheduleTime(b)
+	if end := b.Status.EndTime; end != nil && end.Time.Before(due) {
+		return end.Time
+	}
+	return due
 }
 
 func resultOf(b *v1alpha1.ArcadeDBBackup, due time.Time) *v1alpha1.ScheduledRunResult {
@@ -264,9 +333,16 @@ func resultOf(b *v1alpha1.ArcadeDBBackup, due time.Time) *v1alpha1.ScheduledRunR
 		res.Reason = cond.Reason
 	}
 	if st.StartTime != nil && st.EndTime != nil {
-		res.DurationSeconds = int64(st.EndTime.Sub(st.StartTime.Time).Seconds())
+		res.DurationSeconds = max(0, int64(st.EndTime.Sub(st.StartTime.Time).Seconds()))
 	}
-	for _, d := range st.Databases {
+	databases := st.Databases
+	if len(databases) == 0 && st.Phase != v1alpha1.PhaseSucceeded {
+		// It ended before it had a list: none of the databases it was asked for is stored.
+		for _, name := range b.Spec.Databases {
+			databases = append(databases, v1alpha1.DatabaseResult{Name: name})
+		}
+	}
+	for _, d := range databases {
 		if d.Result == v1alpha1.ResultSucceeded {
 			res.Bytes += d.Size
 			continue
@@ -275,6 +351,10 @@ func resultOf(b *v1alpha1.ArcadeDBBackup, due time.Time) *v1alpha1.ScheduledRunR
 		if len(res.FailedDatabaseNames) < namedDatabases {
 			res.FailedDatabaseNames = append(res.FailedDatabaseNames, d.Name)
 		}
+	}
+	if st.Phase != v1alpha1.PhaseSucceeded {
+		// Whatever the list says, a failed run must not read as "no database failed".
+		res.FailedDatabases = max(1, res.FailedDatabases)
 	}
 	return res
 }
@@ -287,14 +367,15 @@ func (r *ArcadeDBBackupScheduleReconciler) runDue(
 	ctx context.Context, s *v1alpha1.ArcadeDBBackupSchedule, due *dueTimes, backups []v1alpha1.ArcadeDBBackup, active *v1alpha1.ArcadeDBBackup, now time.Time,
 ) (skipped string, err error) {
 	st := &s.Status
-	at := due.last(latest(st.Counting.From, st.LastScheduleTime, st.LastSkippedTime), now)
+	at := due.last(latest(now, st.Counting.From, st.LastScheduleTime, st.LastSkippedTime), now)
 	if at.IsZero() {
 		return "", nil
 	}
 	handled := metav1.NewTime(at)
 	name := scheduledName(s.Name, at)
-	// The name comes first: a backup that was created just before the operator stopped is not in the way of itself.
-	if slices.ContainsFunc(backups, func(b v1alpha1.ArcadeDBBackup) bool { return b.Name == name }) {
+	// The name comes first: a backup that was created just before the operator stopped is not in the way of itself. After a
+	// clock that was ahead, the backup can be there already, or be deleted with only its result left.
+	if (st.LastRun != nil && st.LastRun.Name == name) || slices.ContainsFunc(backups, func(b v1alpha1.ArcadeDBBackup) bool { return b.Name == name }) {
 		st.LastScheduleTime = &handled
 		return "", nil
 	}
@@ -326,12 +407,16 @@ func (r *ArcadeDBBackupScheduleReconciler) runDue(
 	return "", nil
 }
 
-// deleteHistory deletes the oldest finished backups beyond the limits of the schedule. The archives stay.
-func (r *ArcadeDBBackupScheduleReconciler) deleteHistory(ctx context.Context, s *v1alpha1.ArcadeDBBackupSchedule, backups []v1alpha1.ArcadeDBBackup) error {
+// deleteHistory deletes the oldest finished backups beyond the limits of the schedule. The archives stay. A backup whose due
+// time is still to come, from a clock that was ahead, does not count: it would push out the real ones, and its name keeps
+// that time from running twice.
+func (r *ArcadeDBBackupScheduleReconciler) deleteHistory(
+	ctx context.Context, s *v1alpha1.ArcadeDBBackupSchedule, backups []v1alpha1.ArcadeDBBackup, now time.Time,
+) error {
 	keep := map[bool]int32{true: limitOf(s.Spec.SuccessfulHistoryLimit), false: limitOf(s.Spec.FailedHistoryLimit)}
 	for i := range slices.Backward(backups) {
 		b := &backups[i]
-		if !runFinished(b.Status.Phase) || !b.DeletionTimestamp.IsZero() {
+		if !runFinished(b.Status.Phase) || !b.DeletionTimestamp.IsZero() || isAhead(scheduleTime(b), now) {
 			continue
 		}
 		succeeded := b.Status.Phase == v1alpha1.PhaseSucceeded

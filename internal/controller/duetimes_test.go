@@ -25,6 +25,8 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/robfig/cron/v3"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
 
 const (
@@ -32,6 +34,7 @@ const (
 	nightly     = "0 2 * * *"
 	useTimeZone = "use timeZone"
 	newYork     = "America/New_York"
+	noZone      = "Mars/Olympus"
 )
 
 func utc(t *testing.T, s string) time.Time {
@@ -73,7 +76,7 @@ func TestDueTimesRefusesWhatCannotRun(t *testing.T) {
 		"CRON_TZ":                 {" CRON_TZ=Europe/Rome 0 2 * * *", "", reasonInvalidSchedule, useTimeZone},
 		"30 February":             {"0 0 30 2 *", "", reasonInvalidSchedule, "never"},
 		"an empty list":           {", * * * *", "", reasonInvalidSchedule, "never"},
-		"an unknown zone":         {nightly, "Mars/Olympus", reasonInvalidTimeZone, "Mars/Olympus"},
+		"an unknown zone":         {nightly, noZone, reasonInvalidTimeZone, noZone},
 		"the zone of the machine": {nightly, "Local", reasonInvalidTimeZone, "Local"},
 		"a path":                  {nightly, "../etc/passwd", reasonInvalidTimeZone, "etc/passwd"},
 	} {
@@ -161,6 +164,19 @@ func TestLastDueTimeIsBounded(t *testing.T) {
 	due.spec = countingSchedule{due.spec, &calls}
 	g.Expect(due.last(utc(t, "2025-01-01T00:00:00Z"), utc(t, "2026-12-19T10:00:30Z"))).To(BeTemporally("==", utc(t, "2026-12-19T10:00:00Z")))
 	g.Expect(calls).To(BeNumerically("<", 50), "a year has half a million due times")
+}
+
+func TestScheduledResultNeverReadsAsHealthy(t *testing.T) {
+	g := NewWithT(t)
+	b := &v1alpha1.ArcadeDBBackup{}
+	b.Status.Phase = v1alpha1.PhaseFailed
+	b.Status.Databases = []v1alpha1.DatabaseResult{{Name: "a", Result: v1alpha1.ResultSucceeded}, {Name: "b"}}
+	g.Expect(resultOf(b, time.Time{}).FailedDatabases).To(BeEquivalentTo(1), "no result is no success")
+	b.Status.Databases = b.Status.Databases[:1]
+	g.Expect(resultOf(b, time.Time{}).FailedDatabases).To(BeEquivalentTo(1), "the run says that it failed")
+	b.Status.Databases, b.Spec.Databases = nil, []string{"a", "b", "c", "d", "e", "f"}
+	g.Expect(resultOf(b, time.Time{}).FailedDatabases).To(BeEquivalentTo(6))
+	g.Expect(resultOf(b, time.Time{}).FailedDatabaseNames).To(Equal([]string{"a", "b", "c", "d", "e"}))
 }
 
 func TestScheduledName(t *testing.T) {

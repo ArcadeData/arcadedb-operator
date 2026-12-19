@@ -382,7 +382,7 @@ var _ = Describe("ArcadeDBBackupSchedule", func() {
 		Entry("not a cron expression", "soon", "", reasonInvalidSchedule),
 		Entry("a time zone in the expression", "TZ=UTC 0 * * * *", "", reasonInvalidSchedule),
 		Entry("30 February", "0 0 30 2 *", "", reasonInvalidSchedule),
-		Entry("an unknown time zone", hourly, "Mars/Olympus", reasonInvalidTimeZone),
+		Entry("an unknown time zone", hourly, noZone, reasonInvalidTimeZone),
 	)
 
 	It("does not run a time that was due only by a new expression", func() {
@@ -494,6 +494,106 @@ var _ = Describe("ArcadeDBBackupSchedule", func() {
 		Expect(backupMetrics(name)).To(BeEmpty())
 	})
 
+	// refuse ends a run the way the backup controller does before it has a list of databases.
+	refuse := func(t time.Time) {
+		GinkgoHelper()
+		b := &v1alpha1.ArcadeDBBackup{}
+		Expect(k8sClient.Get(bg, nsName(due(t)), b)).To(Succeed())
+		ended := metav1.NewTime(now)
+		b.Status.Phase, b.Status.EndTime = v1alpha1.PhaseFailed, &ended
+		setSucceeded(backupRun{b}, metav1.ConditionFalse, reasonClusterNotFound, "no such cluster")
+		Expect(k8sClient.Status().Update(bg, b)).To(Succeed())
+	}
+
+	It("publishes a run that failed before it had a list of databases as a failure, and a last success of 0", func() {
+		create(name, nil)
+		runAt(at(11, 0))
+		Expect(backupMetrics(name)).To(BeEmpty(), "before the first finished run there is no series")
+		refuse(at(11, 0))
+		runAt(at(11, 1))
+		Expect(backupMetrics(name)).To(Equal(map[string]float64{
+			metricSuccess + " " + name: 0, metricDuration + " " + name: 0, metricBytes + " " + name: 0, metricDatabases + " " + name: 2,
+		}))
+		Expect(get(name).Status.LastRun.FailedDatabaseNames).To(Equal([]string{"a", "b"}))
+
+		edit(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Template.Databases = nil })
+		runAt(at(12, 0))
+		refuse(at(12, 0))
+		runAt(at(12, 1))
+		Expect(backupMetrics(name)).To(HaveKeyWithValue(metricDatabases+" "+name, 1.0), "nobody knows how many, but not 0")
+
+		runAt(at(13, 0))
+		finish(at(13, 0), v1alpha1.PhaseSucceeded)
+		runAt(at(13, 1))
+		Expect(backupMetrics(name)).To(HaveKeyWithValue(metricSuccess+" "+name, float64(at(13, 0).Unix())))
+		Expect(backupMetrics(name)).To(HaveKeyWithValue(metricDatabases+" "+name, 0.0))
+	})
+
+	It("goes on after the clock was ahead, without a second backup for one due time", func() {
+		zero := int32(0)
+		create(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.SuccessfulHistoryLimit = &zero })
+		runAt(at(11, 0))
+		finish(at(11, 0), v1alpha1.PhaseSucceeded)
+		runAt(at(11, 1))
+		Expect(backupsOf(name)).To(BeEmpty())
+
+		By("the clock jumps ahead by a year and a bit, and back")
+		ahead := at(11, 0).AddDate(1, 0, 0)
+		runAt(ahead)
+		Expect(backupsOf(name)).To(Equal([]string{due(ahead)}))
+		finish(ahead, v1alpha1.PhaseFailed, "a", "b")
+		runAt(ahead.Add(time.Minute))
+		Expect(runAt(at(11, 30)).RequeueAfter).To(Equal(30 * time.Minute))
+		Expect(backupsOf(name)).To(Equal([]string{due(ahead)}), "11:00 ran before the jump")
+		Expect(get(name).Status.LastRun.Phase).To(Equal(v1alpha1.PhaseFailed), "the failure is the last thing that is known")
+
+		runAt(at(12, 0))
+		Expect(backupsOf(name)).To(ConsistOf(due(at(12, 0)), due(ahead)))
+		now = at(12, 5)
+		finish(at(12, 0), v1alpha1.PhaseSucceeded)
+		runAt(at(12, 6))
+		Expect(get(name).Status.LastRun.Name).To(Equal(due(at(12, 0))))
+		Expect(get(name).Status.LastSuccessfulTime.Time).To(BeTemporally("==", at(12, 5)))
+		runAt(at(13, 0))
+		Expect(backupsOf(name)).To(ConsistOf(due(at(13, 0)), due(ahead)))
+	})
+
+	It("does not repeat a due time the clock reaches again", func() {
+		zero := int32(0)
+		create(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.SuccessfulHistoryLimit = &zero })
+		runAt(at(14, 0))
+		finish(at(14, 0), v1alpha1.PhaseSucceeded)
+		runAt(at(14, 1))
+		Expect(backupsOf(name)).To(BeEmpty())
+		runAt(at(13, 30))
+		runAt(at(14, 0))
+		Expect(backupsOf(name)).To(BeEmpty())
+		Expect(skips()).To(BeZero())
+		runAt(at(15, 0))
+		Expect(backupsOf(name)).To(Equal([]string{due(at(15, 0))}))
+	})
+
+	It("keeps the transition time of the condition while creating a backup keeps failing", func() {
+		create(name, nil)
+		refused := errors.New("quota exceeded")
+		r.Client = interceptor.NewClient(watchClient(), interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return refused },
+		})
+		now = at(11, 0)
+		_, err := r.Reconcile(bg, reconcile.Request{NamespacedName: nsName(name)})
+		Expect(err).To(MatchError(refused))
+		Expect(scheduled().Reason).To(Equal(reasonCreateFailed))
+		Expect(scheduled().Status).To(Equal(metav1.ConditionFalse))
+
+		s := get(name)
+		long := metav1.NewTime(start.AddDate(-1, 0, 0))
+		s.Status.Conditions[0].LastTransitionTime = long
+		Expect(k8sClient.Status().Update(bg, s)).To(Succeed())
+		_, err = r.Reconcile(bg, reconcile.Request{NamespacedName: nsName(name)})
+		Expect(err).To(MatchError(refused))
+		Expect(scheduled().LastTransitionTime.Time).To(BeTemporally("==", long.Time))
+	})
+
 	Describe("BackupFailing on the cluster", func() {
 		getCluster := func() *v1alpha1.ArcadeDBCluster {
 			GinkgoHelper()
@@ -549,7 +649,7 @@ var _ = Describe("ArcadeDBBackupSchedule", func() {
 			msg := expectFailing(metav1.ConditionTrue)
 			Expect(msg).To(ContainSubstring(name))
 			Expect(msg).To(ContainSubstring(v1alpha1.PhasePartiallyFailed))
-			Expect(msg).To(HaveSuffix("failed databases: b"))
+			Expect(msg).To(HaveSuffix("failed databases: 1 (b)"))
 			Expect(failing().Reason).To(Equal(reasonBackupFailed))
 			after := getCluster().Status
 			Expect(after.Phase).To(Equal(before.Phase))
@@ -632,7 +732,131 @@ var _ = Describe("ArcadeDBBackupSchedule", func() {
 			msg := expectFailing(metav1.ConditionTrue)
 			Expect(len(msg)).To(BeNumerically("<", 10_000))
 			Expect(msg).To(ContainSubstring("3 more"))
+			Expect(msg).To(ContainSubstring("failed databases: 30 (" + dbs[0]))
 			Expect(msg).To(ContainSubstring("..."))
+		})
+
+		It("is True for a schedule that cannot run, until it is corrected", func() {
+			create(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Schedule = "0 0 30 2 *" })
+			clusterAt(at(10, 1))
+			expectFailing(metav1.ConditionTrue) // also before the schedule controller saw it
+			bothAt(at(10, 1))
+			Expect(expectFailing(metav1.ConditionTrue)).To(ContainSubstring("never due"))
+			Expect(failing().Reason).To(Equal(reasonInvalidSchedule))
+
+			edit(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Suspend = true })
+			bothAt(at(10, 2))
+			expectFailing(metav1.ConditionFalse)
+
+			edit(name, func(s *v1alpha1.ArcadeDBBackupSchedule) {
+				s.Spec.Suspend, s.Spec.Schedule, s.Spec.TimeZone = false, hourly, noZone
+			})
+			bothAt(at(10, 3))
+			Expect(expectFailing(metav1.ConditionTrue)).To(ContainSubstring(noZone))
+			Expect(failing().Reason).To(Equal(reasonInvalidTimeZone))
+
+			edit(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.TimeZone = "" })
+			bothAt(at(10, 4))
+			expectFailing(metav1.ConditionFalse)
+		})
+
+		It("is True while another object has the name of the backup", func() {
+			create(name, nil)
+			Expect(k8sClient.Create(bg, &v1alpha1.ArcadeDBBackup{
+				ObjectMeta: metav1.ObjectMeta{Name: due(at(11, 0)), Namespace: testNamespace},
+				Spec:       v1alpha1.ArcadeDBBackupSpec{ClusterRef: name},
+			})).To(Succeed())
+			runAt(at(10, 30))
+			older := get(name)
+			bothAt(at(11, 0))
+			Expect(expectFailing(metav1.ConditionTrue)).To(ContainSubstring(due(at(11, 0))))
+			Expect(failing().Reason).To(Equal(reasonNameTaken))
+			Expect(backupEvidenceChanged(older, get(name))).To(BeTrue(), "the watch must see it")
+			bothAt(at(12, 0))
+			expectFailing(metav1.ConditionTrue)
+			Expect(failing().Reason).To(Equal(reasonNoRecentBackup), "the name of 12:00 is free, but 11:00 had no backup")
+			finish(at(12, 0), v1alpha1.PhaseSucceeded)
+			bothAt(at(12, 1))
+			expectFailing(metav1.ConditionFalse)
+		})
+
+		It("keeps a schedule late through edits and typos until a success", func() {
+			create(name, nil)
+			runAt(at(11, 0)) // never ends
+			bothAt(at(12, 0))
+			expectFailing(metav1.ConditionTrue)
+
+			for i, change := range []func(*v1alpha1.ArcadeDBBackupSchedule){
+				func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Schedule = "0 2 1 * *" },
+				func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.TimeZone = newYork },
+				func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Schedule = "0 2 1 *" },
+				func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Schedule = hourly },
+			} {
+				edit(name, change)
+				clusterAt(at(12, 1+i))
+				expectFailing(metav1.ConditionTrue)
+				bothAt(at(12, 1+i))
+				expectFailing(metav1.ConditionTrue)
+			}
+			Expect(failing().Reason).To(Equal(reasonNoRecentBackup))
+			Expect(failing().Message).To(ContainSubstring("2026-12-19T10:00:00Z"), "since it was created")
+
+			now = at(12, 10)
+			finish(at(11, 0), v1alpha1.PhaseSucceeded)
+			bothAt(at(12, 11))
+			expectFailing(metav1.ConditionFalse)
+
+			By("an edit does not make a schedule late that was not")
+			bothAt(at(12, 12))
+			edit(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Schedule = everyMinute })
+			clusterAt(at(12, 40))
+			expectFailing(metav1.ConditionFalse)
+			bothAt(at(12, 40))
+			expectFailing(metav1.ConditionFalse)
+		})
+
+		It("starts afresh with another cluster", func() {
+			create(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Template.ClusterRef = otherCluster })
+			runAt(at(10, 30))
+			now = at(13, 0)
+			edit(name, func(s *v1alpha1.ArcadeDBBackupSchedule) { s.Spec.Template.ClusterRef = name })
+			clusterAt(at(13, 0))
+			expectFailing(metav1.ConditionFalse)
+			bothAt(at(13, 1))
+			expectFailing(metav1.ConditionFalse)
+		})
+
+		It("does not take a success from a clock that was ahead for a recent one", func() {
+			create(name, nil)
+			runAt(at(10, 30))
+			ahead := at(11, 0).AddDate(1, 0, 0)
+			runAt(ahead)
+			finish(ahead, v1alpha1.PhaseSucceeded)
+			runAt(ahead.Add(time.Minute))
+			bothAt(at(10, 40))
+			runAt(at(11, 0)) // never ends
+			clusterAt(at(11, 59))
+			expectFailing(metav1.ConditionFalse)
+			Expect(backupMetrics(name)).To(HaveKeyWithValue(metricSuccess+" "+name, 0.0))
+			bothAt(at(12, 0))
+			expectFailing(metav1.ConditionTrue)
+			Expect(failing().Reason).To(Equal(reasonNoRecentBackup))
+		})
+
+		It("names the failed schedules before the late ones", func() {
+			create(name+"-a", nil)
+			create(name+"-b", nil)
+			for _, n := range []string{name + "-a", name + "-b"} {
+				run(n)
+			}
+			s := get(name + "-b")
+			s.Status.LastRun = &v1alpha1.ScheduledRunResult{Name: "x", Phase: v1alpha1.PhaseFailed, ScheduleTime: metav1.NewTime(start)}
+			Expect(k8sClient.Status().Update(bg, s)).To(Succeed())
+			clusterAt(at(12, 0))
+			msg := expectFailing(metav1.ConditionTrue)
+			Expect(failing().Reason).To(Equal(reasonBackupFailed))
+			Expect(msg).To(HavePrefix("schedule " + name + "-b: "))
+			Expect(msg).To(ContainSubstring("schedule " + name + "-a: "))
 		})
 
 		It("stores the rest of the status when the schedules cannot be read, and keeps the condition", func() {

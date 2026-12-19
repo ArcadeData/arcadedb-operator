@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -42,11 +44,12 @@ var (
 
 	// The results of the scheduled backups, taken from the status of the schedules. There is no label for the database: the
 	// status of the backups has the details.
-	backupLastSuccess = backupGauge("last_success_timestamp_seconds", "End of the last scheduled backup that succeeded, as a Unix time.")
-	backupDuration    = backupGauge("duration_seconds", "Time the last finished scheduled backup took.")
-	backupBytes       = backupGauge("bytes", "Size of all archives of the last finished scheduled backup.")
-	backupFailed      = backupGauge("failed_databases", "Databases the last finished scheduled backup did not store. "+
-		"It is 0 also for a backup that failed before it had a list of databases.")
+	backupLastSuccess = backupGauge("last_success_timestamp_seconds", "End of the last scheduled backup that succeeded, as a Unix time. "+
+		"It is 0 when backups have finished and none has succeeded.")
+	backupDuration = backupGauge("duration_seconds", "Time the last finished scheduled backup took.")
+	backupBytes    = backupGauge("bytes", "Size of all archives of the last finished scheduled backup.")
+	backupFailed   = backupGauge("failed_databases", "Databases the last finished scheduled backup did not store. "+
+		"It is 0 only when the backup succeeded: one that failed before it had a list of databases counts those of its spec, or 1.")
 )
 
 func init() {
@@ -59,13 +62,16 @@ func backupGauge(name, help string) *prometheus.GaugeVec {
 		[]string{"namespace", "cluster", "schedule"})
 }
 
-// setBackupMetrics publishes the results in the status of a schedule. What is not known yet has no series.
-func setBackupMetrics(s *v1alpha1.ArcadeDBBackupSchedule) {
+// setBackupMetrics publishes the results in the status of a schedule. Before the first finished backup there is no series.
+// After it there is always a last success, 0 when there was none, so that an alert on its age has something to look at.
+func setBackupMetrics(s *v1alpha1.ArcadeDBBackupSchedule, now time.Time) {
 	labels := []string{s.Namespace, s.Spec.Template.ClusterRef, s.Name}
-	if t := s.Status.LastSuccessfulTime; t != nil {
-		backupLastSuccess.WithLabelValues(labels...).Set(float64(t.Unix()))
-	}
 	if run := s.Status.LastRun; run != nil {
+		success := 0.0
+		if t := latest(now, s.Status.LastSuccessfulTime); !t.IsZero() {
+			success = float64(t.Unix())
+		}
+		backupLastSuccess.WithLabelValues(labels...).Set(success)
 		backupDuration.WithLabelValues(labels...).Set(float64(run.DurationSeconds))
 		backupBytes.WithLabelValues(labels...).Set(float64(run.Bytes))
 		backupFailed.WithLabelValues(labels...).Set(float64(run.FailedDatabases))

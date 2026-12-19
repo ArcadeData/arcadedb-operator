@@ -117,8 +117,8 @@ type ScheduledRunResult struct {
 	// +optional
 	Bytes int64 `json:"bytes,omitempty"`
 
-	// failedDatabases is the number of databases that were not backed up. It is 0 also for a backup that failed before
-	// it had a list of databases.
+	// failedDatabases is the number of databases that were not backed up. It is 0 only when the backup Succeeded: one that
+	// failed before it had a list of databases counts the databases of its spec, or 1 when the spec names none.
 	// +optional
 	FailedDatabases int32 `json:"failedDatabases,omitempty"`
 
@@ -137,10 +137,16 @@ type ScheduleCounting struct {
 	// +optional
 	TimeZone string `json:"timeZone,omitempty"`
 
-	// from is when the schedule was created, resumed, or got another clusterRef, schedule or timeZone. A time that was due
-	// before never gives a run. It is unset while the schedule is suspended or invalid.
+	// from is when the schedule was created, resumed, or got another clusterRef, schedule or timeZone, or when the clock
+	// turned out to have been ahead. A time that was due before never gives a run. It is unset while the schedule is
+	// suspended or invalid.
 	// +optional
 	From *metav1.Time `json:"from,omitempty"`
+
+	// overdueSince is set when from changed while two due times had passed without a success, to the time they were counted
+	// from. A success, a suspension or another clusterRef removes it.
+	// +optional
+	OverdueSince *metav1.Time `json:"overdueSince,omitempty"`
 }
 
 // +kubebuilder:object:root=true
