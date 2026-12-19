@@ -11,7 +11,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters]
+            resources: [arcadedbbackups, arcadedbclusters]
             verbs: [get, list, patch, watch]
       # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
       # OwnerReferencesPermissionEnforcement admission plugin checks against it.
@@ -19,7 +19,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters/finalizers]
+            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbclusters/finalizers]
             verbs: [update]
       - contains:
           path: rules
@@ -39,6 +39,19 @@ tests:
             apiGroups: [""]
             resources: [secrets]
             verbs: [get]
+      # Backups: Jobs and their ConfigMaps.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [jobs]
+            verbs: [create, delete, get, list, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
+            verbs: [create, get]
   - it: gives the Role the same rules
     set:
       watchNamespace: team-a
@@ -48,7 +61,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters]
+            resources: [arcadedbbackups, arcadedbclusters]
             verbs: [get, list, patch, watch]
       # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
       # OwnerReferencesPermissionEnforcement admission plugin checks against it.
@@ -56,7 +69,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters/finalizers]
+            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbclusters/finalizers]
             verbs: [update]
       - contains:
           path: rules
@@ -76,3 +89,16 @@ tests:
             apiGroups: [""]
             resources: [secrets]
             verbs: [get]
+      # Backups: Jobs and their ConfigMaps.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [jobs]
+            verbs: [create, delete, get, list, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
+            verbs: [create, get]

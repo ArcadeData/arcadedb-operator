@@ -629,6 +629,11 @@ func (in *RunStatus) DeepCopyInto(out *RunStatus) {
 		in, out := &in.EndTime, &out.EndTime
 		*out = (*in).DeepCopy()
 	}
+	if in.Destination != nil {
+		in, out := &in.Destination, &out.Destination
+		*out = new(S3Destination)
+		**out = **in
+	}
 	if in.Databases != nil {
 		in, out := &in.Databases, &out.Databases
 		*out = make([]DatabaseResult, len(*in))

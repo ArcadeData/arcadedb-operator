@@ -221,7 +221,9 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               databases:
-                description: databases is the outcome per database.
+                description: |-
+                  databases is the outcome per database. The list is complete when the run starts; a database without
+                  a result has not been processed yet.
                 items:
                   description: DatabaseResult is the outcome of one database in a
                     run.
@@ -259,10 +261,62 @@ spec:
                   - name
                   type: object
                 type: array
+              destination:
+                description: |-
+                  destination is what the run uses, fixed when it starts: a later change of the default of the
+                  cluster does not split a run over two places.
+                properties:
+                  bucket:
+                    description: bucket is the bucket name.
+                    maxLength: 255
+                    minLength: 1
+                    type: string
+                  credentialsSecretRef:
+                    description: |-
+                      credentialsSecretRef names a Secret with the keys accessKeyId and secretAccessKey, and
+                      optionally sessionToken. Exactly one of this and serviceAccountName must be set.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  endpoint:
+                    description: endpoint of an S3-compatible service; the AWS endpoint
+                      of the region is used when unset.
+                    maxLength: 2048
+                    type: string
+                  forcePathStyle:
+                    description: forcePathStyle addresses the bucket in the path instead
+                      of the host name.
+                    type: boolean
+                  prefix:
+                    description: prefix is prepended to every object key.
+                    maxLength: 1024
+                    type: string
+                  region:
+                    description: region of the bucket.
+                    maxLength: 64
+                    type: string
+                  serviceAccountName:
+                    description: |-
+                      serviceAccountName names the ServiceAccount the Job runs as (IRSA, workload identity).
+                      Exactly one of this and credentialsSecretRef must be set.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - bucket
+                type: object
+                x-kubernetes-validations:
+                - message: set exactly one of credentialsSecretRef and serviceAccountName
+                  rule: has(self.credentialsSecretRef) != has(self.serviceAccountName)
               endTime:
                 description: endTime is when the run finished.
                 format: date-time
                 type: string
+              jobs:
+                description: jobs is the number of Jobs the run has created, one after
+                  the other.
+                format: int32
+                type: integer
               location:
                 description: location is the S3 location of the run, as s3://bucket/key-prefix.
                 type: string

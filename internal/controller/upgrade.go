@@ -143,10 +143,23 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 			setUpgrading(c, metav1.ConditionFalse, reasonNeedsThreeMembers, needsThreeMembersMsg)
 			return false, false, nil
 		}
+		if run := c.Status.ActiveRun; run != nil {
+			setUpgrading(c, metav1.ConditionFalse, reasonWaitingForRun,
+				fmt.Sprintf("the upgrade to revision %s waits for %s to finish", target, describeRun(run)))
+			return false, false, nil
+		}
 		// Only recorded: nothing is deleted before the status write that carries the start succeeds.
+		// That write fails if a backup or restore claimed the cluster since this reconcile read it.
 		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		r.event(c, corev1.EventTypeNormal, reasonUpgradeStarted, "Started the upgrade to revision "+target)
+		return false, false, nil
+	}
+	wasPaused := paused(c)
+	if run := c.Status.ActiveRun; run != nil && !r.staysPaused(c, u, target) {
+		// A run starts during a paused upgrade only. What ends the pause waits for it, unconsumed.
+		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForRun,
+			fmt.Sprintf("the upgrade, at step %s, waits for %s to finish", describeStep(u), describeRun(run)))
 		return false, false, nil
 	}
 	if u.TargetRevision != target {
@@ -179,11 +192,27 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 			r.skipTimedOut(c, u)
 		}
 	}
+	if wasPaused {
+		// A backup or restore may claim the cluster while the upgrade is paused. Recording the end of the pause before
+		// any pod is touched excludes one that did so since this reconcile read the cluster: the write conflicts.
+		setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod, "the upgrade goes on at step "+describeStep(u))
+		if err := r.writeStatus(ctx, c); err != nil {
+			return false, false, fmt.Errorf("record the end of the pause: %w", err)
+		}
+		u = c.Status.Upgrade
+	}
 	done, err = r.advanceUpgrade(ctx, c, cl, v, u)
 	if c.Status.Upgrade != nil && len(c.Status.Upgrade.TimedOut) > 0 {
 		setScaleDegraded(c, reasonUpgradeStepTimedOut, "upgrade steps timed out on "+strings.Join(c.Status.Upgrade.TimedOut, ", "))
 	}
 	return done, resumed, err
+}
+
+// staysPaused reports whether a paused upgrade has nothing that makes it go on: no resume annotation, no new revision,
+// no longer step timeout, and still the policy to pause.
+func (r *ArcadeDBClusterReconciler) staysPaused(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState, target string) bool {
+	return paused(c) && u.TargetRevision == target && r.stepTimedOut(c, u) &&
+		c.Spec.UpgradePolicy.ShouldPauseOnFailure() && c.Annotations[AnnotationResumeUpgrade] != annotationOn
 }
 
 // finishStep ends a WaitReady whose pod settled, and records the end of a

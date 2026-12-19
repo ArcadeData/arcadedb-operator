@@ -65,6 +65,10 @@ spec:
           - --health-probe-bind-address=:8081
         image: controller:latest
         name: manager
+        env:
+        # The image of the backup Jobs. kustomization.yaml copies the image of this container here.
+        - name: OPERATOR_IMAGE
+          value: controller:latest
         ports:
         - containerPort: 8081
           name: health

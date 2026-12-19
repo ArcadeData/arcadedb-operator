@@ -65,6 +65,7 @@ const (
 // scaleReasons are the Progressing reasons this state machine owns; it leaves any other reason alone.
 var scaleReasons = map[string]bool{
 	reasonScalingUp: true, reasonScalingDown: true, reasonWaitingForQuorum: true, reasonWaitingForLeader: true, reasonScaleDeferred: true,
+	reasonWaitingForRun: true,
 }
 
 // reconcileScale moves the StatefulSet replica count towards spec.replicas.
@@ -136,11 +137,17 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 // only records the choice: nothing is called until a later reconcile, so the
 // decision to remove a member is never acted on before the status write that
 // carries it, made from the resourceVersion this reconcile read, has succeeded.
+// The same write excludes a backup or restore that claims the cluster meanwhile;
+// one that holds the claim already is waited for.
 func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, cur, want int32) {
 	if majority := cur/2 + 1; want < majority && c.Annotations[AnnotationForceScaleDown] != annotationOn {
 		c.Status.ScaleDown = nil
 		setScaleDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")
+		return
+	}
+	if run := c.Status.ActiveRun; run != nil {
+		setProgressing(c, metav1.ConditionTrue, reasonWaitingForRun, fmt.Sprintf("the scale-down to %d members waits for %s to finish", want, describeRun(run)))
 		return
 	}
 	c.Status.ScaleDown = &v1alpha1.ScaleDownState{TargetReplicas: want, Removing: podName(c, cur-1)}

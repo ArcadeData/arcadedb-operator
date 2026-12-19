@@ -31,6 +31,10 @@ const (
 	PhaseFailed          = "Failed"
 )
 
+// ConditionSucceeded is the condition of ArcadeDBBackup and ArcadeDBRestore: Unknown while the run waits or works, with
+// what it waits for, then True when every database succeeded and False otherwise, with the reason.
+const ConditionSucceeded = "Succeeded"
+
 // Values of DatabaseResult.Result.
 const (
 	ResultSucceeded = "Succeeded"
@@ -135,7 +139,17 @@ type RunStatus struct {
 	// +optional
 	Location string `json:"location,omitempty"`
 
-	// databases is the outcome per database.
+	// destination is what the run uses, fixed when it starts: a later change of the default of the
+	// cluster does not split a run over two places.
+	// +optional
+	Destination *S3Destination `json:"destination,omitempty"`
+
+	// jobs is the number of Jobs the run has created, one after the other.
+	// +optional
+	Jobs int32 `json:"jobs,omitempty"`
+
+	// databases is the outcome per database. The list is complete when the run starts; a database without
+	// a result has not been processed yet.
 	// +optional
 	Databases []DatabaseResult `json:"databases,omitempty"`
 
@@ -154,7 +168,8 @@ type ArcadeDBBackupSpec struct {
 	// +required
 	ClusterRef string `json:"clusterRef"`
 
-	// databases to back up; empty means every database, listed when the run starts.
+	// databases to back up; empty means every database, listed when the run starts. A cluster without
+	// databases fails the run with the reason NoDatabases: a success would say that something was stored.
 	// +kubebuilder:validation:MaxItems=1000
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
@@ -166,7 +181,7 @@ type ArcadeDBBackupSpec struct {
 	// +optional
 	Destination *S3Destination `json:"destination,omitempty"`
 
-	// timeout bounds the whole run.
+	// timeout bounds the whole run, from its start on. It must be positive.
 	// +kubebuilder:default="12h"
 	// +optional
 	Timeout metav1.Duration `json:"timeout,omitzero"`

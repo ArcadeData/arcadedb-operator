@@ -29,7 +29,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
         - name: manager
-          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          image: {{ include "arcadedb-operator.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - /manager
@@ -44,11 +44,14 @@ spec:
             - --metrics-secure=false
             {{- end }}
             {{- end }}
-          {{- if .Values.watchNamespace }}
           env:
+            # The image of the backup Jobs: the operator's own.
+            - name: OPERATOR_IMAGE
+              value: {{ include "arcadedb-operator.image" . | quote }}
+            {{- if .Values.watchNamespace }}
             - name: WATCH_NAMESPACE
               value: {{ .Values.watchNamespace | quote }}
-          {{- end }}
+            {{- end }}
           ports:
             - name: health
               containerPort: 8081

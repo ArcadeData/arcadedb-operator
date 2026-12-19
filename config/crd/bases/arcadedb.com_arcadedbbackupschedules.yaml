@@ -86,8 +86,9 @@ spec:
                     minLength: 1
                     type: string
                   databases:
-                    description: databases to back up; empty means every database,
-                      listed when the run starts.
+                    description: |-
+                      databases to back up; empty means every database, listed when the run starts. A cluster without
+                      databases fails the run with the reason NoDatabases: a success would say that something was stored.
                     items:
                       maxLength: 256
                       minLength: 1
@@ -143,7 +144,8 @@ spec:
                       rule: has(self.credentialsSecretRef) != has(self.serviceAccountName)
                   timeout:
                     default: 12h
-                    description: timeout bounds the whole run.
+                    description: timeout bounds the whole run, from its start on.
+                      It must be positive.
                     type: string
                 required:
                 - clusterRef

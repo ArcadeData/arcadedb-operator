@@ -47,7 +47,7 @@ import (
 
 const (
 	// rootUser is the ArcadeDB user the operator logs in as.
-	rootUser = "root"
+	rootUser = resources.RootUser
 
 	observeTimeout    = 5 * time.Second
 	requeueNotReady   = 15 * time.Second
@@ -130,6 +130,10 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		orig = c.Status.DeepCopy()
 	}
 
+	if err := r.dropOrphanClaim(ctx, c); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	sts, err := r.applyOwned(ctx, c)
 	switch {
 	case apierrors.IsConflict(err):
@@ -144,7 +148,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	password, credErr, err := r.readPassword(ctx, c)
+	password, credErr, err := readPassword(ctx, r.Client, c)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -177,6 +181,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	upgradeDone, resumed, err := r.reconcileUpgrade(ctx, c, sts, cl)
+	if apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -208,6 +215,27 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// dropOrphanClaim clears status.activeRun when the run that holds it is gone, for example because somebody removed its
+// finalizer by hand. A run of the same name with another uid is another run. The status write at the end of the
+// reconcile stores it.
+func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+	ref := c.Status.ActiveRun
+	if ref == nil || ref.Kind != kindBackup {
+		return nil
+	}
+	b := &v1alpha1.ArcadeDBBackup{}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, b)
+	if client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("get %s: %w", describeRun(ref), err)
+	}
+	if err == nil && b.UID == ref.UID {
+		return nil
+	}
+	logf.FromContext(ctx).Info("Releasing the claim of a run that no longer exists", "kind", ref.Kind, "name", ref.Name, "uid", ref.UID)
+	c.Status.ActiveRun = nil
+	return nil
 }
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
@@ -326,10 +354,10 @@ func mergeLabels(have, want map[string]string) map[string]string {
 
 // readPassword returns the root password. credErr is set (and password empty)
 // when the Secret or its key is missing; err is for anything else.
-func (r *ArcadeDBClusterReconciler) readPassword(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (password string, credErr, err error) {
+func readPassword(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeDBCluster) (password string, credErr, err error) {
 	secret := &corev1.Secret{}
 	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Spec.CredentialsSecret}
-	if err := r.Get(ctx, name, secret); err != nil {
+	if err := reader.Get(ctx, name, secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("credentials Secret %q (key %q) not found", c.Spec.CredentialsSecret, resources.RootPasswordKey), nil
 		}
