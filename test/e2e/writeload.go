@@ -63,9 +63,9 @@ func freePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-// startPortForward forwards a free local port to port remote of target
+// startPortForward forwards a free local port to the HTTP port of target
 // (for example svc/db or pod/db-0) in namespace ns.
-func startPortForward(t *testing.T, ns, target string, remote int) *portForward {
+func startPortForward(t *testing.T, ns, target string) *portForward {
 	t.Helper()
 	local, err := freePort()
 	if err != nil {
@@ -77,7 +77,7 @@ func startPortForward(t *testing.T, ns, target string, remote int) *portForward 
 		defer close(pf.done)
 		for ctx.Err() == nil {
 			cmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "-n", ns,
-				"port-forward", "--address", "127.0.0.1", target, fmt.Sprintf("%d:%d", local, remote))
+				"port-forward", "--address", "127.0.0.1", target, fmt.Sprintf("%d:2480", local))
 			pf.mu.Lock()
 			pf.current = cmd
 			pf.mu.Unlock()
@@ -150,7 +150,7 @@ type WriteLoad struct {
 // Service of cluster name in ns, then writes one record at a time until Stop.
 func StartWriteLoad(t *testing.T, ns, name, password string) *WriteLoad {
 	t.Helper()
-	pf := startPortForward(t, ns, "svc/"+name, 2480)
+	pf := startPortForward(t, ns, "svc/"+name)
 	srv := newArcadeServer(t, pf.url(), password)
 	w := &WriteLoad{t: t, pf: pf, srv: srv, done: make(chan struct{})}
 
@@ -246,7 +246,7 @@ func (w *WriteLoad) Stop() []int64 {
 func VerifyAcked(t *testing.T, ns string, pods []string, password string, acked []int64) {
 	t.Helper()
 	for _, pod := range pods {
-		pf := startPortForward(t, ns, "pod/"+pod, 2480)
+		pf := startPortForward(t, ns, "pod/"+pod)
 		srv := newArcadeServer(t, pf.url(), password)
 		var missing []int64
 		err := retry(2*time.Minute, func() error {
