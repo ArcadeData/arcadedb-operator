@@ -153,6 +153,11 @@ type RunStatus struct {
 	// +optional
 	ExpectedDatabases int32 `json:"expectedDatabases,omitempty"`
 
+	// databasesDigest stands for the list of databases that the first Job of the restore of a whole backup
+	// found. A later Job that finds another list restores nothing.
+	// +optional
+	DatabasesDigest string `json:"databasesDigest,omitempty"`
+
 	// databases is the outcome per database; one without a result has not been processed yet. The list is
 	// complete when the run starts, except for the restore of a whole backup: there each Job adds the
 	// databases it worked on, and the list is complete when it has expectedDatabases entries.

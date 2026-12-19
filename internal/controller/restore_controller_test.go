@@ -51,6 +51,7 @@ const (
 	oddName        = "a b+%é"
 	missing        = "missing"
 	orders         = "orders"
+	testDigest     = "0123456789abcdef"
 )
 
 // numbered returns the names db<from> to db<to-1>.
@@ -298,7 +299,7 @@ var _ = Describe("ArcadeDBRestore", func() {
 	}
 	report := func(j batchv1.Job, total int, dbs ...string) {
 		GinkgoHelper()
-		end(j, worker.Report{Total: total, Items: okItems(dbs...)}.Encode())
+		end(j, worker.Report{Total: total, Items: okItems(dbs...), Digest: testDigest}.Encode())
 	}
 	removeJob := func(j batchv1.Job) {
 		GinkgoHelper()
@@ -375,6 +376,8 @@ var _ = Describe("ArcadeDBRestore", func() {
 			Expect(cfg.Databases).To(HaveLen(i * 10))
 			if i > 0 {
 				Expect(cfg.Total).To(Equal(25))
+				Expect(cfg.Digest).To(Equal(testDigest))
+				Expect(getRestore(rs).Status.DatabasesDigest).To(Equal(testDigest))
 				Expect(cfg.Databases).To(Equal(all[:i*10]))
 				Expect(getRestore(rs).Status.ExpectedDatabases).To(BeEquivalentTo(25))
 			}
@@ -436,6 +439,7 @@ var _ = Describe("ArcadeDBRestore", func() {
 		Entry("no total", worker.Report{Items: okItems("a")}.Encode(), "NoReport", "1 results for 0"),
 		Entry("too few results", worker.Report{Total: 3, Items: okItems("a", "b")}.Encode(), "NoReport", "2 results"),
 		Entry("a name twice", worker.Report{Total: 2, Items: okItems("a", "a")}.Encode(), "NoReport", "twice"),
+		Entry("no digest", worker.Report{Total: 1, Items: okItems("a")}.Encode(), "NoReport", "digest"),
 	)
 
 	DescribeTable("is never Succeeded when a later Job of a whole restore does not account for its databases",
@@ -466,7 +470,7 @@ var _ = Describe("ArcadeDBRestore", func() {
 		reconcileRestore(rs)
 		items := okItems(numbered(0, 10)...)
 		items[4] = worker.Item{Name: "db04", Result: v1alpha1.ResultFailed, Message: "a database exists"}
-		end(jobsOf(rs)[0], worker.Report{Total: 11, Items: items}.Encode())
+		end(jobsOf(rs)[0], worker.Report{Total: 11, Items: items, Digest: testDigest}.Encode())
 		reconcileRestore(rs)
 		report(jobsOf(rs)[1], 11, "db10")
 		reconcileRestore(rs)
@@ -553,6 +557,24 @@ var _ = Describe("ArcadeDBRestore", func() {
 			Expect(jobsOf(rs)).To(BeEmpty())
 		}
 		Expect(getCluster().Status.ActiveRun).To(BeNil())
+	})
+
+	It("does not restore into a server that is too old or does not say its version", func() {
+		startCluster()
+		for version, reason := range map[string]string{"26.11.1": "ServerTooOld", "main": "ServerVersionUnknown"} {
+			fake.Versions[member(0)] = version
+			rs := createRestore(strings.ToLower(reason), s3Source, listed("a"))
+			reconcileRestore(rs)
+			Expect(getRestore(rs).Status.Phase).To(Equal(v1alpha1.PhaseFailed), version)
+			Expect(succeeded(rs).Reason).To(Equal(reason))
+			Expect(succeeded(rs).Message).To(ContainSubstring(version))
+			Expect(jobsOf(rs)).To(BeEmpty())
+			Expect(getCluster().Status.ActiveRun).To(BeNil())
+		}
+		fake.Versions[member(0)] = restoreVersion + "-SNAPSHOT"
+		rs := createRestore("snapshot", s3Source, listed("a"))
+		reconcileRestore(rs)
+		Expect(jobsOf(rs)).To(HaveLen(1))
 	})
 
 	It("shares one queue with the backups, oldest first", func() {

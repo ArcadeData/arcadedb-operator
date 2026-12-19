@@ -134,10 +134,10 @@ func TestReportOfTenLongFailuresFitsTheLimit(t *testing.T) {
 					items[i] = filled
 					items[i].Name = names[i]
 				}
-				rep := Report{Items: items, Total: 1000}
+				rep := Report{Items: items, Total: 1000, Digest: listDigest(names)}
 				t.Logf("%d bytes without messages", len(rep.encode(0)))
 				got := decode(t, rep)
-				if got.Total != 1000 || !reflect.DeepEqual(withoutMessages(got.Items), withoutMessages(items)) {
+				if got.Total != 1000 || got.Digest != rep.Digest || got.Digest == "" || !reflect.DeepEqual(withoutMessages(got.Items), withoutMessages(items)) {
 					t.Fatalf("something other than a message changed: %+v", got)
 				}
 				if state != "failed" {

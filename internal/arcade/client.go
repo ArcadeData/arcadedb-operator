@@ -37,6 +37,9 @@ type Peer struct {
 	HTTPAddress  string
 	Capabilities []string
 	Lagging      bool
+	// Removed means the peer is only in the list the server was started with, not in the configuration the cluster
+	// committed: it is no member and does not vote.
+	Removed bool
 }
 
 // Member is the view of the cluster from one ArcadeDB server.
@@ -118,6 +121,10 @@ type BackupClient interface {
 	ServerVersion(ctx context.Context, endpoint string) (string, error)
 	// ListDatabases lists the databases of the node asked; it is not forwarded.
 	ListDatabases(ctx context.Context, endpoint string) ([]string, error)
+	// RunningOperations names the long operations, for example "restore database", that the node asked is running for
+	// the database, which need not exist; it is not forwarded. A restore is in it from before its database is listed
+	// until that is replicated, or dropped again because the replication failed.
+	RunningOperations(ctx context.Context, endpoint, db string) ([]string, error)
 	// ListArchives lists the archives of the database. A follower forwards the command to the leader, so the answer
 	// is the leader's directory whichever node is asked, and Archive.Server is empty.
 	ListArchives(ctx context.Context, endpoint, db string) ([]Archive, error)

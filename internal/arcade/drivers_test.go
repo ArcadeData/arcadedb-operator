@@ -84,6 +84,20 @@ func TestStatusMapsFields(t *testing.T) {
 	}
 }
 
+// The leader also lists the peers its configuration file declares and the cluster does not have.
+func TestStatusTellsAPeerThatIsNoMember(t *testing.T) {
+	srv, c := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"localPeerId":"a","raftState":"RUNNING","peers":[{"id":"a","inConfiguration":true},{"id":"b","inConfiguration":false},{"id":"c"}]}`))
+	})
+	m, err := c.Status(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Peers[0].Removed || !m.Peers[1].Removed || m.Peers[2].Removed {
+		t.Fatalf("peers %+v", m.Peers)
+	}
+}
+
 func TestUnauthorizedIsErrUnauthorized(t *testing.T) {
 	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		srv, c := newServer(t, func(w http.ResponseWriter, _ *http.Request) {

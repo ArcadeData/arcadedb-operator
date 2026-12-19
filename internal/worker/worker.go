@@ -96,9 +96,11 @@ type Config struct {
 	// Targets is, for each of Databases, the name it is restored under.
 	Targets []string `json:"targets,omitempty"`
 	// Whole restores every database in run.json, in its order. Databases is then what the Jobs before this one worked on,
-	// and Total the number of databases the first one found: a run.json that does not agree is refused.
-	Whole bool `json:"whole,omitempty"`
-	Total int  `json:"total,omitempty"`
+	// and Total and Digest are the number of databases the first one found and the digest of their list: a run.json that
+	// does not agree is refused.
+	Whole  bool   `json:"whole,omitempty"`
+	Total  int    `json:"total,omitempty"`
+	Digest string `json:"digest,omitempty"`
 	// Deadline is when the run stops itself, cleans up and reports; zero means never. The activeDeadlineSeconds of the
 	// Job must end later: Kubernetes then removes the pod, and the report can be lost with it.
 	Deadline time.Time `json:"deadline,omitzero"`
@@ -141,8 +143,8 @@ func (c Config) validate() error {
 		return errors.New("the location of the backup is empty")
 	case c.Limit < 1 || c.Limit > MaxDatabases:
 		return fmt.Errorf("limit %d is not between 1 and %d", c.Limit, MaxDatabases)
-	case c.Whole && (!restore || len(c.Databases) != c.Offset || (c.Offset > 0 && c.Total <= c.Offset)):
-		return fmt.Errorf("offset %d does not continue the %d databases before it, of %d", c.Offset, len(c.Databases), c.Total)
+	case c.Whole && (!restore || len(c.Databases) != c.Offset || (c.Offset > 0 && (c.Total <= c.Offset || c.Digest == ""))):
+		return fmt.Errorf("offset %d does not continue the %d databases before it, of %d with digest %q", c.Offset, len(c.Databases), c.Total, c.Digest)
 	case c.Whole:
 		return nil
 	case c.Offset < 0 || c.Offset >= len(c.Databases):

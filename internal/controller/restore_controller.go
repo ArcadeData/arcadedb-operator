@@ -137,9 +137,12 @@ func (r restoreRun) Destination(*v1alpha1.ArcadeDBCluster) (*v1alpha1.S3Destinat
 	return st.Destination.DeepCopy(), nil
 }
 
-// Databases returns the list of the spec. There is none for a whole backup: run.json has it, in a bucket the operator has
-// no credentials for. The oldest server the operator supports can restore, so there is no version to check.
-func (r restoreRun) Databases(context.Context, arcade.BackupClient, string) ([]v1alpha1.DatabaseResult, error) {
+// Databases checks the version of the server and returns the list of the spec. There is none for a whole backup: run.json
+// has it, in a bucket the operator has no credentials for.
+func (r restoreRun) Databases(ctx context.Context, cl arcade.BackupClient, endpoint string) ([]v1alpha1.DatabaseResult, error) {
+	if err := checkVersion(ctx, cl, endpoint, arcade.RestoreSupported); err != nil {
+		return nil, err
+	}
 	dbs := make([]v1alpha1.DatabaseResult, len(r.r.Spec.Databases))
 	for i, db := range r.r.Spec.Databases {
 		dbs[i] = v1alpha1.DatabaseResult{Name: db.Name, TargetName: cmp.Or(db.TargetName, db.Name)}

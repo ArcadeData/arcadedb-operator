@@ -106,7 +106,7 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 		}
 	}
 	if cfg.Whole {
-		cfg.Total = int(st.ExpectedDatabases)
+		cfg.Total, cfg.Digest = int(st.ExpectedDatabases), st.DatabasesDigest
 	}
 	job, cm := resources.WorkerJob(resources.RunInfo{
 		Owner: run.Object(), Kind: run.Kind(), PasswordSecret: c.Spec.CredentialsSecret,
@@ -296,7 +296,7 @@ func (r *RunReconciler) record(run Run, index int, name string, end jobEnd) *run
 }
 
 // addReported adds the databases that a Job of a whole restore says it worked on to the status, without their results,
-// and records how many there are in all, which the first Job finds out. It returns why the run cannot go on when the
+// and records how many there are in all and the digest of their list, which the first Job finds out. It returns why the run cannot go on when the
 // report does not say that beyond doubt, and changes nothing then: no name and no number is guessed.
 func addReported(run Run, end jobEnd) *runError {
 	st, rep := run.RunStatus(), end.report
@@ -320,6 +320,12 @@ func addReported(run Run, end jobEnd) *runError {
 			return &runError{reasonNoReport, fmt.Sprintf("the workers reported database %q twice", it.Name)}
 		}
 		seen[it.Name] = true
+	}
+	if expected == 0 {
+		if rep.Digest == "" {
+			return &runError{reasonNoReport, "the worker reported no digest of the list of databases"}
+		}
+		st.DatabasesDigest = rep.Digest
 	}
 	for _, it := range rep.Items {
 		st.Databases = append(st.Databases, v1alpha1.DatabaseResult{Name: it.Name, TargetName: it.Name})

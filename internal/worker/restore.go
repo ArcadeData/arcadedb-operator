@@ -18,12 +18,14 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -96,6 +98,9 @@ func RunRestore(ctx context.Context, cfg Config, deps Deps) Report {
 		targets = names
 	}
 	rep := Report{Total: len(names)}
+	if cfg.Whole && cfg.Offset == 0 {
+		rep.Digest = listDigest(names)
+	}
 	targets = cfg.part(targets)
 	for i, name := range cfg.part(names) {
 		rep.Items = append(rep.Items, r.restore(ctx, selection{name, targets[i]}))
@@ -121,10 +126,20 @@ func (r *restoreRun) wholeBackup(ctx context.Context) ([]string, error) {
 	if r.cfg.Offset == 0 {
 		return m.Databases, r.checkComplete(ctx, m.Databases)
 	}
-	if len(m.Databases) != r.cfg.Total || !slices.Equal(m.Databases[:r.cfg.Offset], r.cfg.Databases) {
+	if len(m.Databases) != r.cfg.Total || listDigest(m.Databases) != r.cfg.Digest ||
+		!slices.Equal(m.Databases[:r.cfg.Offset], r.cfg.Databases) {
 		return nil, errors.New("run.json changed since the first Job of this restore")
 	}
 	return m.Databases, nil
+}
+
+// listDigest stands for the names and their order. It is short because it shares the report with the results.
+func listDigest(names []string) string {
+	h := sha256.New()
+	for _, name := range names {
+		_, _ = fmt.Fprintf(h, "%d:%s", len(name), name)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 // checkNames refuses what a backup never writes. run.json comes from a bucket, and what it names ends up in the status of
@@ -188,6 +203,9 @@ type targetRun struct {
 	item Item
 	// lost says that the answer to a restore command did not arrive: the server may have done it, or may still do it.
 	lost bool
+	// foreign says that a command was refused because somebody else was working on a database of this name, before any
+	// answer was lost. A target that appears after that can be theirs.
+	foreign bool
 	// compared is empty, or the warning that the size of the archive was not compared.
 	compared string
 }
@@ -230,12 +248,16 @@ func (d *targetRun) run(ctx context.Context) error {
 }
 
 func (d *targetRun) attempt(ctx context.Context) error {
-	leader, exists, err := d.look(ctx)
+	leader, seen, err := d.look(ctx)
+	if err == nil && seen == unconfirmed {
+		// No command while the leader lists the target.
+		leader, seen, err = d.await(ctx, lostWait)
+	}
 	if err != nil {
 		return err
 	}
-	if exists {
-		return d.found()
+	if seen == confirmed {
+		return nil
 	}
 	if err := d.verify(ctx); err != nil {
 		return err
@@ -246,6 +268,7 @@ func (d *targetRun) attempt(ctx context.Context) error {
 	}
 	d.log.Info("Restoring the database", "leader", leader)
 	err = d.restores.Restore(ctx, d.members[leader], d.target, url, func(line string) { d.log.V(1).Info("Restore progress", "line", line) })
+	limit := lostWait
 	switch {
 	case err == nil:
 		return nil
@@ -254,66 +277,187 @@ func (d *targetRun) attempt(ctx context.Context) error {
 		return err
 	case errors.Is(err, arcade.ErrConnectionLost):
 		d.lost = true
-		return d.await(ctx, err, lostWait)
-	case errors.Is(err, arcade.ErrInProgress) && d.lost:
-		return d.await(ctx, err, runningWait)
 	case errors.Is(err, arcade.ErrInProgress):
-		// Somebody else works on a database of this name.
-		return d.await(ctx, err, lostWait)
-	case errors.Is(err, arcade.ErrDatabaseExists):
-		return d.found()
+		d.foreign = d.foreign || !d.lost
+		if !d.foreign {
+			limit = runningWait
+		}
+	case errors.Is(err, arcade.ErrDatabaseExists) && !d.lost:
+		return d.taken()
 	case errors.Is(err, arcade.ErrURLRefused):
 		return finalf("the server does not fetch archives from the address of the object store, which is private or cannot be resolved; "+
 			"-D%s=true in spec.ha.extraArgs of the cluster allows private ones: %w", allowLocalURLs, err)
-	}
-	if d.lost {
-		// The server may conceal that it refused this one because the lost one had succeeded.
-		if _, exists, lookErr := d.look(ctx); lookErr == nil && exists {
-			return nil
+	case !d.lost:
+		return err
+	default:
+		// The server refused this command, perhaps because the lost one had succeeded, which it may conceal. If the
+		// leader does not have the target now, there is nothing to wait for.
+		_, seen, lookErr := d.look(ctx)
+		if _, isFinal := errors.AsType[final](lookErr); isFinal {
+			return lookErr
 		}
+		if lookErr != nil || seen == absent {
+			return err
+		}
+	}
+	d.log.Info("Looking for the target before anything else", "limit", limit.String(), "reason", err.Error())
+	_, seen, waitErr := d.await(ctx, limit)
+	_, isFinal := errors.AsType[final](waitErr)
+	switch {
+	case isFinal || ctx.Err() != nil:
+		return waitErr
+	case waitErr == nil && seen == confirmed:
+		return nil
 	}
 	return err
 }
 
-// look returns the leader and whether it has a database with the name of the target.
-func (d *targetRun) look(ctx context.Context) (leader string, exists bool, err error) {
+// sighting is what a look at the cluster says about the target.
+type sighting int
+
+const (
+	// absent: the leader does not list it.
+	absent sighting = iota
+	// unconfirmed: the leader lists it, which says nothing yet about the cluster.
+	unconfirmed
+	// confirmed: the cluster has committed it.
+	confirmed
+)
+
+// look returns the leader and what it has under the name of the target. A target that cannot come from a lost command
+// of this run is an error: it is never overwritten, and never counted as restored.
+func (d *targetRun) look(ctx context.Context) (leader string, seen sighting, err error) {
 	leader, err = d.onLeader(ctx, func(pod string) error {
-		dbs, err := d.restores.ListDatabases(ctx, d.members[pod])
-		exists = slices.Contains(dbs, d.target)
-		return err
+		seen = absent
+		listed, err := d.lists(ctx, pod)
+		if err != nil || !listed {
+			return err
+		}
+		seen = unconfirmed
+		if d.lost && !d.foreign {
+			seen = d.confirm(ctx, pod)
+		}
+		return nil
 	})
-	return leader, exists, err
+	if err == nil && seen != absent && (!d.lost || d.foreign) {
+		err = d.taken()
+	}
+	return leader, seen, err
 }
 
-// found is the outcome when the target exists. After a lost answer that is a success: the server puts a restored database
-// in place only once it is whole, and the target did not exist when the command was sent.
-func (d *targetRun) found() error {
-	if d.lost {
-		d.log.Info("The target exists: the restore whose answer was lost succeeded")
-		return nil
+// lists asks one pod, which answers for itself, whether it has the target.
+func (d *targetRun) lists(ctx context.Context, pod string) (bool, error) {
+	dbs, err := d.restores.ListDatabases(ctx, d.members[pod])
+	return slices.Contains(dbs, d.target), err
+}
+
+// taken is the error for a target that is not the work of this run.
+func (d *targetRun) taken() error {
+	if d.foreign {
+		return finalf("a database %q exists now, and another operation on that name was running when this run asked for its restore: "+
+			"it can be the result of that one, with other content", d.target)
 	}
 	return finalf("a database %q exists and is never overwritten: set another targetName, or drop the database first", d.target)
 }
 
-// await looks for the target until it exists or limit has passed, and then returns cause. A restore of a name that is
-// being restored is refused without any effect, so a second command that comes too early does no harm. No error but the
-// end of ctx ends the wait: a leader that just restarts is one reason why an answer was lost.
-func (d *targetRun) await(ctx context.Context, cause error, limit time.Duration) error {
-	d.log.Info("Looking for the target before another try", "limit", limit.String(), "reason", cause.Error())
+// confirm finds out whether the cluster has the target that the leader lists. The leader lists a restored database
+// before it is replicated, and drops it again when that fails. A follower has it only by applying the committed entry,
+// so a majority that lists it is proof. It is the majority of the members in the leader's own view of the cluster, which
+// the worker's list is not: that one can have ordinals without a server, and can lack members added since.
+//
+// A single member commits alone. There the proof is that the leader still lists the target after it has nothing running
+// on it any more: the server ends the operation only after the replication, or after the drop.
+func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
+	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
+	defer cancel()
+	view, err := d.client.Status(ctx, d.members[leader])
+	if err != nil {
+		d.log.V(1).Info("Cannot read the members of the cluster", "leader", leader, "error", err.Error())
+		return unconfirmed
+	}
+	others := map[string]bool{}
+	size := 0
+	for _, p := range view.Peers {
+		if !p.Removed {
+			size++
+			others[p.ID] = true
+		}
+	}
+	if !others[view.PeerID] {
+		d.log.V(1).Info("The leader does not list itself as a member", "leader", leader)
+		return unconfirmed
+	}
+	delete(others, view.PeerID)
+
+	if size == 1 {
+		running, err := d.restores.RunningOperations(ctx, d.members[leader], d.target)
+		if err != nil || len(running) > 0 {
+			d.log.V(1).Info("The leader has not finished", "leader", leader, "running", running, "error", fmt.Sprint(err))
+			return unconfirmed
+		}
+		listed, err := d.lists(ctx, leader)
+		switch {
+		case err != nil:
+			return unconfirmed
+		case !listed:
+			return absent
+		}
+		return confirmed
+	}
+
+	var wg sync.WaitGroup
+	var lock sync.Mutex
+	having := 1
+	for pod, endpoint := range d.members {
+		if pod == leader {
+			continue
+		}
+		wg.Go(func() {
+			m, err := d.client.Status(ctx, endpoint)
+			if err != nil {
+				return
+			}
+			listed, err := d.lists(ctx, pod)
+			lock.Lock()
+			defer lock.Unlock()
+			if err == nil && listed && others[m.PeerID] {
+				delete(others, m.PeerID) // counted once
+				having++
+			}
+		})
+	}
+	wg.Wait()
+	d.log.V(1).Info("The leader lists the target", "leader", leader, "members", size, "having", having)
+	if having <= size/2 {
+		return unconfirmed
+	}
+	d.log.Info("The target is on a majority of the members: the restore whose answer was lost succeeded", "members", size, "having", having)
+	return confirmed
+}
+
+// await looks for the target until it is confirmed or limit has passed. It then returns absent, when another command may
+// be sent, or an error: a final one when the leader still lists the target without a confirmation. A restore of a name
+// that is being restored is refused without any effect, so a second command that comes too early does no harm. No other
+// error ends the wait: a leader that just restarts is one reason why an answer was lost.
+func (d *targetRun) await(ctx context.Context, limit time.Duration) (leader string, seen sighting, err error) {
 	start := d.now()
 	for {
-		_, exists, err := d.look(ctx)
+		leader, seen, err = d.look(ctx)
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return "", absent, ctx.Err()
 		}
-		if err == nil && exists {
-			return d.found()
+		_, isFinal := errors.AsType[final](err)
+		if isFinal || (err == nil && seen == confirmed) {
+			return leader, seen, err
 		}
 		if d.now().Sub(start) >= limit {
-			return cause
+			if err == nil && seen == unconfirmed {
+				err = finalf("a database %q exists on the leader, not confirmed on a majority of the members", d.target)
+			}
+			return leader, seen, err
 		}
 		if err := d.wait(ctx, pollInterval); err != nil {
-			return err
+			return "", absent, err
 		}
 	}
 }

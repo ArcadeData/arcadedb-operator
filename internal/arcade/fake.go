@@ -63,6 +63,8 @@ type Fake struct {
 	Databases map[string][]string
 	Archives  map[string][]Archive
 	Data      map[string][]byte
+	// Operations answers RunningOperations, keyed "<endpoint>/<db>"; the call is recorded as "operations:<endpoint>:<db>".
+	Operations map[string][]string
 	// scripts holds the steps still to play, per key "<Method>" or "<Method>:<db>".
 	scripts map[string][]FakeStep
 	// OnCall, when set, runs after a call is recorded, outside the lock, so a test can move the leader mid-sequence.
@@ -75,7 +77,7 @@ var _ Client = (*Fake)(nil)
 func NewFake() *Fake {
 	return &Fake{Members: map[string]*Member{}, Errors: map[string]error{},
 		Versions: map[string]string{}, Databases: map[string][]string{}, Archives: map[string][]Archive{}, Data: map[string][]byte{},
-		scripts: map[string][]FakeStep{}}
+		Operations: map[string][]string{}, scripts: map[string][]FakeStep{}}
 }
 
 // Script queues steps for a method of BackupClient: key is "<Method>", for every database, or "<Method>:<db>", which
@@ -194,6 +196,16 @@ func (f *Fake) ListDatabases(_ context.Context, endpoint string) ([]string, erro
 	f.Lock()
 	defer f.Unlock()
 	return slices.Clone(f.Databases[endpoint]), nil
+}
+
+func (f *Fake) RunningOperations(_ context.Context, endpoint, db string) ([]string, error) {
+	f.record("operations:" + endpoint + ":" + db)
+	if err := f.endpointError(endpoint); err != nil {
+		return nil, err
+	}
+	f.Lock()
+	defer f.Unlock()
+	return slices.Clone(f.Operations[endpoint+"/"+db]), nil
 }
 
 func (f *Fake) ListArchives(_ context.Context, endpoint, db string) ([]Archive, error) {

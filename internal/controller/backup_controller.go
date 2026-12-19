@@ -97,18 +97,28 @@ func (r backupRun) Destination(c *v1alpha1.ArcadeDBCluster) (*v1alpha1.S3Destina
 	return nil, &runError{reasonNoDestination, "neither the backup nor spec.backup of the cluster has a destination"}
 }
 
+// checkVersion returns a *runError when the server is too old for the run or does not say its version.
+func checkVersion(ctx context.Context, cl arcade.BackupClient, endpoint string, supported func(version string) error) error {
+	version, err := cl.ServerVersion(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	err = supported(version)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, arcade.ErrUnsupported):
+		return &runError{reasonServerTooOld, err.Error()}
+	}
+	return &runError{reasonServerVersionUnknown, err.Error()}
+}
+
 // Databases checks the version of the server and returns the explicit list, or every database of the server. A cluster
 // without any gets an error: a backup that stored nothing must not read as a success.
 func (r backupRun) Databases(ctx context.Context, cl arcade.BackupClient, endpoint string) ([]v1alpha1.DatabaseResult, error) {
-	version, err := cl.ServerVersion(ctx, endpoint)
+	err := checkVersion(ctx, cl, endpoint, arcade.BackupSupported)
 	if err != nil {
 		return nil, err
-	}
-	if err := arcade.BackupSupported(version); err != nil {
-		if errors.Is(err, arcade.ErrUnsupported) {
-			return nil, &runError{reasonServerTooOld, err.Error()}
-		}
-		return nil, &runError{reasonServerVersionUnknown, err.Error()}
 	}
 	names := r.b.Spec.Databases
 	if len(names) == 0 {

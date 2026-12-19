@@ -508,16 +508,36 @@ func TestRestoreTellsARefusedURLFromARefusedLogin(t *testing.T) {
 	}
 }
 
-// A redirect to a private address is refused when the server follows it, which is after the progress stream began.
-func TestRestoreTellsARefusedRedirect(t *testing.T) {
-	for exception, refused := range map[string]bool{"java.lang.SecurityException": true, "java.lang.IllegalStateException": false} {
-		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte(`data: {"status":"error","message":"Internal error","exception":"` + exception + `"}` + "\n\n"))
-		})
-		if err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil); err == nil || errors.Is(err, ErrURLRefused) != refused {
-			t.Errorf("%s: err = %v", exception, err)
+// The answers have the fields OperationProgress.toJSON writes in 26.12.1.
+func TestRunningOperations(t *testing.T) {
+	var path, body string
+	code := 200
+	srv, c := newBackupServer(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.Method + " " + r.URL.EscapedPath()
+		writeJSON(w, code, []byte(body))
+	})
+	body = `{"result":[{"id":3,"database":"a+b%","operation":"restore database","stepName":"Replicating","stepIndex":3,"totalSteps":3,` +
+		`"done":0,"total":-1,"percentage":-1,"startedOn":1797602535819,"elapsedMs":41}]}`
+	got, err := c.RunningOperations(context.Background(), srv.URL, "a+b%")
+	if err != nil || len(got) != 1 || got[0] != "restore database" {
+		t.Errorf("running: %q, %v", got, err)
+	}
+	if path != "GET /api/v1/progress/a+b%25" && path != "GET /api/v1/progress/a%2Bb%25" {
+		t.Errorf("request %s", path)
+	}
+	body = `{"result":[]}`
+	if got, err := c.RunningOperations(context.Background(), srv.URL, "d"); err != nil || len(got) != 0 {
+		t.Errorf("idle: %q, %v", got, err)
+	}
+	// What does not say that nothing runs must not read as idle.
+	for _, body = range []string{`{}`, `null`, `<html>`} {
+		if got, err := c.RunningOperations(context.Background(), srv.URL, "d"); err == nil {
+			t.Errorf("%s: %q without an error", body, got)
 		}
+	}
+	code, body = 403, `{"error":"no"}`
+	if _, err := c.RunningOperations(context.Background(), srv.URL, "d"); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("403: %v", err)
 	}
 }
 

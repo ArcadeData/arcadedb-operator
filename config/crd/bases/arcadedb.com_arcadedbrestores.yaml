@@ -263,6 +263,11 @@ spec:
                   - name
                   type: object
                 type: array
+              databasesDigest:
+                description: |-
+                  databasesDigest stands for the list of databases that the first Job of the restore of a whole backup
+                  found. A later Job that finds another list restores nothing.
+                type: string
               destination:
                 description: |-
                   destination is what the run uses, fixed when it starts: a later change of the default of the

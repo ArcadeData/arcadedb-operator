@@ -21,6 +21,22 @@ import (
 	"testing"
 )
 
+func TestRestoreSupported(t *testing.T) {
+	for _, v := range []string{MinRestoreVersion, "26.12.1-SNAPSHOT", "26.12.2", MinBackupVersion} {
+		if err := RestoreSupported(v); err != nil {
+			t.Errorf("%q: %v", v, err)
+		}
+	}
+	for _, v := range []string{"26.11.1", "26.12.0", "25.12.1"} {
+		if err := RestoreSupported(v); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%q: want ErrUnsupported, got %v", v, err)
+		}
+	}
+	if err := RestoreSupported("main"); err == nil || errors.Is(err, ErrUnsupported) {
+		t.Errorf("an unreadable version: %v", err)
+	}
+}
+
 func TestBackupSupported(t *testing.T) {
 	for _, v := range []string{
 		MinBackupVersion, "27.1.1-SNAPSHOT", "27.1.1-SNAPSHOT (build 2917c06/1797699982009/main)", "27.1.2", "27.2.0", "28.1.1", "27.10.1",

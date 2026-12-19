@@ -53,6 +53,9 @@ type Report struct {
 	Items []Item
 	// Total is the number of databases of the whole run, not only of this Job.
 	Total int
+	// Digest stands for the ordered list of all databases. The first Job of a whole restore sets it, and the later ones
+	// compare the list they read with it.
+	Digest string
 	// Refused is why a Job of a whole restore worked on no database, and there are no items then: the names are in the
 	// bucket only, and the Job could not learn them or must not use them.
 	Refused string
@@ -62,9 +65,10 @@ type Report struct {
 // its trailing empty values: field names in every item would not leave room for the names in the worst case. For the same
 // reason leftOnNode is a list of positions in Pods, "0,1", so that a pod name is there only once.
 type wireReport struct {
-	Total int      `json:"t"`
-	Pods  []string `json:"p,omitempty"`
-	Items [][]any  `json:"i"`
+	Total  int      `json:"t"`
+	Pods   []string `json:"p,omitempty"`
+	Items  [][]any  `json:"i"`
+	Digest string   `json:"d,omitempty"`
 	// Refused is shortened like a message.
 	Refused string `json:"r,omitempty"`
 	// Error replaces the items when they do not fit.
@@ -107,7 +111,7 @@ func (r Report) Encode() []byte {
 
 // encode returns the report with every message cut to maxMessage bytes.
 func (r Report) encode(maxMessage int) []byte {
-	w := wireReport{Total: r.Total, Items: make([][]any, 0, len(r.Items)), Refused: shorten(r.Refused, maxMessage)}
+	w := wireReport{Total: r.Total, Items: make([][]any, 0, len(r.Items)), Digest: r.Digest, Refused: shorten(r.Refused, maxMessage)}
 	for _, it := range r.Items {
 		fields := []any{it.Name, wireResults[it.Result], it.Size, it.SHA256, w.positions(it.LeftOnNode), shorten(it.Message, maxMessage)}
 		for len(fields) > 2 && (fields[len(fields)-1] == "" || fields[len(fields)-1] == int64(0)) {
@@ -180,13 +184,14 @@ func shorten(s string, limit int) string {
 }
 
 // DecodeReport reads what Encode wrote. Anything else is an error: an empty message, a cut one, a report with neither
-// items nor a refusal, or with both, or an item without a known result. After an error every database of the Job counts as failed, with the error as the
-// reason. The reader still compares the names with the databases it gave to the Job.
+// items nor a refusal, or with both, or an item without a known result. After an error every database of the Job counts
+// as failed, with the error as the reason. The reader still compares the names with the databases it gave to the Job.
 func DecodeReport(b []byte) (Report, error) {
 	var w struct {
 		Total   int                 `json:"t"`
 		Pods    []string            `json:"p"`
 		Items   [][]json.RawMessage `json:"i"`
+		Digest  string              `json:"d"`
 		Refused string              `json:"r"`
 		Error   string              `json:"e"`
 	}
@@ -204,7 +209,7 @@ func DecodeReport(b []byte) (Report, error) {
 	case len(w.Items) == 0:
 		return Report{}, errors.New("the worker report has no results")
 	}
-	rep := Report{Total: w.Total, Items: make([]Item, len(w.Items))}
+	rep := Report{Total: w.Total, Digest: w.Digest, Items: make([]Item, len(w.Items))}
 	for i, fields := range w.Items {
 		it := &rep.Items[i]
 		var result string

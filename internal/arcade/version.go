@@ -25,6 +25,14 @@ import (
 // MinBackupVersion is the first server version whose archives can be downloaded, and so backed up by the operator.
 const MinBackupVersion = "27.1.1"
 
+// MinRestoreVersion is the first server version the operator restores into.
+const MinRestoreVersion = "26.12.1"
+
+// RestoreSupported is BackupSupported for a restore.
+func RestoreSupported(version string) error {
+	return supported(version, "restore", MinRestoreVersion)
+}
+
 // BackupSupported returns nil when a server of the given version (as ServerVersion reports it) can be backed up, an
 // error that wraps ErrUnsupported when it is too old, and another error when the version cannot be read. A snapshot
 // counts as its release: 27.1.1-SNAPSHOT is supported.
@@ -32,12 +40,16 @@ const MinBackupVersion = "27.1.1"
 // Ask before the first trigger: an older server writes an archive first and only then answers without the fields that
 // say where it is.
 func BackupSupported(version string) error {
+	return supported(version, "backup", MinBackupVersion)
+}
+
+func supported(version, what, minimum string) error {
 	v, err := utilversion.ParseGeneric(version)
 	if err != nil {
 		return fmt.Errorf("cannot read the server version %q", version)
 	}
-	if v.LessThan(utilversion.MustParseGeneric(MinBackupVersion)) {
-		return fmt.Errorf("%w: backup needs ArcadeDB %s or later, the server runs %s", ErrUnsupported, MinBackupVersion, version)
+	if v.LessThan(utilversion.MustParseGeneric(minimum)) {
+		return fmt.Errorf("%w: %s needs ArcadeDB %s or later, the server runs %s", ErrUnsupported, what, minimum, version)
 	}
 	return nil
 }

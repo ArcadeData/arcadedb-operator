@@ -262,6 +262,43 @@ func (d *driversClient) ListDatabases(ctx context.Context, endpoint string) ([]s
 	return out.Result, nil
 }
 
+// RunningOperations reads GET /api/v1/progress/{database}, which each node answers for itself.
+func (d *driversClient) RunningOperations(ctx context.Context, endpoint, db string) ([]string, error) {
+	const what = "GET /api/v1/progress"
+	if err := checkName(db); err != nil {
+		return nil, err
+	}
+	api, err := d.api(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	resp, err := api.GetOperationProgress(ctx, db)
+	if err != nil {
+		return nil, d.transportError(ctx, what, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, d.transportError(ctx, what, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, d.httpError(what, resp.StatusCode, body)
+	}
+	var out struct {
+		Result *[]struct {
+			Operation string `json:"operation"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || out.Result == nil {
+		return nil, fmt.Errorf("%s: HTTP %d: the answer lacks the list", what, resp.StatusCode)
+	}
+	names := make([]string, len(*out.Result))
+	for i, op := range *out.Result {
+		names[i] = op.Operation
+	}
+	return names, nil
+}
+
 // ListArchives lists the archives of db: a follower forwards the command to the leader, so the leader's directory
 // answers whichever node is asked.
 func (d *driversClient) ListArchives(ctx context.Context, endpoint, db string) ([]Archive, error) {
@@ -487,12 +524,7 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 				// broke or its deadline passed, and the restore may still be running on the leader.
 				return fmt.Errorf("%s: %w: %s", what, ErrConnectionLost, d.scrub(event.Message, secrets...))
 			}
-			err := fmt.Errorf("%s: %s", what, d.scrub(event.Message, secrets...))
-			if event.Exception == "java.lang.SecurityException" {
-				// The server followed a redirect to an address it does not fetch from.
-				return fmt.Errorf("%w: %w", ErrURLRefused, err)
-			}
-			return err
+			return fmt.Errorf("%s: %s", what, d.scrub(event.Message, secrets...))
 		}
 	}
 	if err := lines.Err(); err != nil {

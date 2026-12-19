@@ -44,6 +44,9 @@ const (
 	restoreOrders = "Restore:orders"
 	stillFinish   = "may still finish"
 	copied        = "copy"
+	// db3 and db4 are members beyond the three of every env.
+	db3 = "db-3"
+	db4 = "db-4"
 )
 
 var errExists = fmt.Errorf("restore database orders: %w", arcade.ErrDatabaseExists)
@@ -89,7 +92,41 @@ func newRestoreEnv(t *testing.T, databases ...string) *env {
 	for _, pod := range []string{db0, db1, db2} {
 		e.client.Versions[pod] = oldServer
 	}
+	e.configuration(db0, db1, db2)
 	return e
+}
+
+// configuration sets the members of the cluster as every node sees them. A pod that did not exist is added, also to the
+// members the worker knows.
+func (e *env) configuration(pods ...string) {
+	e.client.Lock()
+	defer e.client.Unlock()
+	peers := make([]arcade.Peer, 0, len(pods))
+	for _, pod := range pods {
+		peers = append(peers, arcade.Peer{ID: "peer-" + pod})
+		if e.client.Members[pod] == nil {
+			e.client.Members[pod] = &arcade.Member{PeerID: "peer-" + pod, LeaderID: "peer-" + db0}
+			e.cfg.Members[pod] = pod
+		}
+	}
+	for _, m := range e.client.Members {
+		m.Peers = peers
+	}
+}
+
+// listedBy makes exactly these pods list the database "orders".
+func (e *env) listedBy(pods ...string) {
+	e.client.Lock()
+	defer e.client.Unlock()
+	clear(e.client.Databases)
+	for _, pod := range pods {
+		e.client.Databases[pod] = []string{"orders"}
+	}
+}
+
+// loses makes the answer to the next restore command of "orders" get lost, after effect.
+func (e *env) loses(effect func()) {
+	e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: effect})
 }
 
 // newWholeEnv is an env that restores the whole backup of the databases.
@@ -164,7 +201,7 @@ func TestRestoreOrder(t *testing.T) {
 		t.Fatalf("item %+v", it)
 	}
 	if got := e.calls("version"); len(got) != 0 {
-		t.Fatalf("a restore has no minimum version of its own: %v", got)
+		t.Fatalf("the operator has checked the version: %v", got)
 	}
 }
 
@@ -172,9 +209,10 @@ func TestWholeRestoreTakesTheOrderOfRunJSON(t *testing.T) {
 	e := newWholeEnv(t, "c", "a", "b")
 	e.cfg.Limit = 2
 	e.stored("a", "b", "c")
-	e.wantItems(e.restore(context.Background()), 3, "c"+ok, "a"+ok)
+	rep := e.restore(context.Background())
+	e.wantItems(rep, 3, "c"+ok, "a"+ok)
 
-	e.cfg.Databases, e.cfg.Offset, e.cfg.Total = []string{"c", "a"}, 2, 3
+	e.cfg.Databases, e.cfg.Offset, e.cfg.Total, e.cfg.Digest = []string{"c", "a"}, 2, 3, rep.Digest
 	e.wantItems(e.restore(context.Background()), 3, "b"+ok)
 }
 
@@ -264,11 +302,17 @@ func TestThousandDatabasesFitTheStatus(t *testing.T) {
 }
 
 func TestLaterJobRefusesARunJSONThatChanged(t *testing.T) {
-	for name, now := range map[string][]string{"another number": {"a", "b", "c", "d"}, "another order": {"b", "a", "c"}} {
-		e := newWholeEnv(t, now...)
+	for name, now := range map[string][]string{
+		"another number": {"a", "b", "c", "d"}, "another order": {"b", "a", "c"}, "another later name": {"a", "b", "d"},
+	} {
+		e := newWholeEnv(t, "a", "b", "c")
 		e.stored("a", "b", "c", "d")
-		e.cfg.Databases, e.cfg.Offset, e.cfg.Total = []string{"a", "b"}, 2, 3
+		e.cfg.Limit = 2
 		rep := e.restore(context.Background())
+		e.wantItems(rep, 3, "a"+ok, "b"+ok)
+		e.manifest(now...)
+		e.cfg.Databases, e.cfg.Offset, e.cfg.Total, e.cfg.Digest = []string{"a", "b"}, 2, 3, rep.Digest
+		rep = e.restore(context.Background())
 		if len(rep.Items) != 0 || !strings.Contains(rep.Refused, "changed") {
 			t.Fatalf("%s: %+v", name, rep)
 		}
@@ -325,18 +369,20 @@ func TestDescriptionWithAStrangeDigest(t *testing.T) {
 	}
 }
 
+// The leader lists the database before it is replicated, a follower only once the cluster has committed it.
 func TestLostConnectionIsSuccessWhenTheTargetAppears(t *testing.T) {
 	for _, after := range []int{0, 3} {
 		e := newRestoreEnv(t, "orders")
 		e.stored("orders")
-		e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() {
+		e.loses(func() {
+			e.listedBy(db0)
 			if after == 0 {
-				e.leaderHas("orders")
+				e.listedBy(db0, db2)
 			}
-		}})
+		})
 		e.onWait = func(n int) {
 			if n == after {
-				e.leaderHas("orders")
+				e.listedBy(db0, db2)
 			}
 		}
 		rep := e.restore(context.Background())
@@ -345,7 +391,155 @@ func TestLostConnectionIsSuccessWhenTheTargetAppears(t *testing.T) {
 		if rep.Items[0].Size != 6 || strings.Contains(rep.Items[0].Message, stillFinish) {
 			t.Fatalf("item %+v", rep.Items[0])
 		}
+		if e.waits != after {
+			t.Fatalf("waited %d times, a majority had it after %d", e.waits, after)
+		}
 	}
+}
+
+// The server drops the restored database again when it cannot replicate it.
+func TestTargetThatVanishesFromTheLeaderIsRestoredAgain(t *testing.T) {
+	e := newRestoreEnv(t, "orders")
+	e.stored("orders")
+	e.loses(func() { e.listedBy(db0) })
+	e.onWait = func(n int) {
+		if got := e.calls("restore"); n <= 5 && len(got) != 1 {
+			t.Errorf("%v while the leader lists the target", got)
+		}
+		if n == 5 {
+			e.listedBy()
+		}
+	}
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
+
+	e = newRestoreEnv(t, "orders")
+	e.stored("orders")
+	e.loses(func() { e.listedBy(db0) })
+	e.loses(nil)
+	e.onWait = func(n int) {
+		if n == 5 {
+			e.listedBy()
+		}
+	}
+	rep := e.restore(context.Background())
+	e.wantItems(rep, 1, "orders"+fail)
+	e.wantMessage(rep, stillFinish)
+}
+
+func TestTargetOnlyTheLeaderListsIsNotASuccess(t *testing.T) {
+	const want = "exists on the leader, not confirmed on a majority of the members"
+	// after is how long the leader takes to list it. Late means after the first wait: a second command is due then.
+	for _, after := range []time.Duration{0, lostWait / 2, lostWait} {
+		e := newRestoreEnv(t, "orders")
+		e.stored("orders")
+		start := e.now()
+		e.loses(func() {
+			if after == 0 {
+				e.listedBy(db0)
+			}
+		})
+		e.onWait = func(int) {
+			if after > 0 && e.now().Sub(start) >= after {
+				e.listedBy(db0)
+			}
+		}
+		rep := e.restore(context.Background())
+		e.wantItems(rep, 1, "orders"+fail)
+		e.wantMessage(rep, want, stillFinish)
+		e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+		if waited := e.now().Sub(start); waited < lostWait || waited > 2*lostWait+time.Minute {
+			t.Fatalf("waited %s", waited)
+		}
+	}
+}
+
+// The worker can know ordinals that do not exist, and not know members that were added since. The leader knows.
+func TestMajorityIsOfTheMembersOfTheCluster(t *testing.T) {
+	for name, c := range map[string]struct {
+		members, listing []string
+		// removed are peers the leader knows from its start only; unknown ones are not in the configuration of the worker.
+		removed, unknown []string
+		want             string
+	}{
+		"two of three, with two more ordinals that are none": {[]string{db0, db1, db2}, []string{db0, db1}, []string{db3, db4}, nil, ok},
+		"two of three and an ordinal without a server":       {[]string{db0, db1, db3}, []string{db0, db1}, nil, nil, ok},
+		"two of five that exist":                             {[]string{db0, db1, db2, db3, db4}, []string{db0, db1}, nil, nil, fail},
+		"three of five":                                      {[]string{db0, db1, db2, db3, db4}, []string{db0, db1, db4}, nil, nil, ok},
+		"two of five, two of them unknown":                   {[]string{db0, db1, db2, db3, db4}, []string{db0, db1}, nil, []string{db3, db4}, fail},
+		"half is no majority":                                {[]string{db0, db1, db2, db3}, []string{db0, db1}, nil, nil, fail},
+		"a pod that is no member does not count":             {[]string{db0, db1, db2}, []string{db0, db3}, []string{db3}, nil, fail},
+		"a leader that does not list its peers":              {nil, []string{db0, db1, db2}, nil, nil, fail},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRestoreEnv(t, "orders")
+			e.configuration(append(slices.Clone(c.members), c.removed...)...)
+			e.client.Lock()
+			for _, m := range e.client.Members {
+				for i := range m.Peers {
+					m.Peers[i].Removed = i >= len(c.members)
+				}
+			}
+			if len(c.members) == 3 && c.members[2] == db3 {
+				delete(e.client.Members, db2)
+			}
+			e.client.Unlock()
+			for _, pod := range c.unknown {
+				delete(e.cfg.Members, pod)
+			}
+			e.stored("orders")
+			e.loses(func() { e.listedBy(c.listing...) })
+			e.wantItems(e.restore(context.Background()), 1, "orders"+c.want)
+			e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+		})
+	}
+}
+
+// A single member commits on its own, and drops the database if that fails: the restore must have ended.
+func TestOneMemberConfirmsWhenNothingRunsAnyMore(t *testing.T) {
+	single := func() *env {
+		e := newRestoreEnv(t, "orders")
+		e.configuration(db0)
+		e.stored("orders")
+		e.client.Operations["db-0/orders"] = []string{"restore database"}
+		e.loses(func() { e.listedBy(db0) })
+		return e
+	}
+	idle := func(e *env) {
+		e.client.Lock()
+		defer e.client.Unlock()
+		delete(e.client.Operations, "db-0/orders")
+	}
+
+	e := single()
+	e.onWait = func(n int) {
+		if n == 4 {
+			idle(e)
+		}
+	}
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	if e.waits != 4 {
+		t.Fatalf("waited %d times", e.waits)
+	}
+	calls := e.calls("databases", "operations", "restore")
+	e.wantCalls(calls[len(calls)-3:], "databases:db-0", "operations:db-0:orders", "databases:db-0")
+
+	e = single()
+	rep := e.restore(context.Background())
+	e.wantItems(rep, 1, "orders"+fail)
+	e.wantMessage(rep, "not confirmed", stillFinish)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+
+	// The database is dropped between the first look and the end of the operation.
+	e = single()
+	e.client.OnCall = func(call string) {
+		if strings.HasPrefix(call, "operations:") {
+			idle(e)
+			e.listedBy()
+		}
+	}
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
 }
 
 func TestLostConnectionRetriesWhenItDoesNot(t *testing.T) {
@@ -390,26 +584,32 @@ func TestSecondRestoreRefusedBecauseTheFirstStillRuns(t *testing.T) {
 		arcade.FakeStep{Err: arcade.ErrInProgress, Effect: func() { refusedAt = e.now() }})
 	e.onWait = func(int) {
 		if !refusedAt.IsZero() && e.now().Sub(refusedAt) > runningWait/2 {
-			e.leaderHas("orders")
+			e.listedBy(db0, db1)
 		}
 	}
 	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
 }
 
 func TestExistsAfterALostRestoreIsItsSuccess(t *testing.T) {
-	t.Run("answered", func(t *testing.T) {
-		e := newRestoreEnv(t, "orders")
-		e.stored("orders")
-		e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrConnectionLost}, arcade.FakeStep{Err: errExists})
-		e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
-	})
-	t.Run("concealed", func(t *testing.T) {
-		e := newRestoreEnv(t, "orders")
-		e.stored("orders")
-		e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrConnectionLost},
-			arcade.FakeStep{Err: errBoom, Effect: func() { e.leaderHas("orders") }})
-		e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
-	})
+	for name, answer := range map[string]error{"answered": errExists, "concealed": errBoom} {
+		t.Run(name, func(t *testing.T) {
+			for _, c := range []struct {
+				listing []string
+				want    string
+			}{{[]string{db0, db1}, ok}, {[]string{db0}, fail}, {nil, fail}} {
+				e := newRestoreEnv(t, "orders")
+				e.stored("orders")
+				e.loses(nil)
+				e.client.Script(restoreOrders, arcade.FakeStep{Err: answer, Effect: func() { e.listedBy(c.listing...) }})
+				rep := e.restore(context.Background())
+				e.wantItems(rep, 1, "orders"+c.want)
+				if c.want == fail {
+					e.wantMessage(rep, stillFinish)
+				}
+				e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
+			}
+		})
+	}
 	t.Run("without a lost one", func(t *testing.T) {
 		e := newRestoreEnv(t, "orders")
 		e.stored("orders")
@@ -422,10 +622,21 @@ func TestExistsAfterALostRestoreIsItsSuccess(t *testing.T) {
 	t.Run("somebody else's", func(t *testing.T) {
 		e := newRestoreEnv(t, "orders")
 		e.stored("orders")
-		e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrInProgress, Effect: func() { e.leaderHas("orders") }})
+		e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrInProgress, Effect: func() { e.listedBy(db0, db1, db2) }})
 		rep := e.restore(context.Background())
 		e.wantItems(rep, 1, "orders"+fail)
-		e.wantMessage(rep, "exists")
+		e.wantMessage(rep, "exists", "another")
+	})
+	// The database that appears can be the one of the other restore, with other content.
+	t.Run("somebody else's, with a lost one after it", func(t *testing.T) {
+		e := newRestoreEnv(t, "orders")
+		e.stored("orders")
+		e.client.Script(restoreOrders, arcade.FakeStep{Err: arcade.ErrInProgress})
+		e.loses(func() { e.listedBy(db0, db1, db2) })
+		rep := e.restore(context.Background())
+		e.wantItems(rep, 1, "orders"+fail)
+		e.wantMessage(rep, "another", stillFinish)
+		e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
 	})
 }
 
@@ -523,6 +734,10 @@ func TestRestoreConfigIsChecked(t *testing.T) {
 	whole := newWholeEnv(t).cfg
 	later := whole
 	later.Databases, later.Offset, later.Total = []string{"a"}, 1, 2
+	if _, err := LoadConfig(writeConfig(t, later)); err == nil {
+		t.Error("a later Job without the digest of the list: accepted")
+	}
+	later.Digest = "d"
 	for name, cfg := range map[string]Config{"explicit": explicit, "whole": whole, "later Job": later} {
 		if _, err := LoadConfig(writeConfig(t, cfg)); err != nil {
 			t.Errorf("%s: %v", name, err)

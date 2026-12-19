@@ -110,6 +110,8 @@ type clusterStatus struct {
 		HTTPAddress  *string  `json:"httpAddress"`
 		Capabilities []string `json:"capabilities"`
 		Lagging      *bool    `json:"lagging"`
+		// InConfiguration is false for a peer of the server list that the cluster does not have.
+		InConfiguration *bool `json:"inConfiguration"`
 	} `json:"peers"`
 }
 
@@ -155,7 +157,7 @@ func (d *driversClient) Status(ctx context.Context, endpoint string) (*Member, e
 	}
 	m.Peers = make([]Peer, 0, len(s.Peers))
 	for _, p := range s.Peers {
-		peer := Peer{ID: p.ID, Address: p.Address, Capabilities: p.Capabilities}
+		peer := Peer{ID: p.ID, Address: p.Address, Capabilities: p.Capabilities, Removed: p.InConfiguration != nil && !*p.InConfiguration}
 		if p.HTTPAddress != nil {
 			peer.HTTPAddress = *p.HTTPAddress
 		}
