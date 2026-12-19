@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -84,6 +85,7 @@ type ArcadeDBClusterReconciler struct {
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
 // - pods: read uncached (get, list) and deleted for an upgrade; never watched.
 // - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
+// - arcadedbbackupschedules are listed and watched with the permissions of their own controller.
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
@@ -174,6 +176,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	default:
 		clearDegraded(c)
 	}
+	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
+	// stored: the schedules are no reason to stop looking after the members.
+	lookAgain, backupsErr := r.reportBackups(ctx, c)
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own.
 	scaleDone, err := r.reconcileScale(ctx, c, sts, cl)
@@ -202,6 +207,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
+	if backupsErr != nil {
+		return ctrl.Result{}, backupsErr
+	}
 
 	after := requeueReady
 	if !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) || !scaleDone || !upgradeDone {
@@ -209,6 +217,10 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	if credErr != nil {
 		after = requeueCredential
+	}
+	if !lookAgain.IsZero() {
+		// Never 0, which would mean not to look again at all.
+		after = min(after, max(lookAgain.Sub(r.now()), requeueConflict))
 	}
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
@@ -523,6 +535,7 @@ func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
+		Watches(&v1alpha1.ArcadeDBBackupSchedule{}, clusterOfSchedule(), builder.WithPredicates(backupEvidencePredicate())).
 		Named("arcadedbcluster").
 		Complete(r)
 }

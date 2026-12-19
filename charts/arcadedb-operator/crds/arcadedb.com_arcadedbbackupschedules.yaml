@@ -61,7 +61,9 @@ spec:
                 minimum: 0
                 type: integer
               schedule:
-                description: schedule is a cron expression (five fields).
+                description: |-
+                  schedule is a cron expression with the five fields minute, hour, day of month, month and day of week. A time zone
+                  in it (TZ= or CRON_TZ=) is refused: timeZone is the place for it.
                 maxLength: 256
                 minLength: 1
                 type: string
@@ -151,7 +153,9 @@ spec:
                 - clusterRef
                 type: object
               timeZone:
-                description: timeZone is an IANA time zone name; UTC when unset.
+                description: |-
+                  timeZone is an IANA time zone name; UTC when unset. A time that the change to daylight saving time leaves out
+                  gives no run, and one that occurs twice gives a run the first time only.
                 maxLength: 64
                 type: string
             required:
@@ -243,13 +247,86 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              counting:
+                description: counting says which cluster the results above are about,
+                  and from when on due times count.
+                properties:
+                  clusterRef:
+                    description: clusterRef, schedule and timeZone are the ones of
+                      the spec the schedule was last handled with.
+                    type: string
+                  from:
+                    description: |-
+                      from is when the schedule was created, resumed, or got another clusterRef, schedule or timeZone. A time that was due
+                      before never gives a run. It is unset while the schedule is suspended or invalid.
+                    format: date-time
+                    type: string
+                  schedule:
+                    type: string
+                  timeZone:
+                    type: string
+                required:
+                - clusterRef
+                - schedule
+                type: object
+              lastRun:
+                description: lastRun is the result of the last finished backup of
+                  the cluster. It stays when the history limits delete the backup.
+                properties:
+                  bytes:
+                    description: bytes is the size of all archives of the backup.
+                    format: int64
+                    type: integer
+                  durationSeconds:
+                    description: durationSeconds is the time from the start of the
+                      backup to its end; 0 when it never started.
+                    format: int64
+                    type: integer
+                  failedDatabaseNames:
+                    description: failedDatabaseNames names the first of them.
+                    items:
+                      type: string
+                    maxItems: 5
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  failedDatabases:
+                    description: |-
+                      failedDatabases is the number of databases that were not backed up. It is 0 also for a backup that failed before
+                      it had a list of databases.
+                    format: int32
+                    type: integer
+                  name:
+                    description: name of the ArcadeDBBackup, which may be deleted
+                      by now.
+                    type: string
+                  phase:
+                    description: phase the backup ended with.
+                    type: string
+                  reason:
+                    description: reason the backup ended with.
+                    type: string
+                  scheduleTime:
+                    description: scheduleTime is the due time of the backup.
+                    format: date-time
+                    type: string
+                required:
+                - name
+                - phase
+                - scheduleTime
+                type: object
               lastScheduleTime:
-                description: lastScheduleTime is the last time a backup was created.
+                description: lastScheduleTime is the due time of the last backup that
+                  was created.
+                format: date-time
+                type: string
+              lastSkippedTime:
+                description: lastSkippedTime is the last due time without a backup
+                  because the one before was still active.
                 format: date-time
                 type: string
               lastSuccessfulTime:
                 description: lastSuccessfulTime is the end time of the last backup
-                  that Succeeded.
+                  of the cluster that Succeeded.
                 format: date-time
                 type: string
             type: object

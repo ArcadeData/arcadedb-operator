@@ -60,9 +60,9 @@
   - arcadedb.com
   resources:
   - arcadedbbackups
-  - arcadedbclusters
-  - arcadedbrestores
   verbs:
+  - create
+  - delete
   - get
   - list
   - patch
@@ -72,11 +72,31 @@
   resources:
   - arcadedbbackups/finalizers
   - arcadedbbackups/status
+  - arcadedbbackupschedules/finalizers
+  - arcadedbbackupschedules/status
   - arcadedbclusters/finalizers
   - arcadedbrestores/finalizers
   - arcadedbrestores/status
   verbs:
   - update
+- apiGroups:
+  - arcadedb.com
+  resources:
+  - arcadedbbackupschedules
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - arcadedb.com
+  resources:
+  - arcadedbclusters
+  - arcadedbrestores
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
 - apiGroups:
   - arcadedb.com
   resources:

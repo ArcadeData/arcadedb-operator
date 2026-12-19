@@ -19,6 +19,8 @@ package controller
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
 
 var (
@@ -37,8 +39,42 @@ var (
 		Help:    "Time an upgrade step took, by step.",
 		Buckets: prometheus.ExponentialBuckets(1, 2, 12),
 	}, []string{"step"})
+
+	// The results of the scheduled backups, taken from the status of the schedules. There is no label for the database: the
+	// status of the backups has the details.
+	backupLastSuccess = backupGauge("last_success_timestamp_seconds", "End of the last scheduled backup that succeeded, as a Unix time.")
+	backupDuration    = backupGauge("duration_seconds", "Time the last finished scheduled backup took.")
+	backupBytes       = backupGauge("bytes", "Size of all archives of the last finished scheduled backup.")
+	backupFailed      = backupGauge("failed_databases", "Databases the last finished scheduled backup did not store. "+
+		"It is 0 also for a backup that failed before it had a list of databases.")
 )
 
 func init() {
-	metrics.Registry.MustRegister(actionsTotal, reconcileErrorsTotal, upgradeStepSeconds)
+	metrics.Registry.MustRegister(actionsTotal, reconcileErrorsTotal, upgradeStepSeconds,
+		backupLastSuccess, backupDuration, backupBytes, backupFailed)
+}
+
+func backupGauge(name, help string) *prometheus.GaugeVec {
+	return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "arcadedb_operator_backup_" + name, Help: help},
+		[]string{"namespace", "cluster", "schedule"})
+}
+
+// setBackupMetrics publishes the results in the status of a schedule. What is not known yet has no series.
+func setBackupMetrics(s *v1alpha1.ArcadeDBBackupSchedule) {
+	labels := []string{s.Namespace, s.Spec.Template.ClusterRef, s.Name}
+	if t := s.Status.LastSuccessfulTime; t != nil {
+		backupLastSuccess.WithLabelValues(labels...).Set(float64(t.Unix()))
+	}
+	if run := s.Status.LastRun; run != nil {
+		backupDuration.WithLabelValues(labels...).Set(float64(run.DurationSeconds))
+		backupBytes.WithLabelValues(labels...).Set(float64(run.Bytes))
+		backupFailed.WithLabelValues(labels...).Set(float64(run.FailedDatabases))
+	}
+}
+
+// dropBackupMetrics removes the series of a schedule, for every cluster it had.
+func dropBackupMetrics(namespace, schedule string) {
+	for _, g := range []*prometheus.GaugeVec{backupLastSuccess, backupDuration, backupBytes, backupFailed} {
+		g.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "schedule": schedule})
+	}
 }

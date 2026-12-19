@@ -276,6 +276,16 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbrestore")
 		os.Exit(1)
 	}
+	if err := (&controller.ArcadeDBBackupScheduleReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
+		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
+		Now:      time.Now,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbbackupschedule")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
