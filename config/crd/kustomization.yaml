@@ -3,6 +3,9 @@
 # It should be run by config/default
 resources:
 - bases/arcadedb.com_arcadedbclusters.yaml
+- bases/arcadedb.com_arcadedbbackups.yaml
+- bases/arcadedb.com_arcadedbrestores.yaml
+- bases/arcadedb.com_arcadedbbackupschedules.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

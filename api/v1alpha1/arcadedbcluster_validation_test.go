@@ -100,19 +100,6 @@ func newCluster(mutateSpec func(spec map[string]any)) *unstructured.Unstructured
 	return u
 }
 
-func TestRejectsPreUpgradeBackupInPhase1(t *testing.T) {
-	u := newCluster(func(spec map[string]any) {
-		spec["upgradePolicy"] = map[string]any{"preUpgradeBackup": true}
-	})
-	err := k8sClient.Create(context.Background(), u)
-	if err == nil || !errors.IsInvalid(err) {
-		t.Fatalf("expected an invalid error, got %v", err)
-	}
-	if want := "phase 2"; !strings.Contains(err.Error(), want) {
-		t.Fatalf("error %q does not mention %q", err, want)
-	}
-}
-
 func TestRejectsZeroReplicas(t *testing.T) {
 	u := newCluster(func(spec map[string]any) { spec["replicas"] = int64(0) })
 	err := k8sClient.Create(context.Background(), u)

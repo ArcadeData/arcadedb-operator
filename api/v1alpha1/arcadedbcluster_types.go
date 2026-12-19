@@ -30,6 +30,9 @@ const (
 	ConditionUpgrading   = "Upgrading"
 	ConditionDegraded    = "Degraded"
 	ConditionQuorumLost  = "QuorumLost"
+	// ConditionBackupFailing is True when the last finished run of a backup schedule of the cluster
+	// was not Succeeded, or no run has succeeded for two schedule intervals.
+	ConditionBackupFailing = "BackupFailing"
 )
 
 // PVCRetention values.
@@ -44,6 +47,7 @@ const DefaultImageRepository = "arcadedata/arcadedb"
 // ArcadeDBClusterSpec defines the desired state of ArcadeDBCluster.
 // +kubebuilder:validation:XValidation:rule="has(self.image) || has(self.version)",message="one of image or version must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.tls)",message="TLS arrives in a later phase; operator-to-pod traffic is plain HTTP in phase 1"
+// +kubebuilder:validation:XValidation:rule="!(has(self.upgradePolicy) && has(self.upgradePolicy.preUpgradeBackup) && self.upgradePolicy.preUpgradeBackup) || has(self.backup)",message="upgradePolicy.preUpgradeBackup needs spec.backup"
 type ArcadeDBClusterSpec struct {
 	// image is the full container image. It takes precedence over version.
 	// +kubebuilder:validation:MinLength=1
@@ -103,6 +107,10 @@ type ArcadeDBClusterSpec struct {
 	// +optional
 	UpgradePolicy UpgradePolicy `json:"upgradePolicy,omitzero"`
 
+	// backup holds the defaults of the backups of this cluster. It does not touch the pod template.
+	// +optional
+	Backup *BackupDefaults `json:"backup,omitempty"`
+
 	// pvcRetention decides what happens to the volumes of the members.
 	// Retain (default): the volumes are kept when the cluster is deleted and when a
 	// member is removed by a scale-down; a later scale-up reuses them.
@@ -115,6 +123,13 @@ type ArcadeDBClusterSpec struct {
 	// +kubebuilder:default=Retain
 	// +optional
 	PVCRetention string `json:"pvcRetention,omitempty"`
+}
+
+// BackupDefaults are the defaults of the backups of a cluster.
+type BackupDefaults struct {
+	// destination is used by backups that set none, and by the backup taken before an upgrade.
+	// +required
+	Destination S3Destination `json:"destination"`
 }
 
 // TopologySpec controls the placement of members.
@@ -175,8 +190,8 @@ type TLSSpec struct {
 
 // UpgradePolicy configures rolling upgrades.
 type UpgradePolicy struct {
-	// preUpgradeBackup takes a backup before upgrading. Not available in phase 1.
-	// +kubebuilder:validation:XValidation:rule="!self",message="preUpgradeBackup arrives in phase 2 (needs ArcadeData/arcadedb#15629)"
+	// preUpgradeBackup takes a backup before an upgrade that changes the image. Needs spec.backup
+	// (enforced on the cluster spec, where both fields are visible).
 	// +optional
 	PreUpgradeBackup bool `json:"preUpgradeBackup,omitempty"`
 
@@ -265,7 +280,7 @@ type ArcadeDBClusterStatus struct {
 	Members []MemberStatus `json:"members,omitempty"`
 
 	// conditions represent the current state of the ArcadeDBCluster resource
-	// (Available, Progressing, Upgrading, Degraded, QuorumLost).
+	// (Available, Progressing, Upgrading, Degraded, QuorumLost, BackupFailing).
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -286,6 +301,11 @@ type ArcadeDBClusterStatus struct {
 	// upgrade is set while an upgrade is in progress.
 	// +optional
 	Upgrade *UpgradeState `json:"upgrade,omitempty"`
+
+	// activeRun is the backup or restore that holds the claim on the cluster. Runs and topology
+	// changes exclude each other through it.
+	// +optional
+	ActiveRun *RunRef `json:"activeRun,omitempty"`
 }
 
 // +kubebuilder:object:root=true
