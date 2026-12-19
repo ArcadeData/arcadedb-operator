@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -55,8 +56,9 @@ func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBClu
 	return runs, nil
 }
 
-// runBlocked returns why ref may not hold the claim on the cluster now, or "": another run holds it, or pods are being
-// removed or upgraded. A paused upgrade restarts nothing, so it does not block.
+// runBlocked returns why ref may not hold the claim on the cluster now, or "": another run holds it, pods are being
+// removed or upgraded, or such a change waits for the run before this one and goes first, so that a queue of runs cannot
+// hold it up. A paused upgrade restarts nothing, so it does not block. This is the only place that decides it.
 func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {
 	switch {
 	case c.Status.ActiveRun != nil && *c.Status.ActiveRun != ref:
@@ -65,8 +67,22 @@ func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg s
 		return reasonWaitingForScaleDown, "waiting for the scale-down of the cluster to finish"
 	case c.Status.Upgrade != nil && !paused(c):
 		return reasonWaitingForUpgrade, "waiting for the upgrade of the cluster to finish"
+	case c.Status.ActiveRun != nil:
+		// ref holds the claim already: what waits, waits for it.
+		return "", ""
+	case waitsForRun(c, v1alpha1.ConditionProgressing):
+		return reasonWaitingForScaleDown, "the scale-down of the cluster goes first"
+	case waitsForRun(c, v1alpha1.ConditionUpgrading):
+		return reasonWaitingForUpgrade, "the upgrade of the cluster goes first"
 	}
 	return "", ""
+}
+
+// waitsForRun reports whether the change behind the condition waits for a run. The release of the claim makes the cluster
+// controller look again: it starts the change, or gives the condition another reason.
+func waitsForRun(c *v1alpha1.ArcadeDBCluster, condition string) bool {
+	cond := meta.FindStatusCondition(c.Status.Conditions, condition)
+	return cond != nil && cond.Reason == reasonWaitingForRun
 }
 
 // claimRun records ref as the active run of the cluster and reports whether ref holds the claim. It is one write from

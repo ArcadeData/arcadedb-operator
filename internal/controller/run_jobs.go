@@ -23,10 +23,12 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -74,9 +76,9 @@ func failJob(st *v1alpha1.RunStatus, index int, message string) {
 func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.ArcadeDBCluster, index int, deadline time.Time) (refused, err error) {
 	cfg := run.WorkerConfig()
 	cfg.Deadline = deadline
-	cfg.Members = make(map[string]string, len(c.Status.Members))
-	for _, m := range c.Status.Members {
-		cfg.Members[m.Pod] = r.Endpoint(c, ordinalOf(m.Pod))
+	cfg.Members, err = r.members(ctx, c)
+	if err != nil {
+		return nil, err
 	}
 	st := run.RunStatus()
 	cfg.Databases = make([]string, len(st.Databases))
@@ -110,6 +112,41 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 	return nil, nil
 }
 
+// members returns the URL of every ordinal up to the larger of the replicas of the StatefulSet and of the spec: the pods
+// that exist and those a scale-up under way is about to add. A scale-up waits for no run, so one that is asked for after
+// the Job was created adds members its worker does not know. If one of those leads, the worker finds no leader and fails
+// its databases after its wait for one; the next Job gets the new list. A scale-down does wait for the run.
+func (r *RunReconciler) members(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (map[string]string, error) {
+	count := c.Spec.Replicas
+	sts := &appsv1.StatefulSet{}
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(c), sts)
+	switch {
+	case err == nil:
+		count = max(count, replicasOf(sts))
+	case !apierrors.IsNotFound(err):
+		return nil, fmt.Errorf("get StatefulSet %s: %w", c.Name, err)
+	}
+	urls := make(map[string]string, count)
+	for i := range count {
+		urls[podName(c, i)] = r.Endpoint(c, i)
+	}
+	return urls, nil
+}
+
+// findJob reads the Job with the given name, nil when there is none, and its pods.
+func (r *RunReconciler) findJob(ctx context.Context, run Run, name string) (*batchv1.Job, []corev1.Pod, error) {
+	job := &batchv1.Job{}
+	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: run.Object().GetNamespace(), Name: name}, job)
+	if apierrors.IsNotFound(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("get Job %s: %w", name, err)
+	}
+	pods, err := r.workerPods(ctx, run, name)
+	return job, pods, err
+}
+
 // workerPods lists the pods of the run, of one Job when job is not empty.
 func (r *RunReconciler) workerPods(ctx context.Context, run Run, job string) ([]corev1.Pod, error) {
 	labels := client.MatchingLabels{resources.RunUIDLabel: string(run.Object().GetUID())}
@@ -135,6 +172,24 @@ func workerState(p *corev1.Pod) corev1.ContainerState {
 // podEnded reports whether the worker in the pod has stopped for good.
 func podEnded(p *corev1.Pod) bool {
 	return workerState(p).Terminated != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+}
+
+// livePod returns the first pod whose worker has not stopped, nil when all have.
+func livePod(pods []corev1.Pod) *corev1.Pod {
+	for i := range pods {
+		if !podEnded(&pods[i]) {
+			return &pods[i]
+		}
+	}
+	return nil
+}
+
+// podOnNode names a pod and the node it runs on.
+func podOnNode(p *corev1.Pod) string {
+	if p.Spec.NodeName == "" {
+		return "pod " + p.Name
+	}
+	return "pod " + p.Name + " on node " + p.Spec.NodeName
 }
 
 // jobFinished returns the condition that ended the Job, nil while it can still start a pod.
@@ -236,61 +291,77 @@ func (r *RunReconciler) collect(run Run, index int, name string, end jobEnd) (fa
 // podProblem says what the pods of an unfinished Job are doing, with the reason Kubernetes gives for one that does not
 // start.
 func podProblem(pods []corev1.Pod) string {
-	for i := range pods {
-		p := &pods[i]
-		if podEnded(p) {
-			continue
-		}
-		state := workerState(p)
-		if state.Running != nil {
-			return fmt.Sprintf("pod %s is running", p.Name)
-		}
-		for _, cond := range p.Status.Conditions {
-			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
-				return fmt.Sprintf("pod %s is not scheduled: %s", p.Name, joinNonEmpty(cond.Reason, cond.Message))
-			}
-		}
-		if w := state.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" {
-			return fmt.Sprintf("pod %s cannot start: %s", p.Name, joinNonEmpty(w.Reason, w.Message))
-		}
-		return fmt.Sprintf("pod %s has not started; a missing Secret or key keeps it from starting", p.Name)
+	p := livePod(pods)
+	if p == nil {
+		return "it has no pod yet"
 	}
-	return "it has no pod yet"
+	state := workerState(p)
+	switch {
+	case p.DeletionTimestamp != nil:
+		return podOnNode(p) + " is being deleted"
+	case state.Running != nil:
+		return podOnNode(p) + " is running"
+	}
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
+			return fmt.Sprintf("pod %s is not scheduled: %s", p.Name, joinNonEmpty(cond.Reason, cond.Message))
+		}
+	}
+	if w := state.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" {
+		return fmt.Sprintf("pod %s cannot start: %s", p.Name, joinNonEmpty(w.Reason, w.Message))
+	}
+	return fmt.Sprintf("pod %s has not started; a missing Secret or key keeps it from starting", p.Name)
 }
 
-// stopJobs deletes the Jobs of the run that can still do something, and reports whether none can any more and every
-// worker has stopped. A Job is deleted in the foreground: it is there until its pods are gone, and starts no new one.
-func (r *RunReconciler) stopJobs(ctx context.Context, run Run) (stopped bool, err error) {
+// stopJobs deletes the Jobs of the run that can still do something. waiting names what has not stopped yet, and is empty
+// once no Job can start a pod and every worker has stopped. A Job is deleted in the foreground: it is there until its
+// pods are gone, and starts no new one.
+//
+// The wait has an end, because a pod on a lost node never reports its own. Its worker stops itself at the deadline of the
+// run, also when it is cut off from the cluster. So after JobMargin nothing is waited for, and abandoned names what did
+// not confirm its end.
+func (r *RunReconciler) stopJobs(ctx context.Context, run Run) (waiting, abandoned string, err error) {
 	jobs := &batchv1.JobList{}
 	if err := r.APIReader.List(ctx, jobs, client.InNamespace(run.Object().GetNamespace()),
 		client.MatchingLabels{resources.RunUIDLabel: string(run.Object().GetUID())}); err != nil {
-		return false, fmt.Errorf("list the Jobs of the run: %w", err)
+		return "", "", fmt.Errorf("list the Jobs of the run: %w", err)
 	}
 	pods, err := r.workerPods(ctx, run, "")
 	if err != nil {
-		return false, err
+		return "", "", err
 	}
-	stopped = true
 	podsOf := map[string]int{}
 	for i := range pods {
 		podsOf[pods[i].Labels[resources.JobLabel]]++
-		stopped = stopped && podEnded(&pods[i])
 	}
-	workersEnded := stopped
+	live, stopping := livePod(pods), ""
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
 		if job.DeletionTimestamp.IsZero() {
 			// With a backoff limit of 0 a Job whose pod ended starts no other one, also before its status says so.
-			if jobFinished(job) != nil || (workersEnded && podsOf[job.Name] > 0) {
+			if jobFinished(job) != nil || (live == nil && podsOf[job.Name] > 0) {
 				continue
 			}
 			err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &job.UID})
 			if client.IgnoreNotFound(err) != nil {
-				return false, fmt.Errorf("delete Job %s: %w", job.Name, err)
+				return "", "", fmt.Errorf("delete Job %s: %w", job.Name, err)
 			}
 			logf.FromContext(ctx).Info("Stopping a Job", "job", job.Name)
 		}
-		stopped = false
+		stopping = job.Name
 	}
-	return stopped, nil
+
+	// A run without a start time has no Job.
+	tooLate := run.RunStatus().StartTime != nil && !r.Now().Before(deadlineOf(run).Add(resources.JobMargin))
+	switch {
+	case live == nil && stopping == "":
+		return "", "", nil
+	case tooLate && live != nil:
+		return "", podOnNode(live) + " did not report its end in time" + mayBeLeft, nil
+	case tooLate:
+		return "", "Job " + stopping + " was not removed in time" + mayBeLeft, nil
+	case live != nil:
+		return podOnNode(live) + " to stop and clean up" + forceDelete, "", nil
+	}
+	return "Job " + stopping + " to be removed", "", nil
 }

@@ -20,11 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -73,9 +71,11 @@ const (
 
 	reasonStarted = "Started"
 
-	// waitingForPod is added to the message of a run that only waits for its Job to stop.
-	waitingForPod = "; waiting for the pod of the Job to stop and clean up"
-	mayBeLeft     = "; an archive of this run may be left on a database node"
+	// nowWaiting separates the message of a run that only waits for its Job to stop from what it waits for.
+	nowWaiting = "; now waiting for "
+	// forceDelete is the way out of a wait for a pod. Without a lost node the worker is still cleaning up.
+	forceDelete = "; if its node is lost, force-deleting the pod ends the wait"
+	mayBeLeft   = "; an archive of this run may be left on the database pods"
 	// namedDatabases is how many failed databases a message names; the status has all of them.
 	namedDatabases = 5
 )
@@ -273,13 +273,26 @@ func (r *RunReconciler) wait(ctx context.Context, run Run, c *v1alpha1.ArcadeDBC
 // advance collects the results of the current Job and creates the next one, until every database has a result.
 func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.ArcadeDBCluster) (ctrl.Result, error) {
 	st := run.RunStatus()
-	deadline := st.StartTime.Add(run.Timeout())
+	deadline := deadlineOf(run)
 	for {
 		index := nextJob(st.Databases)
 		if index < 0 {
 			return r.conclude(ctx, run)
 		}
+
+		before := st.DeepCopy()
+		name := resources.JobName(run.Object().GetName(), run.Object().GetUID(), index)
+		job, pods, err := r.findJob(ctx, run, name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		var end jobEnd
+		if job != nil && metav1.IsControlledBy(job, run.Object()) {
+			end = observeJob(job, pods)
+		}
+		// A Job that is over has results, whatever happened to the cluster since. Anything else needs the cluster.
 		switch {
+		case end.over:
 		case c == nil:
 			return r.giveUp(ctx, run, reasonClusterNotFound, clusterGone(run))
 		case c.Status.ActiveRun == nil || *c.Status.ActiveRun != refOf(run):
@@ -287,14 +300,10 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 			return r.giveUp(ctx, run, reasonClaimLost, fmt.Sprintf("the run lost its claim on cluster %s", c.Name))
 		}
 
-		before := st.DeepCopy()
-		name := resources.JobName(run.Object().GetName(), run.Object().GetUID(), index)
-		job := &batchv1.Job{}
-		err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: run.Object().GetNamespace(), Name: name}, job)
 		switch {
-		case apierrors.IsNotFound(err) && st.Jobs > int32(index):
+		case job == nil && st.Jobs > int32(index):
 			failJob(st, index, fmt.Sprintf("Job %s is gone", name)+mayBeLeft)
-		case apierrors.IsNotFound(err):
+		case job == nil:
 			if !r.Now().Before(deadline) {
 				return r.giveUp(ctx, run, reasonTimedOut, timedOut(run))
 			}
@@ -303,8 +312,8 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 			if err != nil {
 				return ctrl.Result{}, err
 			}
-			if i := slices.IndexFunc(pods, func(p corev1.Pod) bool { return !podEnded(&p) }); i >= 0 {
-				setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, fmt.Sprintf("waiting for pod %s to stop before the next Job", pods[i].Name))
+			if p := livePod(pods); p != nil {
+				setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, fmt.Sprintf("waiting for %s to stop before the next Job%s", podOnNode(p), forceDelete))
 				return ctrl.Result{RequeueAfter: requeueStopping}, r.saveStatus(ctx, run, before)
 			}
 			refused, err := r.createJob(ctx, run, c, index, deadline)
@@ -319,25 +328,21 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 				setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, jobMessage(st, name, index))
 				return ctrl.Result{RequeueAfter: requeueJob}, r.saveStatus(ctx, run, before)
 			}
-		case err != nil:
-			return ctrl.Result{}, fmt.Errorf("get Job %s: %w", name, err)
 		case !metav1.IsControlledBy(job, run.Object()):
 			failJob(st, index, fmt.Sprintf("a Job %s exists that does not belong to this run", name))
+		case !end.over:
+			st.Jobs = int32(index) + 1
+			problem := podProblem(pods)
+			if stop := deadline.Add(resources.StopMargin); r.Now().After(stop) {
+				return r.giveUp(ctx, run, reasonTimedOut, timedOut(run)+": "+problem+mayBeLeft)
+			}
+			if p := livePod(pods); p != nil && p.DeletionTimestamp != nil {
+				problem += forceDelete
+			}
+			setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, jobMessage(st, name, index)+": "+problem)
+			return ctrl.Result{RequeueAfter: requeueJob}, r.saveStatus(ctx, run, before)
 		default:
 			st.Jobs = int32(index) + 1
-			pods, err := r.workerPods(ctx, run, name)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			end := observeJob(job, pods)
-			if !end.over {
-				problem := podProblem(pods)
-				if stop := deadline.Add(resources.StopMargin); r.Now().After(stop) {
-					return r.giveUp(ctx, run, reasonTimedOut, timedOut(run)+": "+problem+mayBeLeft)
-				}
-				setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, jobMessage(st, name, index)+": "+problem)
-				return ctrl.Result{RequeueAfter: requeueJob}, r.saveStatus(ctx, run, before)
-			}
 			if failed := r.collect(run, index, name, end); failed && !end.at.Before(deadline) {
 				setSucceeded(run, metav1.ConditionUnknown, reasonTimedOut, timedOut(run))
 			}
@@ -351,6 +356,9 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 func clusterGone(run Run) string {
 	return fmt.Sprintf("cluster %s does not exist or is being deleted", run.ClusterName())
 }
+
+// deadlineOf is when the workers of a run that has started stop themselves.
+func deadlineOf(run Run) time.Time { return run.RunStatus().StartTime.Add(run.Timeout()) }
 
 func timedOut(run Run) string { return fmt.Sprintf("the run reached its timeout of %s", run.Timeout()) }
 
@@ -366,28 +374,35 @@ func (r *RunReconciler) giveUp(ctx context.Context, run Run, reason, msg string)
 }
 
 // conclude finishes a run whose databases all have a result, once nothing of it works any more: a worker told to stop
-// still deletes its archive from the database node, and neither another run nor an upgrade may start meanwhile.
+// still deletes its archive from the database pod, and neither another run nor an upgrade may start meanwhile. The run
+// says so when it ends without the word of a pod.
 func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, error) {
 	st := run.RunStatus()
 	reason, msg := "", ""
 	if cond := meta.FindStatusCondition(st.Conditions, v1alpha1.ConditionSucceeded); cond != nil {
 		switch cond.Reason {
 		case reasonTimedOut, reasonClusterNotFound, reasonClaimLost:
-			reason, msg = cond.Reason, strings.TrimSuffix(cond.Message, waitingForPod)
+			reason, msg = cond.Reason, cond.Message
+			if i := strings.LastIndex(msg, nowWaiting); i >= 0 {
+				msg = msg[:i]
+			}
 		}
 	}
-	stopped, err := r.stopJobs(ctx, run)
+	waiting, abandoned, err := r.stopJobs(ctx, run)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !stopped {
+	if waiting != "" {
 		before := st.DeepCopy()
 		waitReason, waitMsg := reason, msg
 		if reason == "" {
 			waitReason, waitMsg = reasonJobRunning, "every database has a result"
 		}
-		setSucceeded(run, metav1.ConditionUnknown, waitReason, waitMsg+waitingForPod)
+		setSucceeded(run, metav1.ConditionUnknown, waitReason, waitMsg+nowWaiting+waiting)
 		return ctrl.Result{RequeueAfter: requeueStopping}, r.saveStatus(ctx, run, before)
+	}
+	if abandoned != "" {
+		abandoned = "; " + abandoned
 	}
 
 	var failed []string
@@ -398,7 +413,7 @@ func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, err
 	}
 	total := len(st.Databases)
 	if len(failed) == 0 && total > 0 {
-		return r.finish(ctx, run, v1alpha1.PhaseSucceeded, reasonAllSucceeded, fmt.Sprintf("%d databases, location %s", total, st.Location))
+		return r.finish(ctx, run, v1alpha1.PhaseSucceeded, reasonAllSucceeded, fmt.Sprintf("%d databases, location %s", total, st.Location)+abandoned)
 	}
 	phase := v1alpha1.PhasePartiallyFailed
 	if len(failed) == total {
@@ -408,6 +423,7 @@ func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, err
 	if len(failed) > namedDatabases {
 		summary += ", ..."
 	}
+	summary += abandoned
 	if reason == "" {
 		return r.finish(ctx, run, phase, reasonDatabasesFailed, summary)
 	}
@@ -419,16 +435,20 @@ func (r *RunReconciler) cancel(ctx context.Context, run Run) (ctrl.Result, error
 	if !controllerutil.ContainsFinalizer(run.Object(), runFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	stopped, err := r.stopJobs(ctx, run)
+	waiting, abandoned, err := r.stopJobs(ctx, run)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !stopped {
+	if waiting != "" {
 		before := run.RunStatus().DeepCopy()
-		setSucceeded(run, metav1.ConditionUnknown, reasonCancelled, "the run was deleted"+waitingForPod)
+		setSucceeded(run, metav1.ConditionUnknown, reasonCancelled, "the run was deleted"+nowWaiting+waiting)
 		return ctrl.Result{RequeueAfter: requeueStopping}, r.saveStatus(ctx, run, before)
 	}
-	if run.RunStatus().Phase == v1alpha1.PhaseRunning {
+	switch {
+	case abandoned != "":
+		// The object goes away with its status: the Event is what stays.
+		r.event(run, corev1.EventTypeWarning, reasonCancelled, "The run was deleted; "+abandoned)
+	case run.RunStatus().Phase == v1alpha1.PhaseRunning:
 		r.event(run, corev1.EventTypeNormal, reasonCancelled, "Stopped because the run was deleted")
 	}
 	return r.letGo(ctx, run)

@@ -181,9 +181,6 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	upgradeDone, resumed, err := r.reconcileUpgrade(ctx, c, sts, cl)
-	if apierrors.IsConflict(err) {
-		return ctrl.Result{RequeueAfter: requeueConflict}, nil
-	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -217,9 +214,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{RequeueAfter: after}, nil
 }
 
-// dropOrphanClaim clears status.activeRun when the run that holds it is gone, for example because somebody removed its
-// finalizer by hand. A run of the same name with another uid is another run. The status write at the end of the
-// reconcile stores it.
+// dropOrphanClaim clears status.activeRun when the run that holds it is gone, or is finished and has no finalizer any
+// more, for example because somebody removed it by hand: such a run releases nothing itself. A run of the same name with
+// another uid is another run. The status write at the end of the reconcile stores it.
 func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
 	ref := c.Status.ActiveRun
 	if ref == nil || ref.Kind != kindBackup {
@@ -230,10 +227,10 @@ func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1al
 	if client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("get %s: %w", describeRun(ref), err)
 	}
-	if err == nil && b.UID == ref.UID {
+	if err == nil && b.UID == ref.UID && (!runFinished(b.Status.Phase) || controllerutil.ContainsFinalizer(b, runFinalizer)) {
 		return nil
 	}
-	logf.FromContext(ctx).Info("Releasing the claim of a run that no longer exists", "kind", ref.Kind, "name", ref.Name, "uid", ref.UID)
+	logf.FromContext(ctx).Info("Releasing the claim of a run that is gone or finished", "kind", ref.Kind, "name", ref.Name, "uid", ref.UID)
 	c.Status.ActiveRun = nil
 	return nil
 }

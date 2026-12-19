@@ -44,7 +44,7 @@ type ArcadeDBBackupReconciler struct {
 // - arcadedbbackups: watched and read; patch adds and removes the finalizer.
 // - arcadedbbackups/finalizers update: the owner references of the Jobs and ConfigMaps set blockOwnerDeletion.
 // - jobs: watched, created, and deleted to stop a run. configmaps: created, and read when one exists already.
-// - pods are listed with the permission of the cluster controller; the Secrets of the object store are never read.
+// - pods are listed and the StatefulSet is read with the permissions of the cluster controller; the Secrets of the object store are never read.
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups/status,verbs=update
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups/finalizers,verbs=update

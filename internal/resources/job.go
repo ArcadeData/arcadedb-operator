@@ -47,9 +47,9 @@ const (
 	// StopMargin is the time a worker gets after its deadline to clean up and report. The operator stops a Job that is
 	// still there after it.
 	StopMargin = time.Minute
-	// jobMargin is how long after the deadline Kubernetes stops the Job. It is the last resort for an operator that is not
-	// running, so it comes after StopMargin.
-	jobMargin = 2 * StopMargin
+	// JobMargin is how long after the deadline Kubernetes stops the Job. It is the last resort for an operator that is not
+	// running, so it comes after StopMargin. From then on the operator waits for no pod of the run either.
+	JobMargin = 2 * StopMargin
 
 	workerGraceSeconds = int64(60)
 	// workerID is the uid and gid the operator image runs as (see the Dockerfile).
@@ -142,7 +142,7 @@ func WorkerJob(run RunInfo, index int, image string) (*batchv1.Job, *corev1.Conf
 
 	var backoff int32
 	grace, id := workerGraceSeconds, workerID
-	deadline := int64(math.Ceil((cfg.Deadline.Sub(run.Now) + jobMargin).Seconds()))
+	deadline := int64(math.Ceil((cfg.Deadline.Sub(run.Now) + JobMargin).Seconds()))
 	job := &batchv1.Job{
 		ObjectMeta: meta,
 		Spec: batchv1.JobSpec{

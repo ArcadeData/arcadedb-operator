@@ -53,6 +53,7 @@ const (
 	testPassword  = "hunter2-root"
 	testWorker    = "example.com/operator:test"
 	revisionLabel = "controller-revision-hash"
+	testNode      = "node-1"
 )
 
 var _ = Describe("ArcadeDBBackup", func() {
@@ -257,6 +258,8 @@ var _ = Describe("ArcadeDBBackup", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: j.Name + "-pod", Namespace: testNamespace, Labels: j.Spec.Template.Labels},
 			Spec:       j.Spec.Template.Spec,
 		}
+		// On a node, a deleted pod stays until its kubelet confirms: here, until removePod.
+		p.Spec.NodeName = testNode
 		Expect(k8sClient.Create(bg, p)).To(Succeed())
 		setPodState(p, state)
 		return p
@@ -558,6 +561,10 @@ var _ = Describe("ArcadeDBBackup", func() {
 		Expect(getCluster().Status.ActiveRun).To(BeNil())
 
 		Expect(br.claimRun(bg, getCluster(), ref)).To(BeTrue())
+		By("an upgrade that waits for this run does not stop it")
+		setRevision("rev-2")
+		reconcileCluster()
+		Expect(meta.FindStatusCondition(getCluster().Status.Conditions, v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForRun"))
 		reconcileBackup(b)
 		Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
 		Expect(jobsOf(b)).To(HaveLen(1))
@@ -754,7 +761,7 @@ var _ = Describe("ArcadeDBBackup", func() {
 		reconcileBackup(b)
 		j := jobsOf(b)[0]
 		Expect(j.DeletionTimestamp).NotTo(BeNil())
-		Expect(succeeded(b).Message).To(ContainSubstring("waiting for the pod"))
+		Expect(succeeded(b).Message).To(ContainSubstring("waiting for pod " + p.Name))
 		Expect(getCluster().Status.ActiveRun).NotTo(BeNil())
 
 		removeJob(j)
@@ -835,6 +842,208 @@ var _ = Describe("ArcadeDBBackup", func() {
 			Expect(res.Result).To(Equal(v1alpha1.ResultFailed))
 			Expect(res.Message).To(ContainSubstring("timeout"))
 		}
+		Expect(getCluster().Status.ActiveRun).To(BeNil())
+	})
+
+	hourly := func(b *v1alpha1.ArcadeDBBackup) { b.Spec.Timeout = metav1.Duration{Duration: time.Hour} }
+	// waitsFor expects the claim to be held, and the condition to name the pod, its node and the way out.
+	waitsFor := func(b string, p *corev1.Pod) {
+		GinkgoHelper()
+		Expect(getCluster().Status.ActiveRun).NotTo(BeNil())
+		Expect(succeeded(b).Message).To(ContainSubstring("pod " + p.Name + " on node " + testNode))
+		Expect(succeeded(b).Message).To(ContainSubstring("force-deleting the pod ends the wait"))
+		Expect(strings.Count(succeeded(b).Message, "force-deleting")).To(Equal(1), "the note does not pile up")
+	}
+
+	It("releases the claim of a run that timed out when its pod on a lost node never ends", func() {
+		startCluster("a", "b")
+		b := createBackup("lostnode", hourly)
+		reconcileBackup(b)
+		p := startPod(jobsOf(b)[0], running)
+		for _, after := range []time.Duration{61 * time.Second, 119 * time.Second} {
+			now = start.Add(time.Hour + after)
+			reconcileBackup(b)
+			Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+			waitsFor(b, p)
+		}
+
+		now = start.Add(time.Hour + 2*time.Minute)
+		reconcileBackup(b)
+		got := getBackup(b)
+		Expect(got.Status.Phase).To(Equal(v1alpha1.PhaseFailed))
+		Expect(succeeded(b).Reason).To(Equal("TimedOut"))
+		Expect(succeeded(b).Message).To(ContainSubstring("pod " + p.Name + " on node " + testNode + " did not"))
+		Expect(succeeded(b).Message).To(ContainSubstring("may be left on the database pods"))
+		Expect(succeeded(b).Message).NotTo(ContainSubstring("waiting for"))
+		for _, res := range got.Status.Databases {
+			Expect(res.Result).To(Equal(v1alpha1.ResultFailed))
+		}
+		Expect(getCluster().Status.ActiveRun).To(BeNil())
+		Expect(got.Finalizers).To(BeEmpty())
+	})
+
+	It("lets a deleted run go when its pod on a lost node never ends", func() {
+		startCluster("a")
+		b := createBackup("lostdel", hourly)
+		reconcileBackup(b)
+		p := startPod(jobsOf(b)[0], running)
+		now = start.Add(10 * time.Minute)
+		Expect(k8sClient.Delete(bg, getBackup(b))).To(Succeed())
+		for _, after := range []time.Duration{10 * time.Minute, time.Hour + 119*time.Second} {
+			now = start.Add(after)
+			reconcileBackup(b)
+			Expect(backupGone(b)).To(BeFalse())
+			waitsFor(b, p)
+		}
+		events()
+
+		now = start.Add(time.Hour + 2*time.Minute)
+		reconcileBackup(b)
+		Expect(backupGone(b)).To(BeTrue())
+		Expect(getCluster().Status.ActiveRun).To(BeNil())
+		Expect(events()).To(And(ContainSubstring("Warning Cancelled"), ContainSubstring(p.Name), ContainSubstring("may be left on the database pods")))
+	})
+
+	It("ends the wait of a running backup for a pod on a lost node when the pod is deleted by force", func() {
+		startCluster(numbered(11)...)
+		b := createBackup("forced", hourly)
+		reconcileBackup(b)
+		p := startPod(jobsOf(b)[0], running)
+		reconcileBackup(b)
+		Expect(succeeded(b).Message).NotTo(ContainSubstring("force-deleting"), "a pod that just works needs no advice")
+
+		By("the node is lost, and Kubernetes evicts the pod")
+		Expect(k8sClient.Delete(bg, p)).To(Succeed())
+		reconcileBackup(b)
+		Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+		waitsFor(b, p)
+
+		removePod(p)
+		failJob(jobsOf(b)[0], "BackoffLimitExceeded")
+		reconcileBackup(b)
+		Expect(jobsOf(b)).To(HaveLen(2))
+		Expect(getBackup(b).Status.Databases[0].Message).To(ContainSubstring("may be left"))
+	})
+
+	It("ends a run whose last Job is gone when its pod on a lost node never ends", func() {
+		startCluster("a")
+		b := createBackup("lostjob", hourly)
+		reconcileBackup(b)
+		j := jobsOf(b)[0]
+		p := startPod(j, running)
+		Expect(k8sClient.Delete(bg, &j, client.PropagationPolicy(metav1.DeletePropagationBackground))).To(Succeed())
+		for _, after := range []time.Duration{time.Minute, time.Hour + 119*time.Second} {
+			now = start.Add(after)
+			reconcileBackup(b)
+			Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+			waitsFor(b, p)
+		}
+		now = start.Add(time.Hour + 2*time.Minute)
+		reconcileBackup(b)
+		Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseFailed))
+		Expect(succeeded(b).Message).To(ContainSubstring("may be left on the database pods"))
+		Expect(getCluster().Status.ActiveRun).To(BeNil())
+	})
+
+	DescribeTable("lets a waiting change of the cluster go before the queued runs",
+		func(change func(), started func(v1alpha1.ArcadeDBClusterStatus) bool, reason string) {
+			startCluster("a")
+			first := createBackup("first", nil)
+			reconcileBackup(first)
+			queued := []string{createBackup("second", nil), createBackup("third", nil)}
+			change()
+			reconcileCluster()
+			Expect(started(getCluster().Status)).To(BeFalse())
+
+			complete(jobsOf(first)[0])
+			reconcileBackup(first)
+			for _, b := range queued {
+				reconcileBackup(b)
+				Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhasePending))
+				Expect(succeeded(b).Reason).To(Equal(reason))
+			}
+			Expect(getCluster().Status.ActiveRun).To(BeNil())
+			reconcileCluster()
+			Expect(started(getCluster().Status)).To(BeTrue())
+		},
+		Entry("an upgrade", func() { setRevision("rev-2") },
+			func(st v1alpha1.ArcadeDBClusterStatus) bool { return st.Upgrade != nil }, "WaitingForUpgrade"),
+		Entry("a scale-down", func() {
+			c := getCluster()
+			c.Spec.Replicas = 2
+			Expect(k8sClient.Update(bg, c)).To(Succeed())
+		}, func(st v1alpha1.ArcadeDBClusterStatus) bool { return st.ScaleDown != nil }, "WaitingForScaleDown"),
+	)
+
+	It("starts the next run when the change that waited is withdrawn", func() {
+		startCluster("a")
+		first := createBackup("first", nil)
+		reconcileBackup(first)
+		setRevision("rev-2")
+		reconcileCluster()
+		complete(jobsOf(first)[0])
+		reconcileBackup(first)
+		next := createBackup("next", nil)
+		reconcileBackup(next)
+		Expect(getBackup(next).Status.Phase).To(Equal(v1alpha1.PhasePending))
+		setRevision("rev-1")
+		reconcileCluster()
+		reconcileBackup(next)
+		Expect(getBackup(next).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+	})
+
+	It("keeps the results of a Job that ended before the cluster was deleted", func() {
+		startCluster(numbered(11)...)
+		b := createBackup("results", nil)
+		reconcileBackup(b)
+		complete(jobsOf(b)[0])
+		Expect(k8sClient.Delete(bg, getCluster())).To(Succeed())
+		reconcileBackup(b)
+		got := getBackup(b)
+		Expect(got.Status.Phase).To(Equal(v1alpha1.PhasePartiallyFailed))
+		Expect(succeeded(b).Reason).To(Equal("ClusterNotFound"))
+		for _, res := range got.Status.Databases[:10] {
+			Expect(res.Result).To(Equal(v1alpha1.ResultSucceeded), res.Name)
+		}
+		Expect(got.Status.Databases[10].Result).To(Equal(v1alpha1.ResultFailed))
+		Expect(jobsOf(b)).To(HaveLen(1))
+	})
+
+	It("gives the worker every member the cluster has or is about to have", func() {
+		startCluster("a")
+		membersFor := func(suffix string, replicas int32) map[string]string {
+			GinkgoHelper()
+			c := getCluster()
+			c.Spec.Replicas = replicas
+			Expect(k8sClient.Update(bg, c)).To(Succeed())
+			c.Status.Members = c.Status.Members[:1]
+			Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+			b := createBackup(suffix, nil)
+			reconcileBackup(b)
+			j := jobsOf(b)[0]
+			complete(j)
+			reconcileBackup(b)
+			return configOf(j).Members
+		}
+		Expect(membersFor("up", 5)).To(HaveLen(5), "a scale-up that did not reach the StatefulSet yet")
+		Expect(membersFor("down", 2)).To(Equal(map[string]string{member(0): member(0), member(1): member(1), member(2): member(2)}),
+			"a scale-down that did not start yet")
+	})
+
+	It("releases the claim of a finished run that has no finalizer any more", func() {
+		startCluster("a")
+		b := createBackup("done", nil)
+		reconcileBackup(b)
+		ref := getCluster().Status.ActiveRun
+		complete(jobsOf(b)[0])
+		reconcileBackup(b)
+		Expect(getBackup(b).Finalizers).To(BeEmpty())
+		c := getCluster()
+		c.Status.ActiveRun = ref
+		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+		reconcileBackup(b)
+		Expect(getCluster().Status.ActiveRun).NotTo(BeNil(), "the run does nothing any more")
+		reconcileCluster()
 		Expect(getCluster().Status.ActiveRun).To(BeNil())
 	})
 
