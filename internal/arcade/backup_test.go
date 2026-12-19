@@ -486,7 +486,9 @@ const (
 	forwardReadDeadline504 = `{"error":"The cluster leader at http://l:2480 did not answer the forwarded server command within 3600000 ms (arcadedb.ha.proxyLongCommandTimeout). The command was not executed on this node, but it may still be running on the leader: check there before retrying, or raise arcadedb.ha.proxyLongCommandTimeout if the operation is legitimately slower than that"}`
 	forwardConnect504      = `{"error":"Could not connect to the cluster leader at http://l:2480 within 2000 ms (arcadedb.ha.proxyConnectTimeout) to forward the server command. The command did not run: retry it, or check that the address resolved for the leader is reachable from this node"}`
 	forwardIOException500  = `{"error":"Internal error","requestId":"r-1","exception":"java.io.IOException"}`
-	forwardConnectRefused  = `{"error":"Internal error","requestId":"r-1","exception":"java.net.ConnectException"}`
+	forwardConnectRefused  = `{"error":"Internal error","requestId":"r-1","exception":"java.net.ConnectException","detail":"Connection refused"}`
+	forwardNoHeaderBytes   = `{"error":"Internal error","requestId":"r-1","exception":"java.net.ConnectException","detail":"HTTP/1.1 header parser received no bytes"}`
+	forwardSSL500          = `{"error":"Internal error","requestId":"r-1","exception":"javax.net.ssl.SSLException"}`
 	leaderError500         = `{"error":"Cannot execute command","requestId":"r-1","exception":"com.arcadedb.exception.CommandExecutionException"}`
 )
 
@@ -499,10 +501,13 @@ func TestForwardedCommandThatMayStillBeRunningIsAConnectionLost(t *testing.T) {
 		body string
 		lost bool
 	}{
-		"read deadline":  {504, forwardReadDeadline504, true},
-		"connect 504":    {504, forwardConnect504, false},
-		"IO failure":     {500, forwardIOException500, true},
-		"connect refuse": {500, forwardConnectRefused, false},
+		"read deadline": {504, forwardReadDeadline504, true},
+		"connect 504":   {504, forwardConnect504, false},
+		"IO failure":    {500, forwardIOException500, true},
+		// Older JDKs also report "accepted the request, closed before any header byte" as a ConnectException, so none is exempt.
+		"connect refuse": {500, forwardConnectRefused, true},
+		"no header":      {500, forwardNoHeaderBytes, true},
+		"ssl":            {500, forwardSSL500, true},
 		"leader 500":     {500, leaderError500, false},
 	} {
 		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, tc.code, []byte(tc.body)) })
@@ -514,7 +519,7 @@ func TestForwardedCommandThatMayStillBeRunningIsAConnectionLost(t *testing.T) {
 		if errors.Is(err, ErrConnectionLost) != tc.lost || err == nil {
 			t.Errorf("%s: restore err = %v, want lost=%v", name, err, tc.lost)
 		}
-		if tc.lost && !strings.Contains(err.Error(), "check there before retrying") && !strings.Contains(err.Error(), "java.io.IOException") {
+		if tc.lost && !strings.Contains(err.Error(), "check there before retrying") && !strings.Contains(err.Error(), "java") {
 			t.Errorf("%s: the message is lost: %v", name, err)
 		}
 	}
@@ -560,11 +565,11 @@ func TestTriggerBackupWithAnArchiveItCouldNotDescribe(t *testing.T) {
 
 func TestScrubCutsAtARuneBoundary(t *testing.T) {
 	c := NewDriversClient("root", "secret", nil).(*driversClient)
-	got := c.scrub(strings.Repeat("\u00e9", 400)) // 2 bytes each: 300 falls inside a character only on an odd cut
+	got := c.scrub("ab" + strings.Repeat("\U0001F600", 200)) // 4 bytes each: the cut at maxMessage is inside a character
 	if !utf8.ValidString(got) {
 		t.Errorf("invalid UTF-8: %q", got)
 	}
-	got = c.scrub("a" + strings.Repeat("\u00e9", 400)) // the cut at 300 is inside a character here
+	got = c.scrub("a" + strings.Repeat("\u00e9", 400)) // the cut at maxMessage is inside a character here
 	if !utf8.ValidString(got) {
 		t.Errorf("invalid UTF-8: %q", got)
 	}

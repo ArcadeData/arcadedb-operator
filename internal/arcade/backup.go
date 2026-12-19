@@ -126,8 +126,8 @@ func (d *driversClient) httpError(what string, code int, body []byte, secrets ..
 // forwardedError maps a non-2xx answer to a command that a follower forwards to the leader. Two answers of the follower
 // leave open whether the command runs on the leader (LeaderCommandForwarder, the same in 26.12.1 and 27.1.1): HTTP 504
 // when its deadline passed ("it may still be running on the leader"), and HTTP 500 carrying an I/O exception when the
-// forward broke. Both are ErrConnectionLost. The 504 for a leader it could not connect to says the command did not run,
-// and a refused connection is a ConnectException: those stay plain errors.
+// forward broke (I/O, network and TLS exceptions, ConnectException included). Both are ErrConnectionLost. Only the 504 for
+// a leader it could not connect to says the command did not run, and stays a plain error.
 func (d *driversClient) forwardedError(what string, code int, body []byte, secrets ...string) error {
 	var e struct {
 		Error     string `json:"error"`
@@ -139,8 +139,10 @@ func (d *driversClient) forwardedError(what string, code int, body []byte, secre
 	case http.StatusGatewayTimeout:
 		lost = !strings.Contains(e.Error, "The command did not run")
 	case http.StatusInternalServerError:
-		lost = e.Exception != "java.net.ConnectException" &&
-			(strings.HasPrefix(e.Exception, "java.io.") || strings.HasPrefix(e.Exception, "java.net.") || strings.HasPrefix(e.Exception, "java.nio."))
+		// No exemption for java.net.ConnectException: older JDKs report a leader that accepted the request and closed
+		// before any header byte as ConnectException "HTTP/1.1 header parser received no bytes".
+		lost = strings.HasPrefix(e.Exception, "java.io.") || strings.HasPrefix(e.Exception, "java.net.") ||
+			strings.HasPrefix(e.Exception, "java.nio.") || strings.HasPrefix(e.Exception, "javax.net.ssl.")
 	}
 	if !lost {
 		return d.httpError(what, code, body, secrets...)
