@@ -61,6 +61,7 @@
   resources:
   - arcadedbbackups
   - arcadedbclusters
+  - arcadedbrestores
   verbs:
   - get
   - list
@@ -72,6 +73,8 @@
   - arcadedbbackups/finalizers
   - arcadedbbackups/status
   - arcadedbclusters/finalizers
+  - arcadedbrestores/finalizers
+  - arcadedbrestores/status
   verbs:
   - update
 - apiGroups:

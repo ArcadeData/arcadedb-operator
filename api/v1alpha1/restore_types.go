@@ -25,7 +25,8 @@ import (
 type S3Source struct {
 	S3Destination `json:",inline"`
 
-	// path is the full prefix of the backup: <prefix>/<namespace>/<cluster>/<backup name>-<short uid>.
+	// path is the full prefix of the backup: <prefix>/<namespace>/<cluster>/<backup name>-<short uid>. It is
+	// used as it is: the prefix beside it is not put in front.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
 	// +required

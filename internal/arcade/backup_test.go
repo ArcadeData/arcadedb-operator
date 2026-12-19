@@ -490,6 +490,87 @@ func TestRestoreRefusedURLKeepsTheServersReason(t *testing.T) {
 	if !errors.Is(err, ErrUnauthorized) || !strings.Contains(err.Error(), "restoreImportAllowLocalUrls") || strings.Contains(err.Error(), "SECRET") {
 		t.Fatalf("err = %v", err)
 	}
+	if !errors.Is(err, ErrURLRefused) {
+		t.Fatalf("a refused URL cannot be told from a refused login: %v", err)
+	}
+}
+
+// In production mode the server conceals the detail, and still names the exception.
+func TestRestoreTellsARefusedURLFromARefusedLogin(t *testing.T) {
+	for body, refused := range map[string]bool{
+		`{"error":"Security error","exception":"com.arcadedb.server.ServerControlPlane$RestoreImportUrlNotAllowedException"}`: true,
+		`{"error":"Security error","exception":"com.arcadedb.server.security.ServerSecurityException"}`:                       false,
+	} {
+		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 403, []byte(body)) })
+		if err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil); errors.Is(err, ErrURLRefused) != refused {
+			t.Errorf("%s: err = %v", body, err)
+		}
+	}
+}
+
+// A redirect to a private address is refused when the server follows it, which is after the progress stream began.
+func TestRestoreTellsARefusedRedirect(t *testing.T) {
+	for exception, refused := range map[string]bool{"java.lang.SecurityException": true, "java.lang.IllegalStateException": false} {
+		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(`data: {"status":"error","message":"Internal error","exception":"` + exception + `"}` + "\n\n"))
+		})
+		if err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil); err == nil || errors.Is(err, ErrURLRefused) != refused {
+			t.Errorf("%s: err = %v", exception, err)
+		}
+	}
+}
+
+func TestRestoreOfAnExistingDatabase(t *testing.T) {
+	for body, exists := range map[string]bool{
+		`{"error":"Database 'd' already exists","exception":"com.arcadedb.server.BackupRefusedException"}`:                  true,
+		`{"error":"Cannot execute command","detail":"Database 'd' already exists"}`:                                         true,
+		`{"error":"Invalid backup archive: it cannot be read","exception":"com.arcadedb.server.BackupRefusedException"}`:    false,
+		`{"error":"Usage: restore database <name> <url>","exception":"com.arcadedb.server.BackupRefusedException"}`:         false,
+		`{"error":"Database 'other' already exists","exception":"com.arcadedb.server.BackupRefusedException","detail":"x"}`: false,
+	} {
+		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 400, []byte(body)) })
+		if err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil); err == nil || errors.Is(err, ErrDatabaseExists) != exists {
+			t.Errorf("%s: err = %v", body, err)
+		}
+	}
+}
+
+// The server can repeat the URL whole, cut, without its scheme, or one parameter alone.
+func TestRestoreNeverRepeatsAPartOfThePresignedQuery(t *testing.T) {
+	const query = "X-Amz-Credential=AKIDKEY%2F20261219%2Feu&X-Amz-Security-Token=T0KEN%2Bx&X-Amz-Signature=51GNATURE"
+	for _, message := range []string{
+		"refused http://h/x.zip?" + query,
+		"refused h/x.zip?" + query,
+		"refused http://h/x.zip?X-Amz-Credential=AKIDKEY%2F2026",
+		"refused X-Amz-Security-Token=T0KEN%2B and X-Amz-Signature=51GNAT",
+		"refused 51GNATURE, T0KEN+x, T0KEN%2Bx, AKIDKEY/20261219/eu",
+	} {
+		body, err := json.Marshal(map[string]string{"status": "error", "exception": "x.Y", "message": message, "error": message})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, h := range map[string]http.HandlerFunc{
+			"answer": func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 400, body) },
+			"event": func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: " + strings.Replace(string(body), `"error"`, `"progress"`, 1) + "\n\ndata: " + string(body) + "\n\n"))
+			},
+		} {
+			srv, c := newBackupServer(t, h)
+			var all string
+			err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip?"+query, func(s string) { all += s })
+			if err == nil || !strings.Contains(err.Error(), "refused") {
+				t.Fatalf("%s: err = %v", name, err)
+			}
+			all += err.Error()
+			for _, secret := range []string{"51GNAT", "T0KEN", "AKIDKEY"} {
+				if strings.Contains(all, secret) {
+					t.Errorf("%s of %q leaks %s: %s", name, message, secret, all)
+				}
+			}
+		}
+	}
 }
 
 const (

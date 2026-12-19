@@ -34,6 +34,7 @@ const MaxReport = 4096
 
 // Item is the outcome of one database.
 type Item struct {
+	// Name is the database, for a restore the name it is restored under: one archive can be restored twice.
 	Name string
 	// Result is v1alpha1.ResultSucceeded or v1alpha1.ResultFailed.
 	Result string
@@ -52,6 +53,9 @@ type Report struct {
 	Items []Item
 	// Total is the number of databases of the whole run, not only of this Job.
 	Total int
+	// Refused is why a Job of a whole restore worked on no database, and there are no items then: the names are in the
+	// bucket only, and the Job could not learn them or must not use them.
+	Refused string
 }
 
 // wireReport is the encoded form. An item is the array [name, "S" or "F", size, sha256, leftOnNode, message], without
@@ -61,6 +65,8 @@ type wireReport struct {
 	Total int      `json:"t"`
 	Pods  []string `json:"p,omitempty"`
 	Items [][]any  `json:"i"`
+	// Refused is shortened like a message.
+	Refused string `json:"r,omitempty"`
 	// Error replaces the items when they do not fit.
 	Error string `json:"e,omitempty"`
 }
@@ -74,7 +80,7 @@ var wireResults = map[string]string{v1alpha1.ResultSucceeded: "S", v1alpha1.Resu
 // When the rest does not fit even without messages, the result is an error that DecodeReport returns: the reader must
 // not take a shortened list for the whole one.
 func (r Report) Encode() []byte {
-	longest := 0
+	longest := len(r.Refused)
 	for _, it := range r.Items {
 		longest = max(longest, len(it.Message))
 	}
@@ -101,7 +107,7 @@ func (r Report) Encode() []byte {
 
 // encode returns the report with every message cut to maxMessage bytes.
 func (r Report) encode(maxMessage int) []byte {
-	w := wireReport{Total: r.Total, Items: make([][]any, 0, len(r.Items))}
+	w := wireReport{Total: r.Total, Items: make([][]any, 0, len(r.Items)), Refused: shorten(r.Refused, maxMessage)}
 	for _, it := range r.Items {
 		fields := []any{it.Name, wireResults[it.Result], it.Size, it.SHA256, w.positions(it.LeftOnNode), shorten(it.Message, maxMessage)}
 		for len(fields) > 2 && (fields[len(fields)-1] == "" || fields[len(fields)-1] == int64(0)) {
@@ -173,15 +179,16 @@ func shorten(s string, limit int) string {
 	return s[:cut] + dots
 }
 
-// DecodeReport reads what Encode wrote. Anything else is an error: an empty message, a cut one, a report without items,
-// or an item without a known result. After an error every database of the Job counts as failed, with the error as the
+// DecodeReport reads what Encode wrote. Anything else is an error: an empty message, a cut one, a report with neither
+// items nor a refusal, or with both, or an item without a known result. After an error every database of the Job counts as failed, with the error as the
 // reason. The reader still compares the names with the databases it gave to the Job.
 func DecodeReport(b []byte) (Report, error) {
 	var w struct {
-		Total int                 `json:"t"`
-		Pods  []string            `json:"p"`
-		Items [][]json.RawMessage `json:"i"`
-		Error string              `json:"e"`
+		Total   int                 `json:"t"`
+		Pods    []string            `json:"p"`
+		Items   [][]json.RawMessage `json:"i"`
+		Refused string              `json:"r"`
+		Error   string              `json:"e"`
 	}
 	if err := json.Unmarshal(b, &w); err != nil {
 		return Report{}, fmt.Errorf("not a worker report: %w", err)
@@ -189,7 +196,12 @@ func DecodeReport(b []byte) (Report, error) {
 	if w.Error != "" {
 		return Report{}, errors.New("the worker could not report: " + w.Error)
 	}
-	if len(w.Items) == 0 {
+	switch {
+	case w.Refused != "" && len(w.Items) > 0:
+		return Report{}, errors.New("the worker report has results and says there are none")
+	case w.Refused != "":
+		return Report{Total: w.Total, Refused: w.Refused}, nil
+	case len(w.Items) == 0:
 		return Report{}, errors.New("the worker report has no results")
 	}
 	rep := Report{Total: w.Total, Items: make([]Item, len(w.Items))}

@@ -256,7 +256,7 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbcluster")
 		os.Exit(1)
 	}
-	if err := (&controller.ArcadeDBBackupReconciler{RunReconciler: controller.RunReconciler{
+	runs := controller.RunReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
@@ -267,8 +267,13 @@ func main() {
 		Endpoint:    resources.PodEndpoint,
 		Now:         time.Now,
 		WorkerImage: image,
-	}}).SetupWithManager(mgr); err != nil {
+	}
+	if err := (&controller.ArcadeDBBackupReconciler{RunReconciler: runs}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbbackup")
+		os.Exit(1)
+	}
+	if err := (&controller.ArcadeDBRestoreReconciler{RunReconciler: runs}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbrestore")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

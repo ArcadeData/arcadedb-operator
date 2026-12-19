@@ -11,7 +11,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbbackups, arcadedbclusters]
+            resources: [arcadedbbackups, arcadedbclusters, arcadedbrestores]
             verbs: [get, list, patch, watch]
       # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
       # OwnerReferencesPermissionEnforcement admission plugin checks against it.
@@ -19,7 +19,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbclusters/finalizers]
+            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbclusters/finalizers, arcadedbrestores/finalizers, arcadedbrestores/status]
             verbs: [update]
       - contains:
           path: rules
@@ -39,7 +39,7 @@ tests:
             apiGroups: [""]
             resources: [secrets]
             verbs: [get]
-      # Backups: Jobs and their ConfigMaps.
+      # Backups and restores: Jobs and their ConfigMaps.
       - contains:
           path: rules
           content:
@@ -61,7 +61,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbbackups, arcadedbclusters]
+            resources: [arcadedbbackups, arcadedbclusters, arcadedbrestores]
             verbs: [get, list, patch, watch]
       # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
       # OwnerReferencesPermissionEnforcement admission plugin checks against it.
@@ -69,7 +69,7 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbclusters/finalizers]
+            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbclusters/finalizers, arcadedbrestores/finalizers, arcadedbrestores/status]
             verbs: [update]
       - contains:
           path: rules
@@ -89,7 +89,7 @@ tests:
             apiGroups: [""]
             resources: [secrets]
             verbs: [get]
-      # Backups: Jobs and their ConfigMaps.
+      # Backups and restores: Jobs and their ConfigMaps.
       - contains:
           path: rules
           content:

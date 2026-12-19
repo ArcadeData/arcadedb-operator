@@ -17,6 +17,7 @@ limitations under the License.
 package objectstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -142,7 +143,7 @@ func (f *Fake) GetJSON(_ context.Context, key string, v any) error {
 	if !ok {
 		return fmt.Errorf("objectstore: get object: %w", ErrNotFound)
 	}
-	return json.Unmarshal(b, v)
+	return readJSON(bytes.NewReader(b), v)
 }
 
 // Stat implements Store.

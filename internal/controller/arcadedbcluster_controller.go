@@ -219,15 +219,24 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 // another uid is another run. The status write at the end of the reconcile stores it.
 func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
 	ref := c.Status.ActiveRun
-	if ref == nil || ref.Kind != kindBackup {
+	if ref == nil {
 		return nil
 	}
-	b := &v1alpha1.ArcadeDBBackup{}
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, b)
+	var run Run
+	switch ref.Kind {
+	case kindBackup:
+		run = backupRun{&v1alpha1.ArcadeDBBackup{}}
+	case kindRestore:
+		run = restoreRun{r: &v1alpha1.ArcadeDBRestore{}}
+	default:
+		return nil
+	}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, run.Object())
 	if client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("get %s: %w", describeRun(ref), err)
 	}
-	if err == nil && b.UID == ref.UID && (!runFinished(b.Status.Phase) || controllerutil.ContainsFinalizer(b, runFinalizer)) {
+	if err == nil && run.Object().GetUID() == ref.UID &&
+		(!runFinished(run.RunStatus().Phase) || controllerutil.ContainsFinalizer(run.Object(), runFinalizer)) {
 		return nil
 	}
 	logf.FromContext(ctx).Info("Releasing the claim of a run that is gone or finished", "kind", ref.Kind, "name", ref.Name, "uid", ref.UID)

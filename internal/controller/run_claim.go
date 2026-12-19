@@ -40,17 +40,34 @@ func nextRun(pending []Run) Run {
 	})
 }
 
-// pendingRuns returns the runs of the cluster that did not start yet, also those no reconcile has seen.
+// pendingRuns returns the runs of the cluster that did not start yet, also those no reconcile has seen. A restore whose
+// backup is not finished is not among them: it may wait for hours, and even for one of the runs it would hold back.
 func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBCluster) ([]Run, error) {
-	list := &v1alpha1.ArcadeDBBackupList{}
-	if err := r.APIReader.List(ctx, list, client.InNamespace(c.Namespace)); err != nil {
+	backups := &v1alpha1.ArcadeDBBackupList{}
+	if err := r.APIReader.List(ctx, backups, client.InNamespace(c.Namespace)); err != nil {
 		return nil, fmt.Errorf("list backups: %w", err)
 	}
+	restores := &v1alpha1.ArcadeDBRestoreList{}
+	if err := r.APIReader.List(ctx, restores, client.InNamespace(c.Namespace)); err != nil {
+		return nil, fmt.Errorf("list restores: %w", err)
+	}
 	var runs []Run
-	for i := range list.Items {
-		b := &list.Items[i]
-		if b.Spec.ClusterRef == c.Name && b.DeletionTimestamp.IsZero() && (b.Status.Phase == "" || b.Status.Phase == v1alpha1.PhasePending) {
-			runs = append(runs, backupRun{b})
+	add := func(run Run) {
+		phase := run.RunStatus().Phase
+		if run.ClusterName() == c.Name && run.Object().GetDeletionTimestamp().IsZero() && (phase == "" || phase == v1alpha1.PhasePending) {
+			runs = append(runs, run)
+		}
+	}
+	finished := map[string]bool{}
+	for i := range backups.Items {
+		b := &backups.Items[i]
+		finished[b.Name] = runFinished(b.Status.Phase)
+		add(backupRun{b})
+	}
+	for i := range restores.Items {
+		rs := &restores.Items[i]
+		if ref := rs.Spec.Source.BackupRef; ref == "" || finished[ref] {
+			add(restoreRun{r: rs})
 		}
 	}
 	return runs, nil

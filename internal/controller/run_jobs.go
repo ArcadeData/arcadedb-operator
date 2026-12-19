@@ -39,13 +39,30 @@ import (
 )
 
 func jobMessage(st *v1alpha1.RunStatus, name string, index int) string {
+	total := int(st.ExpectedDatabases)
+	if total == 0 {
+		return fmt.Sprintf("Job %s reads which databases the backup has, and works on the first %d", name, worker.MaxDatabases)
+	}
 	first := index * worker.MaxDatabases
-	return fmt.Sprintf("Job %s works on databases %d to %d of %d", name, first+1, min(first+worker.MaxDatabases, len(st.Databases)), len(st.Databases))
+	return fmt.Sprintf("Job %s works on databases %d to %d of %d", name, first+1, min(first+worker.MaxDatabases, total), total)
 }
 
-// nextJob is the index of the first Job that has a database without a result, -1 when all have one.
-func nextJob(dbs []v1alpha1.DatabaseResult) int {
-	i := slices.IndexFunc(dbs, func(d v1alpha1.DatabaseResult) bool { return d.Result == "" })
+// resultName is the name a result stands for: a restore can restore one archive twice, under different names.
+func resultName(d v1alpha1.DatabaseResult) string {
+	if d.TargetName != "" {
+		return d.TargetName
+	}
+	return d.Name
+}
+
+// nextJob is the index of the first Job that has a database without a result, -1 when there is none. The restore of a
+// whole backup only has entries with a result: its next Job is the one after them, until all expected ones are there or
+// the run was given up.
+func nextJob(st *v1alpha1.RunStatus, whole bool) int {
+	i := slices.IndexFunc(st.Databases, func(d v1alpha1.DatabaseResult) bool { return d.Result == "" })
+	if i < 0 && whole && stoppedFor(st) == nil && (st.ExpectedDatabases == 0 || len(st.Databases) < int(st.ExpectedDatabases)) {
+		i = len(st.Databases)
+	}
 	if i < 0 {
 		return -1
 	}
@@ -84,6 +101,12 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 	cfg.Databases = make([]string, len(st.Databases))
 	for i, d := range st.Databases {
 		cfg.Databases[i] = d.Name
+		if cfg.Mode == worker.ModeRestore && !cfg.Whole {
+			cfg.Targets = append(cfg.Targets, resultName(d))
+		}
+	}
+	if cfg.Whole {
+		cfg.Total = int(st.ExpectedDatabases)
 	}
 	job, cm := resources.WorkerJob(resources.RunInfo{
 		Owner: run.Object(), Kind: run.Kind(), PasswordSecret: c.Spec.CredentialsSecret,
@@ -254,6 +277,57 @@ func joinNonEmpty(parts ...string) string {
 	return strings.Join(parts, ": ")
 }
 
+// record takes what a Job left into the status, and returns why the run must stop there, if it must. A run whose worker
+// failed at the deadline has timed out, whatever else the worker says.
+func (r *RunReconciler) record(run Run, index int, name string, end jobEnd) *runError {
+	late := !end.at.Before(deadlineOf(run))
+	if run.WorkerConfig().Whole {
+		if stop := addReported(run, end); stop != nil {
+			if late {
+				return &runError{reasonTimedOut, timedOut(run) + ": " + stop.message}
+			}
+			return stop
+		}
+	}
+	if failed := r.collect(run, index, name, end); failed && late {
+		setSucceeded(run, metav1.ConditionUnknown, reasonTimedOut, timedOut(run))
+	}
+	return nil
+}
+
+// addReported adds the databases that a Job of a whole restore says it worked on to the status, without their results,
+// and records how many there are in all, which the first Job finds out. It returns why the run cannot go on when the
+// report does not say that beyond doubt, and changes nothing then: no name and no number is guessed.
+func addReported(run Run, end jobEnd) *runError {
+	st, rep := run.RunStatus(), end.report
+	first, expected := len(st.Databases), int(st.ExpectedDatabases)
+	switch {
+	case end.err != nil:
+		return &runError{reasonNoReport, end.err.Error() + run.MayBeLeft()}
+	case rep.Refused != "":
+		return &runError{reasonRefused, rep.Refused}
+	case expected != 0 && rep.Total != expected:
+		return &runError{reasonNoReport, fmt.Sprintf("the worker reported %d databases in all, the first one %d", rep.Total, expected)}
+	case len(rep.Items) != min(rep.Total-first, worker.MaxDatabases):
+		return &runError{reasonNoReport, fmt.Sprintf("the worker reported %d results for %d databases", len(rep.Items), rep.Total)}
+	}
+	seen := make(map[string]bool, first+len(rep.Items))
+	for _, d := range st.Databases {
+		seen[d.Name] = true
+	}
+	for _, it := range rep.Items {
+		if seen[it.Name] {
+			return &runError{reasonNoReport, fmt.Sprintf("the workers reported database %q twice", it.Name)}
+		}
+		seen[it.Name] = true
+	}
+	for _, it := range rep.Items {
+		st.Databases = append(st.Databases, v1alpha1.DatabaseResult{Name: it.Name, TargetName: it.Name})
+	}
+	st.ExpectedDatabases = int32(rep.Total)
+	return nil
+}
+
 // collect records the results of a Job. A database counts only with exactly one result under its own name; every other
 // one assigned to the Job has failed. It reports whether any did.
 func (r *RunReconciler) collect(run Run, index int, name string, end jobEnd) (failed bool) {
@@ -266,10 +340,10 @@ func (r *RunReconciler) collect(run Run, index int, name string, end jobEnd) (fa
 	dbs := jobDatabases(st, index)
 	for i := range dbs {
 		d := &dbs[i]
-		switch found := items[d.Name]; {
+		switch found := items[resultName(*d)]; {
 		case d.Result != "":
 		case end.err != nil:
-			d.Result, d.Message = v1alpha1.ResultFailed, end.err.Error()+mayBeLeft
+			d.Result, d.Message = v1alpha1.ResultFailed, end.err.Error()+run.MayBeLeft()
 		case len(found) != 1:
 			d.Result = v1alpha1.ResultFailed
 			d.Message = fmt.Sprintf("Job %s reported no result for this database", name)
@@ -357,9 +431,9 @@ func (r *RunReconciler) stopJobs(ctx context.Context, run Run) (waiting, abandon
 	case live == nil && stopping == "":
 		return "", "", nil
 	case tooLate && live != nil:
-		return "", podOnNode(live) + " did not report its end in time" + mayBeLeft, nil
+		return "", podOnNode(live) + " did not report its end in time" + run.MayBeLeft(), nil
 	case tooLate:
-		return "", "Job " + stopping + " was not removed in time" + mayBeLeft, nil
+		return "", "Job " + stopping + " was not removed in time" + run.MayBeLeft(), nil
 	case live != nil:
 		return podOnNode(live) + " to stop and clean up" + forceDelete, "", nil
 	}

@@ -85,6 +85,13 @@ var ErrArchiveNotDescribed = errors.New("arcadedb: the archive was written but c
 // must say. From TriggerBackup: an archive was written, and nothing says under which name. Find it with ListArchives.
 var ErrUnreadableAnswer = errors.New("arcadedb: the command succeeded but its answer cannot be read")
 
+// ErrDatabaseExists means Restore was refused because the server has a database of that name.
+var ErrDatabaseExists = errors.New("arcadedb: the database exists already")
+
+// ErrURLRefused means Restore was refused because the server does not fetch from the address of the archive: a private,
+// loopback or link-local one, or one it cannot resolve.
+var ErrURLRefused = errors.New("arcadedb: the server does not fetch from this address")
+
 // Archive is one backup archive on a database node.
 type Archive struct {
 	FileName string
@@ -130,7 +137,9 @@ type BackupClient interface {
 	DeleteArchive(ctx context.Context, endpoint, db, file string) error
 	// Restore creates the database from the archive at url and reads the server's progress stream to its end; it
 	// returns nil only after the success message. A follower forwards the command to the leader. The server refuses a
-	// name that exists. progress gets each line with any URL reduced to scheme, host and path.
+	// name that exists (ErrDatabaseExists), an address it does not fetch from (ErrURLRefused), and any restore while an
+	// operation on the same name is running (ErrInProgress): none of the three changes anything. progress gets each line
+	// with any URL reduced to scheme, host and path; no error and no line has a secret part of the URL.
 	Restore(ctx context.Context, endpoint, db, url string, progress func(string)) error
 }
 

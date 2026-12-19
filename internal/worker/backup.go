@@ -38,6 +38,8 @@ import (
 // answer was lost, except when the server refused it because an operation was running.
 const attempts = 2
 
+const notBackedUp = "not backed up"
+
 // Manifest is run.json, written before anything is triggered. A backup is complete when every database in it has an
 // ArchiveInfo.
 type Manifest struct {
@@ -80,7 +82,7 @@ func RunBackup(ctx context.Context, cfg Config, deps Deps) Report {
 	}
 	if err := r.prepare(ctx); err != nil {
 		r.log.Error(err, "Nothing was backed up")
-		return cfg.failAll(failure(ctx, err))
+		return cfg.failAll(failure(ctx, notBackedUp, err))
 	}
 	rep := Report{Total: len(cfg.Databases)}
 	for _, name := range cfg.selected() {
@@ -123,18 +125,6 @@ func (r *backupRun) checkVersion(ctx context.Context, pod string) error {
 	return nil
 }
 
-// failure is the message for err. After the end of ctx every call fails with some form of "context canceled", and the
-// reason for that end says more.
-func failure(ctx context.Context, err error) string {
-	switch {
-	case ctx.Err() == nil:
-		return err.Error()
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return "not backed up: the run reached its time limit"
-	}
-	return "not backed up: the worker was told to stop (the run was deleted or reached its time limit)"
-}
-
 // databaseRun is the backup of one database.
 type databaseRun struct {
 	*backupRun
@@ -169,7 +159,7 @@ func (r *backupRun) backup(ctx context.Context, name string) Item {
 	}
 	if err != nil {
 		d.item.Result = v1alpha1.ResultFailed
-		d.notes = append([]string{failure(ctx, err)}, d.notes...)
+		d.notes = append([]string{failure(ctx, notBackedUp, err)}, d.notes...)
 	}
 	d.item.LeftOnNode = strings.Join(d.left, ",")
 	d.item.Message = strings.Join(d.notes, "; ")

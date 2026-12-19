@@ -42,6 +42,8 @@ var (
 	// urlPattern finds a URL inside a message. The server repeats the restore URL, which is presigned, in its progress
 	// lines and in its errors.
 	urlPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>]+`)
+	// signedParameter finds a parameter of a presigned URL outside one, also when its value was cut.
+	signedParameter = regexp.MustCompile(`(?i)(X-Amz-[a-z-]+=)[^\s&'"<>]+`)
 )
 
 const (
@@ -66,6 +68,7 @@ func (d *driversClient) scrub(s string, secrets ...string) string {
 			s = strings.ReplaceAll(s, secret, "<redacted>")
 		}
 	}
+	s = signedParameter.ReplaceAllString(s, "$1<redacted>")
 	if len(d.password) >= 4 {
 		s = strings.ReplaceAll(s, d.password, "<redacted>")
 	}
@@ -398,6 +401,38 @@ func (d *driversClient) DeleteArchive(ctx context.Context, endpoint, db, file st
 	return d.httpError(what, resp.StatusCode, body)
 }
 
+// urlSecrets returns what a text must not repeat of a presigned URL, the longest first: its query, and the values that
+// sign it, escaped and not.
+func urlSecrets(restoreURL string) []string {
+	u, err := url.Parse(restoreURL)
+	if err != nil {
+		return nil
+	}
+	secrets := []string{u.RawQuery}
+	for _, name := range []string{"X-Amz-Security-Token", "X-Amz-Credential", "X-Amz-Signature"} {
+		if v := u.Query().Get(name); v != "" {
+			secrets = append(secrets, url.QueryEscape(v), v)
+		}
+	}
+	return secrets
+}
+
+// restoreError maps a non-2xx answer to a restore. The server names the exception also when it conceals the detail.
+func (d *driversClient) restoreError(what, db string, code int, body []byte, secrets []string) error {
+	err := d.forwardedError(what, code, body, secrets...)
+	var e struct {
+		Exception string `json:"exception"`
+	}
+	_ = json.Unmarshal(body, &e)
+	switch {
+	case code == http.StatusForbidden && strings.HasSuffix(e.Exception, "RestoreImportUrlNotAllowedException"):
+		return fmt.Errorf("%w: %w", ErrURLRefused, err)
+	case code == http.StatusBadRequest && strings.Contains(serverMessage(body), "Database '"+db+"' already exists"):
+		return fmt.Errorf("%w: %w", ErrDatabaseExists, err)
+	}
+	return err
+}
+
 // Restore runs the command on the node asked, which forwards it to the leader, and follows its event stream.
 func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL string, progress func(string)) error {
 	what := "restore database " + db
@@ -410,10 +445,7 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 	if restoreURL == "" || strings.ContainsFunc(restoreURL, unicode.IsSpace) {
 		return fmt.Errorf("%s: the archive URL is empty or has white space", what)
 	}
-	var query string
-	if u, err := url.Parse(restoreURL); err == nil {
-		query = u.RawQuery
-	}
+	secrets := urlSecrets(restoreURL)
 	resp, err := d.postCommand(ctx, d.longClient, endpoint, what, "restore database "+db+" "+restoreURL, "text/event-stream")
 	if err != nil {
 		return err
@@ -421,7 +453,7 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return d.forwardedError(what, resp.StatusCode, body, query)
+		return d.restoreError(what, db, resp.StatusCode, body, secrets)
 	}
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		return fmt.Errorf("%s: HTTP %d: the answer is not a progress stream", what, resp.StatusCode)
@@ -445,7 +477,7 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 		switch event.Status {
 		case "progress":
 			if progress != nil {
-				progress(d.scrub(event.Message, query))
+				progress(d.scrub(event.Message, secrets...))
 			}
 		case "completed":
 			return nil
@@ -453,9 +485,14 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 			if event.Exception == "" {
 				// The leader's own error events always name an exception. One without is the follower's: its relay
 				// broke or its deadline passed, and the restore may still be running on the leader.
-				return fmt.Errorf("%s: %w: %s", what, ErrConnectionLost, d.scrub(event.Message, query))
+				return fmt.Errorf("%s: %w: %s", what, ErrConnectionLost, d.scrub(event.Message, secrets...))
 			}
-			return fmt.Errorf("%s: %s", what, d.scrub(event.Message, query))
+			err := fmt.Errorf("%s: %s", what, d.scrub(event.Message, secrets...))
+			if event.Exception == "java.lang.SecurityException" {
+				// The server followed a redirect to an address it does not fetch from.
+				return fmt.Errorf("%w: %w", ErrURLRefused, err)
+			}
+			return err
 		}
 	}
 	if err := lines.Err(); err != nil {

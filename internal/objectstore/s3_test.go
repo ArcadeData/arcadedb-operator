@@ -580,6 +580,20 @@ func TestJSONStatAndNotFound(t *testing.T) {
 	g.Expect(errors.Is(err, ErrNotFound)).To(BeTrue(), "got %v", err)
 }
 
+// What is in the bucket is not trusted: a document of any size must not fill the memory of the worker.
+func TestGetJSONRefusesALargeObject(t *testing.T) {
+	g := NewWithT(t)
+	f := newFakeS3()
+	ctx := context.Background()
+	for name, store := range map[string]Store{"s3": newStore(t, f.start(t).URL, 0), "fake": NewFake()} {
+		var got string
+		g.Expect(store.PutJSON(ctx, "k/fits.json", strings.Repeat("x", MaxJSON-2))).To(Succeed())
+		g.Expect(store.GetJSON(ctx, "k/fits.json", &got)).To(Succeed(), name)
+		g.Expect(store.PutJSON(ctx, "k/large.json", strings.Repeat("x", MaxJSON-1))).To(Succeed())
+		g.Expect(store.GetJSON(ctx, "k/large.json", &got)).To(MatchError(ContainSubstring("larger than")), name)
+	}
+}
+
 func TestSpecialDatabaseNamesSurviveKeyListAndPresign(t *testing.T) {
 	g := NewWithT(t)
 	f := newFakeS3()

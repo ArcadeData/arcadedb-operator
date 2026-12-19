@@ -46,6 +46,8 @@ const (
 	db2 = "db-2"
 	// db0and1 is how LeftOnNode names two pods.
 	db0and1 = "db-0,db-1"
+	// oldServer can restore and cannot back up to S3.
+	oldServer = "26.12.1"
 )
 
 var errBoom = errors.New("boom")
@@ -58,6 +60,14 @@ type recordingStore struct {
 	failJSON map[string][]error
 	// onCall runs after a call was recorded.
 	onCall func(call string)
+	// ttl is the validity of the last presigned URL.
+	ttl time.Duration
+}
+
+func (s *recordingStore) PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	s.record("presign:" + strings.TrimPrefix(key, runKey))
+	s.ttl = ttl
+	return s.Fake.PresignGet(ctx, key, ttl)
 }
 
 func (s *recordingStore) record(call string) {
@@ -177,7 +187,11 @@ func (e *env) list(archives ...arcade.Archive) {
 
 func (e *env) run(ctx context.Context) Report {
 	e.t.Helper()
-	return RunBackup(ctx, e.cfg, Deps{
+	return RunBackup(ctx, e.cfg, e.deps())
+}
+
+func (e *env) deps() Deps {
+	return Deps{
 		Client: e.backup, Store: e.store, Log: logr.Discard(),
 		Now: e.now,
 		Wait: func(ctx context.Context, d time.Duration) error {
@@ -191,7 +205,7 @@ func (e *env) run(ctx context.Context) Report {
 			}
 			return ctx.Err()
 		},
-	})
+	}
 }
 
 // calls returns the recorded calls that start with one of the prefixes, every call without one.
@@ -310,14 +324,14 @@ func TestTooOldServerTriggersNothing(t *testing.T) {
 	for _, offset := range []int{0, 1} {
 		e := newEnv(t, "orders", "users", "carts")
 		e.cfg.Offset = offset
-		e.client.Versions[db0] = "26.12.1"
+		e.client.Versions[db0] = oldServer
 		rep := e.run(context.Background())
 		e.wantCalls(e.calls(), "version:db-0")
 		if len(rep.Items) != 3-offset {
 			t.Fatalf("report %+v", rep)
 		}
 		for _, it := range rep.Items {
-			if it.Result != v1alpha1.ResultFailed || !strings.Contains(it.Message, "26.12.1") || !strings.Contains(it.Message, "27.1.1") {
+			if it.Result != v1alpha1.ResultFailed || !strings.Contains(it.Message, oldServer) || !strings.Contains(it.Message, "27.1.1") {
 				t.Fatalf("item %+v", it)
 			}
 		}
@@ -327,7 +341,7 @@ func TestTooOldServerTriggersNothing(t *testing.T) {
 // The version is a property of a node: a new leader is asked again before it gets a trigger.
 func TestNewLeaderIsCheckedBeforeItsFirstTrigger(t *testing.T) {
 	e := newEnv(t, "orders", "users")
-	e.client.Versions[db1] = "26.12.1"
+	e.client.Versions[db1] = oldServer
 	a := e.archive("orders", "1", db0)
 	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Archive: a, Effect: func() { e.lead(db1) }})
 	rep := e.run(context.Background())

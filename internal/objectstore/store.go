@@ -20,7 +20,9 @@ package objectstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -28,6 +30,22 @@ import (
 
 // ErrNotFound is returned (wrapped) by GetJSON and Stat when the object does not exist.
 var ErrNotFound = errors.New("object not found")
+
+// MaxJSON is the size in bytes of the largest document GetJSON reads. A
+// manifest of thousands of databases is smaller.
+const MaxJSON = 1 << 20
+
+// readJSON decodes the document r holds into v, up to MaxJSON.
+func readJSON(r io.Reader, v any) error {
+	b, err := io.ReadAll(io.LimitReader(r, MaxJSON+1))
+	if err != nil {
+		return err
+	}
+	if len(b) > MaxJSON {
+		return fmt.Errorf("the document is larger than %d bytes", MaxJSON)
+	}
+	return json.Unmarshal(b, v)
+}
 
 // Store is the object store a backup or restore run talks to.
 type Store interface {
@@ -46,7 +64,9 @@ type Store interface {
 	PutStream(ctx context.Context, key string, r io.Reader, size int64, verify func() error) error
 	// PutJSON stores v, JSON encoded, under key.
 	PutJSON(ctx context.Context, key string, v any) error
-	// GetJSON reads the object under key into v. A missing object returns ErrNotFound.
+	// GetJSON reads the object under key into v. A missing object returns
+	// ErrNotFound. One larger than MaxJSON is an error, and is not read to its end:
+	// anybody who can write to the bucket could have put it there.
 	GetJSON(ctx context.Context, key string, v any) error
 	// Stat returns the size of the object under key. A missing object returns ErrNotFound.
 	Stat(ctx context.Context, key string) (int64, error)

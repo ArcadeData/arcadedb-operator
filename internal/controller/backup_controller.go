@@ -99,7 +99,7 @@ func (r backupRun) Destination(c *v1alpha1.ArcadeDBCluster) (*v1alpha1.S3Destina
 
 // Databases checks the version of the server and returns the explicit list, or every database of the server. A cluster
 // without any gets an error: a backup that stored nothing must not read as a success.
-func (r backupRun) Databases(ctx context.Context, cl arcade.BackupClient, endpoint string) ([]string, error) {
+func (r backupRun) Databases(ctx context.Context, cl arcade.BackupClient, endpoint string) ([]v1alpha1.DatabaseResult, error) {
 	version, err := cl.ServerVersion(ctx, endpoint)
 	if err != nil {
 		return nil, err
@@ -110,14 +110,25 @@ func (r backupRun) Databases(ctx context.Context, cl arcade.BackupClient, endpoi
 		}
 		return nil, &runError{reasonServerVersionUnknown, err.Error()}
 	}
-	if len(r.b.Spec.Databases) > 0 {
-		return r.b.Spec.Databases, nil
+	names := r.b.Spec.Databases
+	if len(names) == 0 {
+		if names, err = cl.ListDatabases(ctx, endpoint); err != nil {
+			return nil, err
+		}
+		if len(names) == 0 {
+			return nil, &runError{reasonNoDatabases, "the cluster has no databases: there is nothing to back up"}
+		}
 	}
-	dbs, err := cl.ListDatabases(ctx, endpoint)
-	if err == nil && len(dbs) == 0 {
-		err = &runError{reasonNoDatabases, "the cluster has no databases: there is nothing to back up"}
+	dbs := make([]v1alpha1.DatabaseResult, len(names))
+	for i, name := range names {
+		dbs[i].Name = name
 	}
-	return dbs, err
+	return dbs, nil
+}
+
+// MayBeLeft names the archive the worker did not delete from the database pod.
+func (r backupRun) MayBeLeft() string {
+	return "; an archive of this run may be left on the database pods"
 }
 
 // WorkerConfig is what the Jobs of this backup share.

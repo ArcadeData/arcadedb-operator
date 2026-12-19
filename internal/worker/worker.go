@@ -44,8 +44,9 @@ const (
 	// MaxDatabases is the most databases one Job handles, so that their results fit into MaxReport.
 	MaxDatabases = 10
 
-	// ModeBackup is the Config.Mode of a backup.
-	ModeBackup = "backup"
+	// ModeBackup and ModeRestore are the values of Config.Mode.
+	ModeBackup  = "backup"
+	ModeRestore = "restore"
 
 	// pollInterval is the pause before the worker looks again at a cluster without a leader or at a running operation.
 	pollInterval = 5 * time.Second
@@ -57,7 +58,8 @@ const (
 	cleanupTimeout = 15 * time.Second
 )
 
-// Location is where a run lives in the bucket. Run is "<backup name>-<first 8 of the uid>".
+// Location is where a backup lives in the bucket. Run is "<backup name>-<first 8 of the uid>". A restore knows only the
+// whole key prefix: it is the Prefix, and the rest is empty.
 type Location struct {
 	Prefix    string `json:"prefix,omitempty"`
 	Namespace string `json:"namespace"`
@@ -83,14 +85,20 @@ type Config struct {
 	// PasswordFile is the path of the file with the password, used byte for byte.
 	PasswordFile string             `json:"passwordFile"`
 	S3           objectstore.Config `json:"s3"`
-	// BackupName is the name of the ArcadeDBBackup.
-	BackupName string   `json:"backupName"`
+	// BackupName is the name of the ArcadeDBBackup; a restore has none.
+	BackupName string   `json:"backupName,omitempty"`
 	Location   Location `json:"location"`
-	// Databases is every database of the run. This Job handles Limit of them, starting at Offset; the one with offset 0
-	// writes run.json.
+	// Databases is every database of the run, as it is called in the backup. This Job handles Limit of them, starting at
+	// Offset; the one with offset 0 writes run.json.
 	Databases []string `json:"databases"`
 	Offset    int      `json:"offset"`
 	Limit     int      `json:"limit"`
+	// Targets is, for each of Databases, the name it is restored under.
+	Targets []string `json:"targets,omitempty"`
+	// Whole restores every database in run.json, in its order. Databases is then what the Jobs before this one worked on,
+	// and Total the number of databases the first one found: a run.json that does not agree is refused.
+	Whole bool `json:"whole,omitempty"`
+	Total int  `json:"total,omitempty"`
 	// Deadline is when the run stops itself, cleans up and reports; zero means never. The activeDeadlineSeconds of the
 	// Job must end later: Kubernetes then removes the pod, and the report can be lost with it.
 	Deadline time.Time `json:"deadline,omitzero"`
@@ -121,30 +129,49 @@ func LoadConfig(path string) (Config, error) {
 }
 
 func (c Config) validate() error {
+	restore := c.Mode == ModeRestore
 	switch {
-	case c.Mode != ModeBackup:
+	case !restore && c.Mode != ModeBackup:
 		return fmt.Errorf("unknown mode %q", c.Mode)
 	case len(c.Members) == 0:
 		return errors.New("no members")
-	case c.BackupName == "" || c.Location.Namespace == "" || c.Location.Cluster == "" || c.Location.Run == "":
+	case !restore && (c.BackupName == "" || c.Location.Namespace == "" || c.Location.Cluster == "" || c.Location.Run == ""):
 		return errors.New("the backup name or the location is incomplete")
-	case c.Offset < 0 || c.Offset >= len(c.Databases):
-		return fmt.Errorf("offset %d is outside the %d databases", c.Offset, len(c.Databases))
+	case restore && c.Location.Prefix == "":
+		return errors.New("the location of the backup is empty")
 	case c.Limit < 1 || c.Limit > MaxDatabases:
 		return fmt.Errorf("limit %d is not between 1 and %d", c.Limit, MaxDatabases)
+	case c.Whole && (!restore || len(c.Databases) != c.Offset || (c.Offset > 0 && c.Total <= c.Offset)):
+		return fmt.Errorf("offset %d does not continue the %d databases before it, of %d", c.Offset, len(c.Databases), c.Total)
+	case c.Whole:
+		return nil
+	case c.Offset < 0 || c.Offset >= len(c.Databases):
+		return fmt.Errorf("offset %d is outside the %d databases", c.Offset, len(c.Databases))
+	case restore && len(c.Targets) != len(c.Databases):
+		return fmt.Errorf("%d targets for %d databases", len(c.Targets), len(c.Databases))
 	}
 	return nil
 }
 
-// selected returns the databases of this Job.
-func (c Config) selected() []string {
-	return c.Databases[c.Offset:min(c.Offset+c.Limit, len(c.Databases))]
+// part returns the part of a list over all databases of the run that this Job handles.
+func (c Config) part(all []string) []string {
+	return all[c.Offset:min(c.Offset+c.Limit, len(all))]
 }
+
+// selected returns the databases of this Job.
+func (c Config) selected() []string { return c.part(c.Databases) }
 
 // failAll is the report of a Job that could not start on any database.
 func (c Config) failAll(message string) Report {
+	if c.Whole {
+		return Report{Total: c.Total, Refused: message}
+	}
+	names := c.selected()
+	if c.Mode == ModeRestore {
+		names = c.part(c.Targets)
+	}
 	rep := Report{Total: len(c.Databases)}
-	for _, db := range c.selected() {
+	for _, db := range names {
 		rep.Items = append(rep.Items, Item{Name: db, Result: v1alpha1.ResultFailed, Message: message})
 	}
 	return rep
@@ -223,7 +250,23 @@ func execute(ctx context.Context, cfg Config) Report {
 		log.Error(err, "Cannot use the object store")
 		return cfg.failAll("cannot use the object store: " + err.Error())
 	}
-	return RunBackup(ctx, cfg, Deps{Client: arcade.NewDriversClient(cfg.User, string(password), nil), Store: store, Log: log})
+	deps := Deps{Client: arcade.NewDriversClient(cfg.User, string(password), nil), Store: store, Log: log}
+	if cfg.Mode == ModeRestore {
+		return RunRestore(ctx, cfg, deps)
+	}
+	return RunBackup(ctx, cfg, deps)
+}
+
+// failure is the message for err, which kept something from being done. After the end of ctx every call fails with some
+// form of "context canceled", and the reason for that end says more.
+func failure(ctx context.Context, notDone string, err error) string {
+	switch {
+	case ctx.Err() == nil:
+		return err.Error()
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return notDone + ": the run reached its time limit"
+	}
+	return notDone + ": the worker was told to stop (the run was deleted or reached its time limit)"
 }
 
 // cluster finds the leader among the members of a run.

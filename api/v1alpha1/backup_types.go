@@ -148,8 +148,14 @@ type RunStatus struct {
 	// +optional
 	Jobs int32 `json:"jobs,omitempty"`
 
-	// databases is the outcome per database. The list is complete when the run starts; a database without
-	// a result has not been processed yet.
+	// expectedDatabases is the number of databases the run has to process. The restore of a whole backup
+	// learns it from its first Job and has none before; the others know it when they start.
+	// +optional
+	ExpectedDatabases int32 `json:"expectedDatabases,omitempty"`
+
+	// databases is the outcome per database; one without a result has not been processed yet. The list is
+	// complete when the run starts, except for the restore of a whole backup: there each Job adds the
+	// databases it worked on, and the list is complete when it has expectedDatabases entries.
 	// +optional
 	Databases []DatabaseResult `json:"databases,omitempty"`
 

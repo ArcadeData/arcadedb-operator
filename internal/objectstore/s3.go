@@ -318,7 +318,7 @@ func (s *S3) GetJSON(ctx context.Context, key string, v any) error {
 		return s.wrap("get object", err)
 	}
 	defer func() { _ = out.Body.Close() }()
-	if err := json.NewDecoder(out.Body).Decode(v); err != nil {
+	if err := readJSON(out.Body, v); err != nil {
 		return fmt.Errorf("objectstore: decode %q: %w", key, err)
 	}
 	return nil

@@ -68,6 +68,9 @@ const (
 	reasonClaimLost            = "ClaimLost"
 	reasonDatabasesFailed      = "DatabasesFailed"
 	reasonAllSucceeded         = "AllSucceeded"
+	// How the restore of a whole backup ended when a Job did not say which databases it worked on.
+	reasonNoReport = "NoReport"
+	reasonRefused  = "Refused"
 
 	reasonStarted = "Started"
 
@@ -75,9 +78,12 @@ const (
 	nowWaiting = "; now waiting for "
 	// forceDelete is the way out of a wait for a pod. Without a lost node the worker is still cleaning up.
 	forceDelete = "; if its node is lost, force-deleting the pod ends the wait"
-	mayBeLeft   = "; an archive of this run may be left on the database pods"
 	// namedDatabases is how many failed databases a message names; the status has all of them.
 	namedDatabases = 5
+
+	// The API server refuses longer messages.
+	maxEventMessage     = 1024
+	maxConditionMessage = 32768
 )
 
 // Run is a backup or a restore: what reconcileRun needs to know about it.
@@ -87,19 +93,26 @@ type Run interface {
 	ClusterName() string
 	Timeout() time.Duration
 	RunStatus() *v1alpha1.RunStatus
-	// Destination is the location the run works with. A *runError ends the run.
+	// Destination is the location the run works with. A *runError ends the run, a *runWait keeps it Pending.
 	Destination(c *v1alpha1.ArcadeDBCluster) (*v1alpha1.S3Destination, error)
 	// Databases returns the databases of the run, asked once, when it starts. endpoint is the leader. A *runError ends the
-	// run; after any other error it is tried again.
-	Databases(ctx context.Context, cl arcade.BackupClient, endpoint string) ([]string, error)
+	// run; after any other error it is tried again. When WorkerConfig is Whole there are none: the Jobs report them.
+	Databases(ctx context.Context, cl arcade.BackupClient, endpoint string) ([]v1alpha1.DatabaseResult, error)
 	// WorkerConfig is the mode, the name and the location of the run, read when the status has its destination.
 	WorkerConfig() worker.Config
+	// MayBeLeft is the end of a message about a worker whose last words are missing: what it can have left behind.
+	MayBeLeft() string
 }
 
 // runError is a reason a run can never start.
 type runError struct{ reason, message string }
 
 func (e *runError) Error() string { return e.message }
+
+// runWait is a reason a run cannot start yet.
+type runWait struct{ reason, message string }
+
+func (e *runWait) Error() string { return e.message }
 
 // RunReconciler drives a run from Pending to its end.
 type RunReconciler struct {
@@ -233,26 +246,36 @@ func (r *RunReconciler) start(ctx context.Context, run Run, c *v1alpha1.ArcadeDB
 	now := metav1.NewTime(r.Now())
 	st := run.RunStatus()
 	st.Phase, st.StartTime, st.Destination = v1alpha1.PhaseRunning, &now, dest
-	l := run.WorkerConfig().Location
-	st.Location = "s3://" + dest.Bucket + "/" + strings.TrimSuffix(objectstore.RunPrefix(l.Prefix, l.Namespace, l.Cluster, l.Run), "/")
-	st.Databases = make([]v1alpha1.DatabaseResult, len(dbs))
-	for i, db := range dbs {
-		st.Databases[i].Name = db
+	cfg := run.WorkerConfig()
+	l := cfg.Location
+	st.Location = locationURL(dest.Bucket, objectstore.RunPrefix(l.Prefix, l.Namespace, l.Cluster, l.Run))
+	st.Databases, st.ExpectedDatabases = dbs, int32(len(dbs))
+	what := fmt.Sprintf("%d databases", len(dbs))
+	if cfg.Whole {
+		what = "all databases of the backup"
 	}
-	setSucceeded(run, metav1.ConditionUnknown, reasonStarted, fmt.Sprintf("%d databases to process", len(dbs)))
+	setSucceeded(run, metav1.ConditionUnknown, reasonStarted, what+" to process")
 	if err := r.Status().Update(ctx, run.Object()); err != nil {
 		return ctrl.Result{}, fmt.Errorf("record the start of the run: %w", err)
 	}
-	r.event(run, corev1.EventTypeNormal, reasonStarted, fmt.Sprintf("Started with %d databases, location %s", len(dbs), st.Location))
+	r.event(run, corev1.EventTypeNormal, reasonStarted, fmt.Sprintf("Started with %s, location %s", what, st.Location))
 	return r.advance(ctx, run, c)
 }
 
-// failStart ends the run for a *runError and waits for the cluster after any other error.
+// locationURL is the status.location of a run with the given key prefix.
+func locationURL(bucket, prefix string) string {
+	return "s3://" + bucket + "/" + strings.TrimSuffix(prefix, "/")
+}
+
+// failStart ends the run for a *runError, and waits after any other error.
 func (r *RunReconciler) failStart(ctx context.Context, run Run, c *v1alpha1.ArcadeDBCluster, err error) (ctrl.Result, error) {
 	var final *runError
+	var notYet *runWait
 	switch {
 	case errors.As(err, &final):
 		return r.finish(ctx, run, v1alpha1.PhaseFailed, final.reason, final.message)
+	case errors.As(err, &notYet):
+		return r.wait(ctx, run, c, notYet.reason, notYet.message)
 	case errors.Is(err, arcade.ErrUnauthorized):
 		return r.wait(ctx, run, c, reasonUnauthorized, "the leader rejected the root password from Secret "+c.Spec.CredentialsSecret)
 	}
@@ -274,11 +297,14 @@ func (r *RunReconciler) wait(ctx context.Context, run Run, c *v1alpha1.ArcadeDBC
 func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.ArcadeDBCluster) (ctrl.Result, error) {
 	st := run.RunStatus()
 	deadline := deadlineOf(run)
+	whole := run.WorkerConfig().Whole
 	for {
-		index := nextJob(st.Databases)
+		index := nextJob(st, whole)
 		if index < 0 {
 			return r.conclude(ctx, run)
 		}
+		// problem is why no report of the Job will ever come.
+		problem := ""
 
 		before := st.DeepCopy()
 		name := resources.JobName(run.Object().GetName(), run.Object().GetUID(), index)
@@ -302,7 +328,7 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 
 		switch {
 		case job == nil && st.Jobs > int32(index):
-			failJob(st, index, fmt.Sprintf("Job %s is gone", name)+mayBeLeft)
+			problem = fmt.Sprintf("Job %s is gone", name) + run.MayBeLeft()
 		case job == nil:
 			if !r.Now().Before(deadline) {
 				return r.giveUp(ctx, run, reasonTimedOut, timedOut(run))
@@ -322,30 +348,37 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 				setSucceeded(run, metav1.ConditionUnknown, reasonJobNotCreated, fmt.Sprintf("Job %s cannot be created: %v", name, err))
 				return ctrl.Result{}, errors.Join(err, r.saveStatus(ctx, run, before))
 			case refused != nil:
-				failJob(st, index, refused.Error())
+				problem = refused.Error()
 			default:
 				st.Jobs = int32(index) + 1
 				setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, jobMessage(st, name, index))
 				return ctrl.Result{RequeueAfter: requeueJob}, r.saveStatus(ctx, run, before)
 			}
 		case !metav1.IsControlledBy(job, run.Object()):
-			failJob(st, index, fmt.Sprintf("a Job %s exists that does not belong to this run", name))
+			problem = fmt.Sprintf("a Job %s exists that does not belong to this run", name)
 		case !end.over:
 			st.Jobs = int32(index) + 1
-			problem := podProblem(pods)
+			doing := podProblem(pods)
 			if stop := deadline.Add(resources.StopMargin); r.Now().After(stop) {
-				return r.giveUp(ctx, run, reasonTimedOut, timedOut(run)+": "+problem+mayBeLeft)
+				return r.giveUp(ctx, run, reasonTimedOut, timedOut(run)+": "+doing+run.MayBeLeft())
 			}
 			if p := livePod(pods); p != nil && p.DeletionTimestamp != nil {
-				problem += forceDelete
+				doing += forceDelete
 			}
-			setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, jobMessage(st, name, index)+": "+problem)
+			setSucceeded(run, metav1.ConditionUnknown, reasonJobRunning, jobMessage(st, name, index)+": "+doing)
 			return ctrl.Result{RequeueAfter: requeueJob}, r.saveStatus(ctx, run, before)
 		default:
 			st.Jobs = int32(index) + 1
-			if failed := r.collect(run, index, name, end); failed && !end.at.Before(deadline) {
-				setSucceeded(run, metav1.ConditionUnknown, reasonTimedOut, timedOut(run))
+			if stop := r.record(run, index, name, end); stop != nil {
+				return r.giveUp(ctx, run, stop.reason, stop.message)
 			}
+		}
+		switch {
+		case problem != "" && whole:
+			// Without the report nobody knows which databases the Job worked on, nor which ones come next.
+			return r.giveUp(ctx, run, reasonNoReport, problem)
+		case problem != "":
+			failJob(st, index, problem)
 		}
 		if err := r.saveStatus(ctx, run, before); err != nil {
 			return ctrl.Result{}, err
@@ -361,6 +394,19 @@ func clusterGone(run Run) string {
 func deadlineOf(run Run) time.Time { return run.RunStatus().StartTime.Add(run.Timeout()) }
 
 func timedOut(run Run) string { return fmt.Sprintf("the run reached its timeout of %s", run.Timeout()) }
+
+// stoppedFor returns the condition of a run that ends for another reason than the results of its databases, else nil.
+func stoppedFor(st *v1alpha1.RunStatus) *metav1.Condition {
+	cond := meta.FindStatusCondition(st.Conditions, v1alpha1.ConditionSucceeded)
+	if cond == nil {
+		return nil
+	}
+	switch cond.Reason {
+	case reasonTimedOut, reasonClusterNotFound, reasonClaimLost, reasonNoReport, reasonRefused:
+		return cond
+	}
+	return nil
+}
 
 // giveUp fails every database without a result and then stops the run.
 func (r *RunReconciler) giveUp(ctx context.Context, run Run, reason, msg string) (ctrl.Result, error) {
@@ -379,13 +425,10 @@ func (r *RunReconciler) giveUp(ctx context.Context, run Run, reason, msg string)
 func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, error) {
 	st := run.RunStatus()
 	reason, msg := "", ""
-	if cond := meta.FindStatusCondition(st.Conditions, v1alpha1.ConditionSucceeded); cond != nil {
-		switch cond.Reason {
-		case reasonTimedOut, reasonClusterNotFound, reasonClaimLost:
-			reason, msg = cond.Reason, cond.Message
-			if i := strings.LastIndex(msg, nowWaiting); i >= 0 {
-				msg = msg[:i]
-			}
+	if cond := stoppedFor(st); cond != nil {
+		reason, msg = cond.Reason, cond.Message
+		if i := strings.LastIndex(msg, nowWaiting); i >= 0 {
+			msg = msg[:i]
 		}
 	}
 	waiting, abandoned, err := r.stopJobs(ctx, run)
@@ -408,22 +451,34 @@ func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, err
 	var failed []string
 	for _, d := range st.Databases {
 		if d.Result != v1alpha1.ResultSucceeded {
-			failed = append(failed, d.Name)
+			failed = append(failed, resultName(d))
 		}
 	}
-	total := len(st.Databases)
-	if len(failed) == 0 && total > 0 {
+	// Of a whole backup some databases may have no entry, because the Job that would have named them did not.
+	named := len(st.Databases)
+	total := max(named, int(st.ExpectedDatabases))
+	if len(failed) == 0 && named == total && total > 0 {
 		return r.finish(ctx, run, v1alpha1.PhaseSucceeded, reasonAllSucceeded, fmt.Sprintf("%d databases, location %s", total, st.Location)+abandoned)
 	}
 	phase := v1alpha1.PhasePartiallyFailed
-	if len(failed) == total {
+	if len(failed) == named {
 		phase = v1alpha1.PhaseFailed
 	}
-	summary := fmt.Sprintf("%d of %d databases failed: %s", len(failed), total, strings.Join(failed[:min(len(failed), namedDatabases)], ", "))
-	if len(failed) > namedDatabases {
-		summary += ", ..."
+	var parts []string
+	if len(failed) > 0 {
+		text := fmt.Sprintf("%d of %d databases failed: %s", len(failed), total, strings.Join(failed[:min(len(failed), namedDatabases)], ", "))
+		if len(failed) > namedDatabases {
+			text += ", ..."
+		}
+		parts = append(parts, text)
 	}
-	summary += abandoned
+	if named < total {
+		parts = append(parts, fmt.Sprintf("%d of %d databases have no result", total-named, total))
+	}
+	if total == 0 {
+		parts = append(parts, "no database has a result")
+	}
+	summary := strings.Join(parts, "; ") + abandoned
 	if reason == "" {
 		return r.finish(ctx, run, phase, reasonDatabasesFailed, summary)
 	}
@@ -449,7 +504,12 @@ func (r *RunReconciler) cancel(ctx context.Context, run Run) (ctrl.Result, error
 		// The object goes away with its status: the Event is what stays.
 		r.event(run, corev1.EventTypeWarning, reasonCancelled, "The run was deleted; "+abandoned)
 	case run.RunStatus().Phase == v1alpha1.PhaseRunning:
-		r.event(run, corev1.EventTypeNormal, reasonCancelled, "Stopped because the run was deleted")
+		msg := "Stopped because the run was deleted"
+		if run.Kind() == kindRestore {
+			// A backup cleans up after itself; what the server does with a restore is out of reach.
+			msg += run.MayBeLeft()
+		}
+		r.event(run, corev1.EventTypeNormal, reasonCancelled, msg)
 	}
 	return r.letGo(ctx, run)
 }
@@ -515,12 +575,21 @@ func (r *RunReconciler) saveStatus(ctx context.Context, run Run, before *v1alpha
 
 func (r *RunReconciler) event(run Run, eventType, reason, msg string) {
 	if r.Recorder != nil {
-		r.Recorder.Event(run.Object(), eventType, reason, msg)
+		r.Recorder.Event(run.Object(), eventType, reason, bounded(msg, maxEventMessage))
 	}
+}
+
+// bounded cuts s to limit bytes.
+func bounded(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return strings.ToValidUTF8(s[:limit-3], "") + "..."
 }
 
 func setSucceeded(run Run, s metav1.ConditionStatus, reason, msg string) {
 	meta.SetStatusCondition(&run.RunStatus().Conditions, metav1.Condition{
-		Type: v1alpha1.ConditionSucceeded, Status: s, Reason: reason, Message: msg, ObservedGeneration: run.Object().GetGeneration(),
+		Type: v1alpha1.ConditionSucceeded, Status: s, Reason: reason, Message: bounded(msg, maxConditionMessage),
+		ObservedGeneration: run.Object().GetGeneration(),
 	})
 }

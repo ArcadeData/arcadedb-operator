@@ -187,8 +187,9 @@ spec:
                 x-kubernetes-list-type: map
               databases:
                 description: |-
-                  databases is the outcome per database. The list is complete when the run starts; a database without
-                  a result has not been processed yet.
+                  databases is the outcome per database; one without a result has not been processed yet. The list is
+                  complete when the run starts, except for the restore of a whole backup: there each Job adds the
+                  databases it worked on, and the list is complete when it has expectedDatabases entries.
                 items:
                   description: DatabaseResult is the outcome of one database in a
                     run.
@@ -277,6 +278,12 @@ spec:
                 description: endTime is when the run finished.
                 format: date-time
                 type: string
+              expectedDatabases:
+                description: |-
+                  expectedDatabases is the number of databases the run has to process. The restore of a whole backup
+                  learns it from its first Job and has none before; the others know it when they start.
+                format: int32
+                type: integer
               jobs:
                 description: jobs is the number of Jobs the run has created, one after
                   the other.

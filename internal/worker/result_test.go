@@ -78,6 +78,21 @@ func TestReportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRefusalRoundTripAndLimit(t *testing.T) {
+	rep := Report{Total: 12, Refused: "the backup is incomplete: \"a\""}
+	if got := decode(t, rep); !reflect.DeepEqual(got, rep) {
+		t.Fatalf("got %+v\nwant %+v", got, rep)
+	}
+	rep.Refused = "incomplete: " + strings.Repeat("é\"", 5000)
+	got := decode(t, rep)
+	if !strings.HasPrefix(got.Refused, "incomplete: é") || !strings.HasSuffix(got.Refused, "...") || len(got.Refused) < 2000 || got.Total != 12 {
+		t.Fatalf("refused %q", got.Refused)
+	}
+	if rep, err := DecodeReport([]byte(`{"t":1,"r":"no","i":[["orders","S"]]}`)); err == nil {
+		t.Fatalf("a refusal with results decoded as %+v", rep)
+	}
+}
+
 // worstNames are the longest names a server can have: a database is a directory, so its name has at most 255 bytes.
 func worstNames(t *testing.T) map[string][]string {
 	t.Helper()
