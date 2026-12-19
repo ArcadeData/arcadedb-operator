@@ -2,7 +2,8 @@
 
 Scope comes from ArcadeData/arcadedb-operator#1, phase 2. The server part is ArcadeData/arcadedb#15629.
 This document records the decisions on top of both. Items marked **(call)** were settled by the author, not by the
-maintainer, and are open to correction.
+maintainer, and are open to correction. Items marked **(corrected)** were changed after approval, during the
+implementation; the text says what holds now.
 
 ## Intent
 
@@ -99,15 +100,26 @@ Backup, per database:
 2. Download from the node named in the answer and multipart-upload while streaming; nothing is stored in the Job.
 3. Compare size and SHA-256 with the server's. Complete the upload only if they match, otherwise abort it.
 4. Delete the archive from that node, also when the upload failed or the Job is told to stop. A failed delete is a
-   warning in the status, not a failed backup.
+   warning in the status, not a failed backup. `leftOnNode` names the pods that have, or may have, an archive
+   **(corrected)**: several are possible after a change of leader.
+
+A server may have no SHA-256 for an archive, as it computes it as best effort. Then only the size is compared, and the
+status says so **(corrected)**.
 
 Restore, per database: check that the target does not exist, presign a GET URL, run `restore database <target> <url>`
-on the leader, and read its progress stream to the end.
+on the leader, and read its progress stream to the end. A target that exists fails that database only, and the others go on.
+The server ends a target name at the first space, so a name with one needs a `targetName` **(corrected)**.
 
 **Lost connections (call).** The server finishes an operation even if its client disconnects. The Job therefore waits
 until that operation is no longer in progress. For a backup it then takes over the archive that run left (the oldest one
-that was not listed before the trigger), or triggers again if there is none. A restore is a success if the target
-now exists, because the server puts a restored database in place only once it is whole; otherwise it is tried again.
+that was not listed before the trigger), or triggers again if there is none. A lost trigger spends one of the two attempts
+**(corrected)**.
+
+**A restore whose answer was lost (corrected).** It is a success only if the leader has no operation running on the target
+any more, still lists it, and a majority of the members lists it too. A member that still works on the target does not
+count. That the target exists is not enough: the leader lists a restored database before it is replicated, and drops it
+again when the replication fails. If the leader does not list the target, the restore is tried again. If it lists it without
+the confirmation for an hour, the restore is `Failed`, with a message that the server may still finish it.
 
 **Results.** A Job reports through its container termination message, which Kubernetes limits to 4096 bytes, so each Job
 handles up to 10 databases and a run uses as many Jobs as it needs, one after the other **(call)**. Job names derive
@@ -122,6 +134,13 @@ while pods are being upgraded or removed, and an upgrade or scale-down waits for
 condition. Two exceptions: the pre-upgrade backup goes ahead of waiting runs, and a **paused** upgrade does not block
 backups. Every run has a `timeout` (default 12h), and deleting the object cancels it, so nothing waits without limit.
 
+Details that came with the implementation **(corrected)**:
+
+- A run has a finalizer, and gives its claim back only when the pod of its Job has stopped. The wait ends 120 s after the
+  deadline of the run, because the worker stops itself at the deadline, also on a node that is lost.
+- No new run starts while an upgrade or a scale-down waits for one, so that a queue of runs cannot hold them up.
+- A restore whose `backupRef` is not finished stays `Pending` and does not hold back the queue.
+
 **Versions.** Backup needs the server release that ships part 1. On an older server it fails at once with reason
 `ServerTooOld`, before triggering anything. Restore works on 26.12.1.
 
@@ -131,7 +150,10 @@ backups. Every run has a `timeout` (default 12h), and deleting the object cancel
 - `preUpgradeBackup: true` requires it (CEL rule). When the **image** changes, the operator first creates an
   `ArcadeDBBackup` and waits for `Succeeded`. Anything else pauses the upgrade with `Degraded`; the existing
   resume annotation retries the backup. This includes upgrading away from a server too old to back up: the user turns
-  the option off for that upgrade.
+  the option off for that upgrade. A backup that does not start within `upgradePolicy.stepTimeout` pauses the upgrade too;
+  the time that another run or a scale-down takes does not count **(corrected)**.
+- The backup belongs to the cluster object. While it is wanted no other run may start, also between its success and the start
+  of the upgrade **(corrected)**.
 - Until that backup succeeds the StatefulSet keeps its **old pod template**, so a pod that crashes meanwhile comes back
   on the old image. Other template changes made in that window wait too **(call)**.
 - Going back to the last image that completed an upgrade, while the current upgrade is unfinished, needs no backup
@@ -139,13 +161,15 @@ backups. Every run has a `timeout` (default 12h), and deleting the object cancel
 - `BackupFailing` is True when, for any schedule of the cluster, the last finished run was not `Succeeded`, or no run
   has succeeded for two schedule intervals. It names the schedule and the databases.
 - Metrics per cluster and schedule: last success time, duration, bytes, failed databases. No per-database label
-  **(call)**: 50 clusters of 200 tenants would be 10,000 series. Per-database detail is in the status.
+  **(call)**: 50 clusters of 200 tenants would be 10,000 series. Per-database detail is in the status. The last success time
+  is 0 when backups have finished and none has succeeded, and there is no series before the first one has finished
+  **(corrected)**.
 
 ## Constraints and known limits (documented for users)
 
 - TLS between the operator and ArcadeDB is still missing (phase 1), so archives cross the cluster network over plain
   HTTP, with Basic auth. S3 traffic uses HTTPS unless the endpoint says otherwise.
-- The server refuses to restore from private addresses. In-cluster MinIO needs
+- The server refuses to restore from private addresses. An S3 store inside the cluster needs
   `-Darcadedb.server.restoreImportAllowLocalUrls=true` in `spec.ha.extraArgs`, which also allows `file://` URLs and
   rolls the cluster once. The operator never sets it on its own.
 - A backup set is consistent per database, not across databases.
@@ -161,7 +185,7 @@ backups. Every run has a `timeout` (default 12h), and deleting the object cancel
 - Server: the tests listed in #15629, plus: a follower serves its own archive and is not forwarded, and `trigger
   backup` names the writing node.
 - Operator: unit and envtest with a fake ArcadeDB and a fake S3.
-- E2E on kind with MinIO: scheduled backup of several databases; restore under a new name; delete the cluster and its
+- E2E on kind with SeaweedFS (Apache-2.0) **(corrected)**, because Docker Hub has no `minio/minio` image any more: scheduled backup of several databases; restore under a new name; delete the cluster and its
   volumes, then rebuild it from the bucket alone; change the leader between trigger and download; a wrong S3 credential
   sets `BackupFailing` and leaves no archive behind; an incomplete backup is refused as a whole; an upgrade with
   `preUpgradeBackup`, and its rollback.

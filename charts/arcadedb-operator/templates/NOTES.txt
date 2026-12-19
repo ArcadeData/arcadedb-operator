@@ -14,10 +14,31 @@ Create a cluster (the Secret holds the root password under the key "rootPassword
     credentialsSecret: arcadedb-root
   YAML
 
+Back up the databases of the cluster to S3 (ArcadeDB 27.1.1 or later; the Secret has the keys accessKeyId and secretAccessKey):
+
+  kubectl create secret generic s3-credentials --from-literal=accessKeyId=<id> --from-literal=secretAccessKey=<secret>
+  kubectl apply -f - <<YAML
+  apiVersion: arcadedb.com/v1alpha1
+  kind: ArcadeDBBackup
+  metadata:
+    name: demo-manual
+  spec:
+    clusterRef: demo
+    destination:
+      bucket: my-backups
+      region: eu-west-1
+      credentialsSecretRef: s3-credentials
+  YAML
+
+ArcadeDBBackupSchedule does this on a schedule, and ArcadeDBRestore brings databases back, also into a new cluster. A backup
+does not contain users, groups, API tokens and server settings. Before you uninstall this operator, wait until no backup or
+restore is Pending or Running: it could not be deleted any more.
+
 A paused upgrade resumes with the annotation arcadedb.com/resume-upgrade: "true"; setting it while nothing is paused pre-arms the next pause.
 
 Every spec field and its default, the immutable fields, the annotations (force-scale-down, resume-upgrade,
-allow-disruptive-upgrade), the conditions and phases, and the known limits of this release are documented at
+allow-disruptive-upgrade), the conditions and phases, backup and restore with the S3 permissions and the alerts, and the
+known limits of this release are documented at
 https://github.com/ArcadeData/arcadedb-operator#readme
 
 Note: helm upgrade does not update the CRDs of this chart. Before upgrading the chart, apply them by hand:
