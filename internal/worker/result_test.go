@@ -70,8 +70,8 @@ func TestReportRoundTrip(t *testing.T) {
 	rep := Report{Total: 12, Items: []Item{
 		{Name: "orders", Result: v1alpha1.ResultSucceeded, Size: 42, SHA256: sha64},
 		{Name: `a "b" <c> é`, Result: v1alpha1.ResultFailed, Message: "line 1\nline 2 \"x\""},
-		{Name: "left", Result: v1alpha1.ResultSucceeded, Size: 1, SHA256: sha64, LeftOnNode: "db-1", Message: "warning"},
-		{Name: "two", Result: v1alpha1.ResultFailed, LeftOnNode: "db-0,db-1"},
+		{Name: "left", Result: v1alpha1.ResultSucceeded, Size: 1, SHA256: sha64, LeftOnNode: db1, Message: "warning"},
+		{Name: "two", Result: v1alpha1.ResultFailed, LeftOnNode: db0and1},
 	}}
 	if got := decode(t, rep); !reflect.DeepEqual(got, rep) {
 		t.Fatalf("got %+v\nwant %+v", got, rep)

@@ -235,7 +235,6 @@ func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 			d.mayRemain(lost.leader)
 			lost = nil
 		}
-		asked := lost
 		if lost != nil {
 			if found := lost.archives(d.name, listed, ""); len(found) > 0 {
 				d.log.Info("Taking over the archive of a trigger whose answer was lost", "file", found[0].FileName, "server", leader)
@@ -247,11 +246,14 @@ func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 				}
 				return found[0], nil
 			}
-			if d.spent >= attempts {
-				d.settle(ctx, lost, "", false)
-				return arcade.Archive{}, fmt.Errorf("no archive appeared after %d triggers: %w", lost.count, arcade.ErrConnectionLost)
-			}
-		} else {
+		}
+		// The only bound on triggers, for every way round this loop: lost is nil here after a change of leader.
+		if d.spent >= attempts {
+			d.settle(ctx, lost, "", false)
+			return arcade.Archive{}, fmt.Errorf("the last trigger left no archive that can be found: %w", arcade.ErrConnectionLost)
+		}
+		asked := lost
+		if asked == nil {
 			asked = &lostTriggers{leader: leader, before: make(map[string]bool, len(listed))}
 			for _, a := range listed {
 				asked.before[a.FileName] = true
@@ -283,9 +285,12 @@ func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 			lost.count++
 			d.log.Info("The answer of the trigger was lost", "leader", leader, "reason", err.Error())
 		case errors.Is(err, arcade.ErrUnsupported), errors.Is(err, arcade.ErrUnreadableAnswer):
-			// The server wrote an archive and did not say where, or not legibly.
+			// The server wrote an archive and did not say where, or not legibly. The lost ones before it are over, but
+			// this one exists: not finding any is worth a warning.
 			asked.count++
-			d.settle(ctx, asked, "", true)
+			if d.settle(ctx, asked, "", true) == 0 {
+				d.mayRemain(asked.leader)
+			}
 			return arcade.Archive{}, err
 		default:
 			// This trigger failed, which says nothing about a lost one before it.
@@ -318,10 +323,11 @@ func (d *databaseRun) list(ctx context.Context) (string, []arcade.Archive, error
 
 // settle deletes what lost triggers left, except the file keep, when nobody will look for it any more. It looks once.
 // ended says that an answer proved the lost backups over. Otherwise, with fewer archives than lost triggers, the item says
-// that one may remain: the server finishes a backup whose client is gone, so an archive can still appear.
-func (d *databaseRun) settle(ctx context.Context, lost *lostTriggers, keep string, ended bool) {
+// that one may remain: the server finishes a backup whose client is gone, so an archive can still appear. It returns how
+// many archives it found.
+func (d *databaseRun) settle(ctx context.Context, lost *lostTriggers, keep string, ended bool) int {
 	if lost == nil {
-		return
+		return 0
 	}
 	looking, cancel := detached(ctx)
 	defer cancel()
@@ -336,7 +342,7 @@ func (d *databaseRun) settle(ctx context.Context, lost *lostTriggers, keep strin
 	}
 	if err != nil || leader != lost.leader {
 		d.mayRemain(lost.leader)
-		return
+		return 0
 	}
 	found := lost.archives(d.name, listed, keep)
 	for _, a := range found {
@@ -345,12 +351,17 @@ func (d *databaseRun) settle(ctx context.Context, lost *lostTriggers, keep strin
 	if len(found) < lost.count && !ended {
 		d.mayRemain(lost.leader)
 	}
+	return len(found)
 }
 
-// mayRemain records that pod may hold an archive that cannot be looked for.
+// mayRemain records, once per pod, that pod may hold an archive that was not found or cannot be looked for.
 func (d *databaseRun) mayRemain(pod string) {
 	d.leftOn(pod)
-	d.notes = append(d.notes, fmt.Sprintf("%s, or the leader it forwarded to, may hold an archive of a backup whose answer was lost", pod))
+	note := fmt.Sprintf("%s, or the leader it forwarded to, may hold an archive of a backup whose answer was lost", pod)
+	if slices.Contains(d.notes, note) {
+		return
+	}
+	d.notes = append(d.notes, note)
 	d.log.Info("An archive may be left on a database node", "server", pod)
 }
 

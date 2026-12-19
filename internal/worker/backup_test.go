@@ -42,6 +42,10 @@ const (
 	runKey = "backups/ns/db/nightly-12345678/"
 	// db0 is the pod that leads at the start of a test.
 	db0 = "db-0"
+	db1 = "db-1"
+	db2 = "db-2"
+	// db0and1 is how LeftOnNode names two pods.
+	db0and1 = "db-0,db-1"
 )
 
 var errBoom = errors.New("boom")
@@ -116,7 +120,7 @@ func newEnv(t *testing.T, databases ...string) *env {
 	e := &env{t: t, client: f, backup: f, store: &recordingStore{Fake: objectstore.NewFake(), client: f, failJSON: map[string][]error{}},
 		clock: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}
 	members := map[string]string{}
-	for _, pod := range []string{db0, "db-1", "db-2"} {
+	for _, pod := range []string{db0, db1, db2} {
 		members[pod] = pod
 		f.Members[pod] = &arcade.Member{PeerID: "peer-" + pod}
 		f.Versions[pod] = "27.1.1-SNAPSHOT"
@@ -323,9 +327,9 @@ func TestTooOldServerTriggersNothing(t *testing.T) {
 // The version is a property of a node: a new leader is asked again before it gets a trigger.
 func TestNewLeaderIsCheckedBeforeItsFirstTrigger(t *testing.T) {
 	e := newEnv(t, "orders", "users")
-	e.client.Versions["db-1"] = "26.12.1"
+	e.client.Versions[db1] = "26.12.1"
 	a := e.archive("orders", "1", db0)
-	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Archive: a, Effect: func() { e.lead("db-1") }})
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Archive: a, Effect: func() { e.lead(db1) }})
 	rep := e.run(context.Background())
 	e.wantResults(rep, "orders"+ok, "users"+fail)
 	e.wantCalls(e.calls("version", "trigger"), "version:db-0", "trigger:db-0:orders", "version:db-1")
@@ -333,9 +337,9 @@ func TestNewLeaderIsCheckedBeforeItsFirstTrigger(t *testing.T) {
 
 func TestDownloadsFromTheNodeThatWroteTheArchive(t *testing.T) {
 	e := newEnv(t, "orders", "users")
-	a := e.archive("orders", "1", "db-2")
-	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Archive: a, Effect: func() { e.lead("db-1") }})
-	b := e.trigger("users", "2", "db-1")
+	a := e.archive("orders", "1", db2)
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Archive: a, Effect: func() { e.lead(db1) }})
+	b := e.trigger("users", "2", db1)
 	e.wantResults(e.run(context.Background()), "orders"+ok, "users"+ok)
 	e.wantCalls(e.calls("trigger", "open", "delete"),
 		"trigger:db-0:orders", "open:db-2:orders:"+a.FileName, "delete:db-2:orders:"+a.FileName,
@@ -686,6 +690,68 @@ func TestTwoLostTriggersFailTheDatabaseAndTheNextOneHasItsTurn(t *testing.T) {
 	mayRemainOn(t, rep.Items[0], db0)
 }
 
+// A backup that takes the leader down loses its answer and changes the leader at once. It is not repeated on each new one.
+func TestLostTriggersAreBoundedAcrossLeaderChanges(t *testing.T) {
+	for name, c := range map[string]struct {
+		leaders []string // the leader after each lost trigger
+		second  string   // the pod that gets the second trigger
+		left    string
+	}{
+		"a change after each":             {[]string{db1, db2, db0, db1}, db1, db0and1},
+		"one change, after the second":    {[]string{db0, db2, db2, db2}, db0, db0},
+		"back to the first after the two": {[]string{db1, db0, db1, db0}, db1, db0and1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, "orders", "users")
+			for _, next := range c.leaders {
+				e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() { e.lead(next) }})
+			}
+			last := c.leaders[1]
+			e.trigger("users", "1", last)
+			rep := e.run(context.Background())
+			e.wantCalls(e.calls("trigger"), "trigger:db-0:orders", "trigger:"+c.second+":orders", "trigger:"+last+":users")
+			e.wantResults(rep, "orders"+fail, "users"+ok)
+			mayRemainOn(t, rep.Items[0], c.left)
+		})
+	}
+}
+
+// Both triggers were lost on the same pod, and the cleanup warns of it twice: once is enough.
+func TestAPodIsWarnedAboutOnce(t *testing.T) {
+	e := newEnv(t, "orders")
+	e.client.Script("ListArchives:orders", arcade.FakeStep{}, arcade.FakeStep{Err: errBoom}, arcade.FakeStep{Err: errBoom},
+		arcade.FakeStep{}, arcade.FakeStep{Err: errBoom}, arcade.FakeStep{Err: errBoom})
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost}, arcade.FakeStep{Err: arcade.ErrConnectionLost})
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+fail)
+	e.wantCalls(e.calls("trigger"), "trigger:db-0:orders", "trigger:db-0:orders")
+	mayRemainOn(t, rep.Items[0], db0)
+	if n := strings.Count(rep.Items[0].Message, "may hold"); n != 1 {
+		t.Fatalf("%d warnings: %s", n, rep.Items[0].Message)
+	}
+}
+
+// The server says it wrote an archive, and the list does not show it.
+func TestUnreadableAnswerWithoutAnArchiveWarns(t *testing.T) {
+	for _, lostBefore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lostBefore=%t", lostBefore), func(t *testing.T) {
+			e := newEnv(t, "orders")
+			if lostBefore {
+				e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost})
+			}
+			e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrUnreadableAnswer})
+			want := "orders" + fail
+			if !lostBefore {
+				e.trigger("orders", "2", db0)
+				want = "orders" + ok
+			}
+			rep := e.run(context.Background())
+			e.wantResults(rep, want)
+			mayRemainOn(t, rep.Items[0], db0)
+		})
+	}
+}
+
 func TestWaitingForARunningOperationSpendsNoAttempt(t *testing.T) {
 	e := newEnv(t, "orders")
 	for range 20 {
@@ -751,7 +817,7 @@ func TestCleanupOfTwoLostTriggersWarnsWhenItFindsOne(t *testing.T) {
 func TestAnswerFromAnotherNodeDoesNotSettleTheLostTrigger(t *testing.T) {
 	e := newEnv(t, "orders")
 	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost})
-	e.trigger("orders", "1", "db-2")
+	e.trigger("orders", "1", db2)
 	rep := e.run(context.Background())
 	e.wantResults(rep, "orders"+ok)
 	mayRemainOn(t, rep.Items[0], db0)
@@ -774,12 +840,12 @@ func TestUnreadableAnswerDeletesTheArchiveAndSpendsAnAttempt(t *testing.T) {
 
 func TestLeftOnNodeNamesEveryPodOnce(t *testing.T) {
 	e := newEnv(t, "orders")
-	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() { e.lead("db-1") }})
-	e.trigger("orders", "1", "db-1")
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() { e.lead(db1) }})
+	e.trigger("orders", "1", db1)
 	e.client.Script("DeleteArchive:orders", arcade.FakeStep{Err: errBoom})
 	rep := e.run(context.Background())
 	e.wantResults(rep, "orders"+ok)
-	mayRemainOn(t, rep.Items[0], "db-0,db-1")
+	mayRemainOn(t, rep.Items[0], db0and1)
 
 	e = newEnv(t, "orders")
 	e.trigger("orders", "1", db0)
@@ -869,10 +935,10 @@ func TestLeaderChangeAfterALostTriggerNeverAdoptsAnOldArchive(t *testing.T) {
 	e := newEnv(t, "orders")
 	stale := e.archive("orders", "20260101-1", "")
 	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() {
-		e.lead("db-1")
+		e.lead(db1)
 		e.list(stale)
 	}})
-	a := e.trigger("orders", "20261219-1", "db-1")
+	a := e.trigger("orders", "20261219-1", db1)
 	rep := e.run(context.Background())
 	e.wantResults(rep, "orders"+ok)
 	e.wantCalls(e.calls("trigger", "open", "delete"),
@@ -885,8 +951,8 @@ func TestLeaderChangeAfterALostTriggerNeverAdoptsAnOldArchive(t *testing.T) {
 // The leader moves while its directory is read: the list is thrown away, whichever node it came from.
 func TestListReadDuringALeaderChangeIsDiscarded(t *testing.T) {
 	e := newEnv(t, "orders")
-	e.client.Script("ListArchives:orders", arcade.FakeStep{Effect: func() { e.lead("db-1") }})
-	a := e.trigger("orders", "1", "db-1")
+	e.client.Script("ListArchives:orders", arcade.FakeStep{Effect: func() { e.lead(db1) }})
+	a := e.trigger("orders", "1", db1)
 	e.wantResults(e.run(context.Background()), "orders"+ok)
 	e.wantCalls(e.calls("list", "trigger", "open"), "list-archives:db-0:orders", "list-archives:db-1:orders",
 		"trigger:db-1:orders", "open:db-1:orders:"+a.FileName)
@@ -926,10 +992,10 @@ func TestLeaderIsWaitedFor(t *testing.T) {
 	e.lead("")
 	e.onWait = func(n int) {
 		if n == 3 {
-			e.lead("db-2")
+			e.lead(db2)
 		}
 	}
-	a := e.trigger("orders", "1", "db-2")
+	a := e.trigger("orders", "1", db2)
 	e.wantResults(e.run(context.Background()), "orders"+ok)
 	e.wantCalls(e.calls("trigger", "open"), "trigger:db-2:orders", "open:db-2:orders:"+a.FileName)
 }
@@ -946,9 +1012,9 @@ func TestNoLeaderEndsWithinTheBoundedWait(t *testing.T) {
 
 func TestTwoClaimantsAreNoLeader(t *testing.T) {
 	e := newEnv(t, "orders")
-	e.client.Members["db-1"].IsLeader = true
-	e.onWait = func(int) { e.lead("db-1") }
-	e.trigger("orders", "1", "db-1")
+	e.client.Members[db1].IsLeader = true
+	e.onWait = func(int) { e.lead(db1) }
+	e.trigger("orders", "1", db1)
 	e.wantResults(e.run(context.Background()), "orders"+ok)
 	e.wantCalls(e.calls("trigger"), "trigger:db-1:orders")
 }
