@@ -448,9 +448,111 @@ func TestTargetOnlyTheLeaderListsIsNotASuccess(t *testing.T) {
 		e.wantItems(rep, 1, "orders"+fail)
 		e.wantMessage(rep, want, stillFinish)
 		e.wantCalls(e.calls("restore"), "restore:db-0:orders")
-		if waited := e.now().Sub(start); waited < lostWait || waited > 2*lostWait+time.Minute {
+		if waited := e.now().Sub(start); waited < runningWait || waited > runningWait+time.Minute {
 			t.Fatalf("waited %s", waited)
 		}
+	}
+}
+
+// The followers list a big database only after they have downloaded it, which can take longer than the wait for a target
+// that the leader does not have.
+func TestFollowersHaveLongerThanTheLeaderToListTheTarget(t *testing.T) {
+	// slow is an env whose leader lists the target at once, and whose followers do what then says after half an hour.
+	slow := func(then func(e *env)) *env {
+		e := newRestoreEnv(t, "orders")
+		e.stored("orders")
+		e.loses(func() { e.listedBy(db0) })
+		start := e.now()
+		e.onWait = func(int) {
+			waited := e.now().Sub(start)
+			if got := e.calls("restore"); waited < 3*lostWait && len(got) != 1 {
+				t.Errorf("%v while the leader lists the target", got)
+			}
+			if waited >= 3*lostWait {
+				then(e)
+			}
+		}
+		return e
+	}
+
+	e := slow(func(e *env) { e.listedBy(db0, db2) })
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+
+	// The leader drops it after all.
+	e = slow(func(e *env) { e.listedBy() })
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
+
+	// The end of the run ends the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e = slow(func(*env) { cancel() })
+	start := e.now()
+	rep := e.restore(ctx)
+	e.wantItems(rep, 1, "orders"+fail)
+	e.wantMessage(rep, stillFinish)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+	if waited := e.now().Sub(start); waited > 3*lostWait+time.Minute {
+		t.Fatalf("waited %s, the run ended after %s", waited, 3*lostWait)
+	}
+}
+
+// With arcadedb.ha.quorum=all the entry can be on a majority and the leader drops its copy all the same, because one
+// follower did not answer in time. Only the end of the operation on the leader decides.
+func TestMajorityIsNoProofWhileTheRestoreRuns(t *testing.T) {
+	for name, listing := range map[string][]string{"a majority": {db0, db1}, "every member": {db0, db1, db2}} {
+		t.Run(name, func(t *testing.T) {
+			running := func() *env {
+				e := newRestoreEnv(t, "orders")
+				e.stored("orders")
+				e.client.Operations["db-0/orders"] = []string{"restore database"}
+				e.loses(func() { e.listedBy(listing...) })
+				return e
+			}
+			// ends is the end of the operation, after which these pods list the target.
+			ends := func(e *env, pods ...string) {
+				e.listedBy(pods...)
+				e.client.Lock()
+				defer e.client.Unlock()
+				delete(e.client.Operations, "db-0/orders")
+			}
+
+			e := running()
+			e.loses(nil)
+			e.onWait = func(n int) {
+				if n == 4 {
+					ends(e, db1)
+				}
+			}
+			rep := e.restore(context.Background())
+			e.wantItems(rep, 1, "orders"+fail)
+			e.wantMessage(rep, stillFinish)
+			e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
+
+			// The drop comes between the first look at the leader and the question whether the operation runs.
+			e = running()
+			e.loses(nil)
+			e.client.OnCall = func(call string) {
+				if strings.HasPrefix(call, "operations:") {
+					ends(e, db1, db2)
+				}
+			}
+			e.wantItems(e.restore(context.Background()), 1, "orders"+fail)
+			e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
+
+			e = running()
+			e.onWait = func(n int) {
+				if n == 4 {
+					ends(e, listing...)
+				}
+			}
+			e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+			e.wantCalls(e.calls("restore"), "restore:db-0:orders")
+			if e.waits != 4 {
+				t.Fatalf("waited %d times, the restore ended after 4", e.waits)
+			}
+		})
 	}
 }
 

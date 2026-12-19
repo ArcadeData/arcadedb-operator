@@ -44,7 +44,8 @@ const (
 	// lostWait is how long the worker looks for the target after an answer was lost, before it sends the command again: the
 	// server goes on without its client. Too early costs nothing but the last command, which a running restore refuses.
 	lostWait = 10 * time.Minute
-	// runningWait replaces it once the server said that an operation on the target still runs after a lost answer.
+	// runningWait replaces it when the server is known to be at work on the target after a lost answer: it said that an
+	// operation still runs, or the leader lists the target, which the followers do only once they have downloaded it.
 	runningWait = time.Hour
 
 	// maxNameBytes is the longest name of a database, which is a directory.
@@ -360,13 +361,15 @@ func (d *targetRun) taken() error {
 	return finalf("a database %q exists and is never overwritten: set another targetName, or drop the database first", d.target)
 }
 
-// confirm finds out whether the cluster has the target that the leader lists. The leader lists a restored database
-// before it is replicated, and drops it again when that fails. A follower has it only by applying the committed entry,
-// so a majority that lists it is proof. It is the majority of the members in the leader's own view of the cluster, which
-// the worker's list is not: that one can have ordinals without a server, and can lack members added since.
+// confirm finds out whether the cluster has the target that the leader lists. It takes two facts, in this order:
 //
-// A single member commits alone. There the proof is that the leader still lists the target after it has nothing running
-// on it any more: the server ends the operation only after the replication, or after the drop.
+// The leader has nothing running on the target any more, and then still lists it. It lists a restored database before it
+// is replicated, and drops it again when that fails. The operation ends only after the replication, or after the drop.
+//
+// A majority of the members lists it, the leader included. Alone that is no proof: a follower can take a database that
+// the leader has and has not committed, and with arcadedb.ha.quorum=all the leader drops one that is on a majority when
+// another member does not answer in time. It is the majority of the members in the leader's own view of the cluster,
+// which the worker's list is not: that one can have ordinals without a server, and can lack members added since.
 func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
@@ -389,27 +392,24 @@ func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
 	}
 	delete(others, view.PeerID)
 
-	if size == 1 {
-		running, err := d.restores.RunningOperations(ctx, d.members[leader], d.target)
-		if err != nil || len(running) > 0 {
-			d.log.V(1).Info("The leader has not finished", "leader", leader, "running", running, "error", fmt.Sprint(err))
-			return unconfirmed
-		}
-		listed, err := d.lists(ctx, leader)
-		switch {
-		case err != nil:
-			return unconfirmed
-		case !listed:
-			return absent
-		}
-		return confirmed
+	running, err := d.restores.RunningOperations(ctx, d.members[leader], d.target)
+	if err != nil || len(running) > 0 {
+		d.log.V(1).Info("The leader has not finished", "leader", leader, "running", running, "error", fmt.Sprint(err))
+		return unconfirmed
+	}
+	listed, err := d.lists(ctx, leader)
+	switch {
+	case err != nil:
+		return unconfirmed
+	case !listed:
+		return absent
 	}
 
 	var wg sync.WaitGroup
 	var lock sync.Mutex
 	having := 1
 	for pod, endpoint := range d.members {
-		if pod == leader {
+		if pod == leader || size == 1 {
 			continue
 		}
 		wg.Go(func() {
@@ -431,16 +431,19 @@ func (d *targetRun) confirm(ctx context.Context, leader string) sighting {
 	if having <= size/2 {
 		return unconfirmed
 	}
-	d.log.Info("The target is on a majority of the members: the restore whose answer was lost succeeded", "members", size, "having", having)
+	d.log.Info("The leader has finished and a majority of the members has the target: the restore whose answer was lost succeeded",
+		"members", size, "having", having)
 	return confirmed
 }
 
-// await looks for the target until it is confirmed or limit has passed. It then returns absent, when another command may
-// be sent, or an error: a final one when the leader still lists the target without a confirmation. A restore of a name
-// that is being restored is refused without any effect, so a second command that comes too early does no harm. No other
-// error ends the wait: a leader that just restarts is one reason why an answer was lost.
+// await looks for the target until it is confirmed or limit has passed, or runningWait while the leader lists it. It then
+// returns absent, when another command may be sent, or an error: a final one when the leader still lists the target
+// without a confirmation. A restore of a name that is being restored is refused without any effect, so a second command
+// that comes too early does no harm. No other error ends the wait: a leader that just restarts is one reason why an
+// answer was lost.
 func (d *targetRun) await(ctx context.Context, limit time.Duration) (leader string, seen sighting, err error) {
 	start := d.now()
+	listed := false // at the last look that had an answer
 	for {
 		leader, seen, err = d.look(ctx)
 		if ctx.Err() != nil {
@@ -450,7 +453,11 @@ func (d *targetRun) await(ctx context.Context, limit time.Duration) (leader stri
 		if isFinal || (err == nil && seen == confirmed) {
 			return leader, seen, err
 		}
-		if d.now().Sub(start) >= limit {
+		if err == nil {
+			listed = seen == unconfirmed
+		}
+		waited := d.now().Sub(start)
+		if waited >= runningWait || (waited >= limit && !listed) {
 			if err == nil && seen == unconfirmed {
 				err = finalf("a database %q exists on the leader, not confirmed on a majority of the members", d.target)
 			}

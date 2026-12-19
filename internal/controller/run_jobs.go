@@ -296,8 +296,9 @@ func (r *RunReconciler) record(run Run, index int, name string, end jobEnd) *run
 }
 
 // addReported adds the databases that a Job of a whole restore says it worked on to the status, without their results,
-// and records how many there are in all and the digest of their list, which the first Job finds out. It returns why the run cannot go on when the
-// report does not say that beyond doubt, and changes nothing then: no name and no number is guessed.
+// and records how many there are in all and the digest of their list, which the first Job finds out. It returns why the
+// run cannot go on when the report does not say that beyond doubt, and changes nothing then: no name and no number is
+// guessed.
 func addReported(run Run, end jobEnd) *runError {
 	st, rep := run.RunStatus(), end.report
 	first, expected := len(st.Databases), int(st.ExpectedDatabases)
