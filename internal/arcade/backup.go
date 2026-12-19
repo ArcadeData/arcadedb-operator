@@ -210,7 +210,7 @@ func (d *driversClient) commandJSON(ctx context.Context, hc *http.Client, endpoi
 		return d.httpError(what, resp.StatusCode, body)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("%s: HTTP %d: unexpected response body: %w", what, resp.StatusCode, err)
+		return fmt.Errorf("%s: HTTP %d: %w: %w", what, resp.StatusCode, ErrUnreadableAnswer, err)
 	}
 	return nil
 }
@@ -309,7 +309,7 @@ func (d *driversClient) TriggerBackup(ctx context.Context, endpoint, db string) 
 		return Archive{}, fmt.Errorf("%s: %w: the answer does not name the node that wrote the archive, the server is older than 27.1.1", what, ErrUnsupported)
 	}
 	if name == "" {
-		return Archive{}, fmt.Errorf("%s: the answer names no archive file", what)
+		return Archive{}, fmt.Errorf("%s: %w: it names no archive file", what, ErrUnreadableAnswer)
 	}
 	a := Archive{FileName: name, Server: out.Server, SHA256: out.SHA256}
 	if out.Size == nil {

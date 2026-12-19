@@ -81,6 +81,10 @@ var ErrUnsupported = errors.New("arcadedb: not supported by this server version"
 // has no size and no digest. The Archive returned with it names the file and the node: delete it from there.
 var ErrArchiveNotDescribed = errors.New("arcadedb: the archive was written but cannot be described")
 
+// ErrUnreadableAnswer means the server answered a command with success, and the answer cannot be decoded or lacks what it
+// must say. From TriggerBackup: an archive was written, and nothing says under which name. Find it with ListArchives.
+var ErrUnreadableAnswer = errors.New("arcadedb: the command succeeded but its answer cannot be read")
+
 // Archive is one backup archive on a database node.
 type Archive struct {
 	FileName string
@@ -117,6 +121,7 @@ type BackupClient interface {
 	// and the node and the error is ErrArchiveNotDescribed, so the caller can delete the file from that node.
 	// A 504 from a follower that gave up waiting for the leader, and a 500 from an I/O failure of the forward, may
 	// mean the backup is still running: ErrConnectionLost. The 504 for a leader it could not connect to is a plain error.
+	// A success that cannot be decoded, or that names no file, is ErrUnreadableAnswer: an archive was written.
 	TriggerBackup(ctx context.Context, endpoint, db string) (Archive, error)
 	// OpenArchive streams the archive from the node asked, never forwarded: ask the node Archive.Server names. The
 	// size is the Content-Length, and the caller compares what it read with it.

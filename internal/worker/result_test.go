@@ -71,6 +71,7 @@ func TestReportRoundTrip(t *testing.T) {
 		{Name: "orders", Result: v1alpha1.ResultSucceeded, Size: 42, SHA256: sha64},
 		{Name: `a "b" <c> é`, Result: v1alpha1.ResultFailed, Message: "line 1\nline 2 \"x\""},
 		{Name: "left", Result: v1alpha1.ResultSucceeded, Size: 1, SHA256: sha64, LeftOnNode: "db-1", Message: "warning"},
+		{Name: "two", Result: v1alpha1.ResultFailed, LeftOnNode: "db-0,db-1"},
 	}}
 	if got := decode(t, rep); !reflect.DeepEqual(got, rep) {
 		t.Fatalf("got %+v\nwant %+v", got, rep)
@@ -95,6 +96,9 @@ func worstNames(t *testing.T) map[string][]string {
 	return out
 }
 
+// longPod is a pod name of 55 characters, the longest a StatefulSet gives its first hundred pods.
+func longPod(i int) string { return fmt.Sprintf("%s-1%d", strings.Repeat("p", 52), i) }
+
 func TestReportOfTenLongFailuresFitsTheLimit(t *testing.T) {
 	long := strings.Repeat("é\"", 10<<10/3)
 	for kind, names := range worstNames(t) {
@@ -103,7 +107,11 @@ func TestReportOfTenLongFailuresFitsTheLimit(t *testing.T) {
 			"succeeded": {Result: v1alpha1.ResultSucceeded, Size: s3Max, SHA256: sha64, Message: long},
 			// the most an item can hold: also an archive left on a pod with a name of 55 characters
 			"succeeded, archive left": {Result: v1alpha1.ResultSucceeded, Size: s3Max, SHA256: sha64, Message: long,
-				LeftOnNode: strings.Repeat("p", 52) + "-10"},
+				LeftOnNode: longPod(0)},
+			"succeeded, archives left on two pods": {Result: v1alpha1.ResultSucceeded, Size: s3Max, SHA256: sha64, Message: long,
+				LeftOnNode: longPod(0) + "," + longPod(1)},
+			"succeeded, archives left on five pods": {Result: v1alpha1.ResultSucceeded, Size: s3Max, SHA256: sha64, Message: long,
+				LeftOnNode: strings.Join([]string{longPod(0), longPod(1), longPod(2), longPod(3), longPod(4)}, ",")},
 		} {
 			t.Run(kind+"/"+state, func(t *testing.T) {
 				items := make([]Item, len(names))
@@ -155,6 +163,7 @@ func TestReportThatCannotFitIsAnErrorNotAPartialReport(t *testing.T) {
 func TestDecodeReportRefusesWhatIsNotAReport(t *testing.T) {
 	for _, s := range []string{
 		"", "null", "{}", `{"t":3,"i":[]}`, "panic: boom", `{"t":1,"i":[["orders",1`, `{"t":1,"i":[["orders","?"]]}`,
+		`{"t":1,"i":[["orders","F",0,"","3"]]}`, `{"t":1,"i":[["orders","F",0,"","x"]]}`,
 		`{"t":1,"i":[["","S"]]}`, `{"t":1,"i":[["orders"]]}`,
 	} {
 		if rep, err := DecodeReport([]byte(s)); err == nil {

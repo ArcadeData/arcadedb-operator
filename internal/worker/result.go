@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -40,7 +42,7 @@ type Item struct {
 	SHA256 string
 	// Message is the reason of a failure, or a warning.
 	Message string
-	// LeftOnNode is the pod that holds, or may hold, an archive this run did not delete.
+	// LeftOnNode names the pods, separated by commas, that hold or may hold an archive this run did not delete.
 	LeftOnNode string
 }
 
@@ -53,10 +55,12 @@ type Report struct {
 }
 
 // wireReport is the encoded form. An item is the array [name, "S" or "F", size, sha256, leftOnNode, message], without
-// its trailing empty values: field names in every item would not leave room for the names in the worst case.
+// its trailing empty values: field names in every item would not leave room for the names in the worst case. For the same
+// reason leftOnNode is a list of positions in Pods, "0,1", so that a pod name is there only once.
 type wireReport struct {
-	Total int     `json:"t"`
-	Items [][]any `json:"i"`
+	Total int      `json:"t"`
+	Pods  []string `json:"p,omitempty"`
+	Items [][]any  `json:"i"`
 	// Error replaces the items when they do not fit.
 	Error string `json:"e,omitempty"`
 }
@@ -99,13 +103,46 @@ func (r Report) Encode() []byte {
 func (r Report) encode(maxMessage int) []byte {
 	w := wireReport{Total: r.Total, Items: make([][]any, 0, len(r.Items))}
 	for _, it := range r.Items {
-		fields := []any{it.Name, wireResults[it.Result], it.Size, it.SHA256, it.LeftOnNode, shorten(it.Message, maxMessage)}
+		fields := []any{it.Name, wireResults[it.Result], it.Size, it.SHA256, w.positions(it.LeftOnNode), shorten(it.Message, maxMessage)}
 		for len(fields) > 2 && (fields[len(fields)-1] == "" || fields[len(fields)-1] == int64(0)) {
 			fields = fields[:len(fields)-1]
 		}
 		w.Items = append(w.Items, fields)
 	}
 	return marshal(w)
+}
+
+// positions replaces each pod in a comma separated list by its position in Pods, adding the new ones.
+func (w *wireReport) positions(pods string) string {
+	if pods == "" {
+		return ""
+	}
+	names := strings.Split(pods, ",")
+	for i, name := range names {
+		at := slices.Index(w.Pods, name)
+		if at < 0 {
+			at = len(w.Pods)
+			w.Pods = append(w.Pods, name)
+		}
+		names[i] = strconv.Itoa(at)
+	}
+	return strings.Join(names, ",")
+}
+
+// podNames is the inverse of positions.
+func podNames(pods []string, positions string) (string, error) {
+	if positions == "" {
+		return "", nil
+	}
+	names := strings.Split(positions, ",")
+	for i, position := range names {
+		at, err := strconv.Atoi(position)
+		if err != nil || at < 0 || at >= len(pods) {
+			return "", fmt.Errorf("no pod at position %q", position)
+		}
+		names[i] = pods[at]
+	}
+	return strings.Join(names, ","), nil
 }
 
 // marshal encodes w without the escapes of <, > and &, which take six bytes each.
@@ -142,6 +179,7 @@ func shorten(s string, limit int) string {
 func DecodeReport(b []byte) (Report, error) {
 	var w struct {
 		Total int                 `json:"t"`
+		Pods  []string            `json:"p"`
 		Items [][]json.RawMessage `json:"i"`
 		Error string              `json:"e"`
 	}
@@ -166,6 +204,10 @@ func DecodeReport(b []byte) (Report, error) {
 			if err := json.Unmarshal(field, targets[j]); err != nil {
 				return Report{}, fmt.Errorf("result %d of the worker report: %w", i, err)
 			}
+		}
+		var err error
+		if it.LeftOnNode, err = podNames(w.Pods, it.LeftOnNode); err != nil {
+			return Report{}, fmt.Errorf("result %d of the worker report: %w", i, err)
 		}
 		for name, code := range wireResults {
 			if code == result {

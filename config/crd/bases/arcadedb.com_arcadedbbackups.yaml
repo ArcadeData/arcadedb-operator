@@ -193,8 +193,9 @@ spec:
                       description: key is the object key of the archive.
                       type: string
                     leftOnNode:
-                      description: leftOnNode is the pod whose data volume still holds
-                        an archive this run could not delete.
+                      description: |-
+                        leftOnNode names the pods, separated by commas, whose data volume holds or may hold an archive
+                        this run did not delete.
                       type: string
                     message:
                       description: message explains a failure or a warning.

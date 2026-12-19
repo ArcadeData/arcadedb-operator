@@ -110,7 +110,8 @@ type DatabaseResult struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// leftOnNode is the pod whose data volume still holds an archive this run could not delete.
+	// leftOnNode names the pods, separated by commas, whose data volume holds or may hold an archive
+	// this run did not delete.
 	// +optional
 	LeftOnNode string `json:"leftOnNode,omitempty"`
 }

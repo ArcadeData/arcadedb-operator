@@ -126,6 +126,16 @@ func TestTriggerBackupOnAnOlderServerIsUnsupported(t *testing.T) {
 	}
 }
 
+func TestTriggerBackupWithAnUnreadableAnswer(t *testing.T) {
+	for _, body := range []string{`{"result":"ok","backupFi`, `<html>ok</html>`, ``, `{"result":"ok","server":"ArcadeDB_1","size":3}`} {
+		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, []byte(body)) })
+		a, err := c.TriggerBackup(context.Background(), srv.URL, "demo")
+		if !errors.Is(err, ErrUnreadableAnswer) || errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrUnsupported) || a != (Archive{}) {
+			t.Errorf("%q: archive = %+v, err = %v", body, a, err)
+		}
+	}
+}
+
 func TestTriggerBackupInProgress(t *testing.T) {
 	srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, 409, raw(t, "trigger-409.json"))

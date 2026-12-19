@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -88,6 +89,25 @@ func TestMainReportsAMissingPasswordFileAndExitsZero(t *testing.T) {
 	}
 	for _, it := range rep.Items {
 		if it.Result != v1alpha1.ResultFailed || it.Message == "" {
+			t.Fatalf("item %+v", it)
+		}
+	}
+}
+
+func TestMainObeysTheDeadlineOfTheConfiguration(t *testing.T) {
+	cfg := newEnv(t, "orders", "users").cfg
+	cfg.PasswordFile = filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(cfg.PasswordFile, []byte("pw"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.S3.Bucket, cfg.S3.Region = "b", "us-east-1"
+	cfg.Deadline = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	rep := runMain(t, logr.Discard(), cfg)
+	if len(rep.Items) != 2 {
+		t.Fatalf("report %+v", rep)
+	}
+	for _, it := range rep.Items {
+		if it.Result != v1alpha1.ResultFailed || !strings.Contains(it.Message, "time limit") {
 			t.Fatalf("item %+v", it)
 		}
 	}

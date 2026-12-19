@@ -91,6 +91,17 @@ type Config struct {
 	Databases []string `json:"databases"`
 	Offset    int      `json:"offset"`
 	Limit     int      `json:"limit"`
+	// Deadline is when the run stops itself, cleans up and reports; zero means never. The activeDeadlineSeconds of the
+	// Job must end later: Kubernetes then removes the pod, and the report can be lost with it.
+	Deadline time.Time `json:"deadline,omitzero"`
+}
+
+// bound returns the context of the run: ctx, ended by the deadline if there is one.
+func (c Config) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.Deadline.IsZero() {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, c.Deadline)
 }
 
 // LoadConfig reads and checks the Config file.
@@ -172,8 +183,8 @@ func (d Deps) withDefaults() Deps {
 // SIGTERM. It returns 1 without a usable configuration, when there is no database to report on, and when the results do
 // not fit into a report: the termination message is then an error text, which DecodeReport returns as an error.
 //
-// The grace period of the pod must leave time to finish after SIGTERM: aborting an upload takes up to 30 seconds and
-// deleting the archive up to 15.
+// The grace period of the pod, and the time between Config.Deadline and the activeDeadlineSeconds of the Job, must leave
+// time to finish: aborting an upload takes up to 30 seconds and deleting the archive up to 15.
 //
 // The logger is the one in ctx.
 func Main(ctx context.Context, configPath, terminationLog string) int {
@@ -183,6 +194,8 @@ func Main(ctx context.Context, configPath, terminationLog string) int {
 		log.Error(err, "Cannot start")
 		return 1
 	}
+	ctx, cancel := cfg.bound(ctx)
+	defer cancel()
 	encoded := execute(ctx, cfg).Encode()
 	if err := os.WriteFile(terminationLog, encoded, 0o644); err != nil {
 		log.Error(err, "Cannot write the report")
@@ -217,6 +230,7 @@ func execute(ctx context.Context, cfg Config) Report {
 type cluster struct {
 	members map[string]string
 	client  arcade.ArcadeClient
+	now     func() time.Time
 	wait    func(ctx context.Context, d time.Duration) error
 }
 
@@ -263,9 +277,11 @@ var errNoLeader = errors.New("no leader that answers")
 
 // onLeader runs ask with the pod that leads, and returns that pod and the error of ask. The answer counts only when the
 // same pod still leads afterwards, because a follower forwards some questions; otherwise ask runs again, after a pause,
-// on the leader of that moment. The wait is bounded by leaderWait and by ctx.
+// on the leader of that moment. It gives up at the first failure after leaderWait, the time of the questions included,
+// and when ctx ends.
 func (c cluster) onLeader(ctx context.Context, ask func(pod string) error) (string, error) {
-	for waited := time.Duration(0); ; waited += pollInterval {
+	start := c.now()
+	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
@@ -282,7 +298,7 @@ func (c cluster) onLeader(ctx context.Context, ask func(pod string) error) (stri
 				return pod, err
 			}
 		}
-		if waited >= leaderWait {
+		if c.now().Sub(start) >= leaderWait {
 			return "", fmt.Errorf("%w within %s: %w", errNoLeader, leaderWait, err)
 		}
 		if err := c.wait(ctx, pollInterval); err != nil {

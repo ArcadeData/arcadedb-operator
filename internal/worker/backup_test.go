@@ -26,7 +26,9 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -91,12 +93,28 @@ type env struct {
 	backup arcade.Client
 	waits  int
 	onWait func(n int)
+	// clock is the injected time; a wait moves it.
+	clockLock sync.Mutex
+	clock     time.Time
+}
+
+func (e *env) now() time.Time {
+	e.clockLock.Lock()
+	defer e.clockLock.Unlock()
+	return e.clock
+}
+
+func (e *env) pass(d time.Duration) {
+	e.clockLock.Lock()
+	defer e.clockLock.Unlock()
+	e.clock = e.clock.Add(d)
 }
 
 func newEnv(t *testing.T, databases ...string) *env {
 	t.Helper()
 	f := arcade.NewFake()
-	e := &env{t: t, client: f, backup: f, store: &recordingStore{Fake: objectstore.NewFake(), client: f, failJSON: map[string][]error{}}}
+	e := &env{t: t, client: f, backup: f, store: &recordingStore{Fake: objectstore.NewFake(), client: f, failJSON: map[string][]error{}},
+		clock: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}
 	members := map[string]string{}
 	for _, pod := range []string{db0, "db-1", "db-2"} {
 		members[pod] = pod
@@ -157,9 +175,10 @@ func (e *env) run(ctx context.Context) Report {
 	e.t.Helper()
 	return RunBackup(ctx, e.cfg, Deps{
 		Client: e.backup, Store: e.store, Log: logr.Discard(),
-		Now: func() time.Time { return time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC) },
-		Wait: func(ctx context.Context, _ time.Duration) error {
+		Now: e.now,
+		Wait: func(ctx context.Context, d time.Duration) error {
 			e.waits++
+			e.pass(d)
 			if e.waits > 5000 {
 				e.t.Fatal("the worker waits without end")
 			}
@@ -634,14 +653,186 @@ func TestLostConnectionCostsNoAttempt(t *testing.T) {
 
 func TestLostConnectionWithoutArchiveTriggersAgain(t *testing.T) {
 	e := newEnv(t, "orders")
-	for range 3 {
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost})
+	a := e.trigger("orders", "1", db0)
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+ok)
+	const list, trigger = "list-archives:db-0:orders", "trigger:db-0:orders"
+	e.wantCalls(e.calls("list", "trigger", "open", "delete"),
+		list, trigger, list, trigger, list, "open:db-0:orders:"+a.FileName, "delete:db-0:orders:"+a.FileName)
+	// The same node accepted a second trigger: the first backup is over, and it left nothing.
+	if it := rep.Items[0]; it.LeftOnNode != "" || it.Message != "" {
+		t.Fatalf("item %+v", it)
+	}
+}
+
+// mayRemainOn checks that the item warns of an archive that may be on exactly these pods.
+func mayRemainOn(t *testing.T, it Item, pods string) {
+	t.Helper()
+	if it.LeftOnNode != pods || !strings.Contains(it.Message, "may hold") {
+		t.Fatalf("no warning of an archive on %s: %+v", pods, it)
+	}
+}
+
+func TestTwoLostTriggersFailTheDatabaseAndTheNextOneHasItsTurn(t *testing.T) {
+	e := newEnv(t, "orders", "users")
+	for range 500 {
 		e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost})
 	}
-	a := e.trigger("orders", "1", db0)
+	e.trigger("users", "1", db0)
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+fail, "users"+ok)
+	e.wantCalls(e.calls("trigger"), "trigger:db-0:orders", "trigger:db-0:orders", "trigger:db-0:users")
+	mayRemainOn(t, rep.Items[0], db0)
+}
+
+func TestWaitingForARunningOperationSpendsNoAttempt(t *testing.T) {
+	e := newEnv(t, "orders")
+	for range 20 {
+		e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrInProgress})
+	}
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: errBoom}, arcade.FakeStep{Err: arcade.ErrInProgress})
+	e.trigger("orders", "1", db0)
 	e.wantResults(e.run(context.Background()), "orders"+ok)
-	const list, trigger = "list-archives:db-0:orders", "trigger:db-0:orders"
-	e.wantCalls(e.calls("list", "trigger", "open", "delete")[:10],
-		list, trigger, list, trigger, list, trigger, list, trigger, list, "open:db-0:orders:"+a.FileName)
+}
+
+func TestTwoLostTriggersAndTheirArchives(t *testing.T) {
+	for _, visible := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d visible", visible), func(t *testing.T) {
+			e := newEnv(t, "orders")
+			first, second := e.archive("orders", "1", ""), e.archive("orders", "2", "")
+			e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost},
+				arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() { e.list([]arcade.Archive{first, second}[:visible]...) }})
+			rep := e.run(context.Background())
+			e.wantResults(rep, "orders"+ok)
+			if rep.Items[0].SHA256 != first.SHA256 {
+				t.Fatalf("item %+v", rep.Items[0])
+			}
+			if visible == 1 {
+				e.wantCalls(e.calls("open", "delete"), "open:db-0:orders:"+first.FileName, "delete:db-0:orders:"+first.FileName)
+				mayRemainOn(t, rep.Items[0], db0)
+				return
+			}
+			e.wantCalls(e.calls("open", "delete"), "delete:db-0:orders:"+second.FileName,
+				"open:db-0:orders:"+first.FileName, "delete:db-0:orders:"+first.FileName)
+			if it := rep.Items[0]; it.LeftOnNode != "" || it.Message != "" {
+				t.Fatalf("item %+v", it)
+			}
+		})
+	}
+}
+
+// A refused connection or a server error says nothing about the backup that was lost before it.
+func TestPlainErrorAfterALostTriggerStillWarns(t *testing.T) {
+	e := newEnv(t, "orders")
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost}, arcade.FakeStep{Err: errBoom})
+	e.trigger("orders", "3", db0)
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+fail)
+	e.wantCalls(e.calls("trigger"), "trigger:db-0:orders", "trigger:db-0:orders")
+	mayRemainOn(t, rep.Items[0], db0)
+}
+
+// SIGTERM after two lost triggers, with one archive there: it is deleted, and the other may still come.
+func TestCleanupOfTwoLostTriggersWarnsWhenItFindsOne(t *testing.T) {
+	e := newEnv(t, "orders")
+	e.backup = &ctxClient{Client: e.client}
+	first := e.archive("orders", "1", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost},
+		arcade.FakeStep{Err: context.Canceled, Effect: func() { cancel(); e.list(first) }})
+	rep := e.run(ctx)
+	e.wantResults(rep, "orders"+fail)
+	e.wantCalls(e.calls("delete"), "delete:db-0:orders:"+first.FileName)
+	mayRemainOn(t, rep.Items[0], db0)
+}
+
+// An archive written by another node proves nothing about the node that was asked first.
+func TestAnswerFromAnotherNodeDoesNotSettleTheLostTrigger(t *testing.T) {
+	e := newEnv(t, "orders")
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost})
+	e.trigger("orders", "1", "db-2")
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+ok)
+	mayRemainOn(t, rep.Items[0], db0)
+}
+
+func TestUnreadableAnswerDeletesTheArchiveAndSpendsAnAttempt(t *testing.T) {
+	e := newEnv(t, "orders")
+	a := e.archive("orders", "1", "")
+	e.client.Script("TriggerBackup:orders",
+		arcade.FakeStep{Err: fmt.Errorf("x: %w", arcade.ErrUnreadableAnswer), Effect: func() { e.list(a) }})
+	b := e.trigger("orders", "2", db0)
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+ok)
+	e.wantCalls(e.calls("trigger", "open", "delete"), "trigger:db-0:orders", "delete:db-0:orders:"+a.FileName,
+		"trigger:db-0:orders", "open:db-0:orders:"+b.FileName, "delete:db-0:orders:"+b.FileName)
+	if rep.Items[0].LeftOnNode != "" {
+		t.Fatalf("item %+v", rep.Items[0])
+	}
+}
+
+func TestLeftOnNodeNamesEveryPodOnce(t *testing.T) {
+	e := newEnv(t, "orders")
+	e.client.Script("TriggerBackup:orders", arcade.FakeStep{Err: arcade.ErrConnectionLost, Effect: func() { e.lead("db-1") }})
+	e.trigger("orders", "1", "db-1")
+	e.client.Script("DeleteArchive:orders", arcade.FakeStep{Err: errBoom})
+	rep := e.run(context.Background())
+	e.wantResults(rep, "orders"+ok)
+	mayRemainOn(t, rep.Items[0], "db-0,db-1")
+
+	e = newEnv(t, "orders")
+	e.trigger("orders", "1", db0)
+	e.trigger("orders", "2", db0)
+	e.store.Fail(objectstore.MethodPutStream, errBoom)
+	e.client.Script("DeleteArchive:orders", arcade.FakeStep{Err: errBoom}, arcade.FakeStep{Err: errBoom})
+	if it := e.run(context.Background()).Items[0]; it.LeftOnNode != db0 {
+		t.Fatalf("item %+v", it)
+	}
+}
+
+// slowStatus is a cluster in which asking the members takes time.
+type slowStatus struct {
+	arcade.Client
+	e *env
+}
+
+func (c slowStatus) Status(ctx context.Context, endpoint string) (*arcade.Member, error) {
+	if endpoint == db0 {
+		c.e.pass(time.Minute)
+	}
+	return c.Client.Status(ctx, endpoint)
+}
+
+func TestWaitForALeaderCountsTheTimeOfTheQuestions(t *testing.T) {
+	e := newEnv(t, "orders")
+	e.lead("")
+	e.backup = slowStatus{e.client, e}
+	start := e.now()
+	e.wantResults(e.run(context.Background()), "orders"+fail)
+	if took := e.now().Sub(start); took < leaderWait || took > leaderWait+2*time.Minute {
+		t.Fatalf("gave up after %s, the bound is %s", took, leaderWait)
+	}
+}
+
+func TestDeadlineStopsTheRunAndCleansUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, "orders", "users")
+		a := e.trigger("orders", "1", db0)
+		e.trigger("users", "1", db0)
+		e.backup = blockingBody{&ctxClient{Client: e.client}, a.Size, make(chan struct{})}
+		e.cfg.Deadline = time.Now().Add(time.Hour)
+		ctx, cancel := e.cfg.bound(context.Background())
+		defer cancel()
+		rep := e.run(ctx) // the download stalls, and only the deadline ends it
+		e.wantResults(rep, "orders"+fail, "users"+fail)
+		e.wantCalls(e.calls("trigger", "delete"), "trigger:db-0:orders", "delete:db-0:orders:"+a.FileName)
+		for _, it := range rep.Items {
+			if !strings.Contains(it.Message, "time limit") || it.LeftOnNode != "" {
+				t.Fatalf("item %+v", it)
+			}
+		}
+	})
 }
 
 func TestLostConnectionWaitsForTheRunningBackup(t *testing.T) {

@@ -34,7 +34,8 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/objectstore"
 )
 
-// attempts is how often a database is tried before it is recorded as failed.
+// attempts is how often a database is tried before it is recorded as failed. Every trigger is an attempt, also one whose
+// answer was lost, except when the server refused it because an operation was running.
 const attempts = 2
 
 // Manifest is run.json, written before anything is triggered. A backup is complete when every database in it has an
@@ -61,7 +62,6 @@ type backupRun struct {
 	backups arcade.BackupClient
 	store   objectstore.Store
 	log     logr.Logger
-	now     func() time.Time
 	// versions holds the version of each pod that was found new enough.
 	versions map[string]string
 }
@@ -71,12 +71,11 @@ type backupRun struct {
 func RunBackup(ctx context.Context, cfg Config, deps Deps) Report {
 	deps = deps.withDefaults()
 	r := &backupRun{
-		cluster:  cluster{members: cfg.Members, client: deps.Client, wait: deps.Wait},
+		cluster:  cluster{members: cfg.Members, client: deps.Client, now: deps.Now, wait: deps.Wait},
 		cfg:      cfg,
 		backups:  deps.Client,
 		store:    deps.Store,
 		log:      deps.Log,
-		now:      deps.Now,
 		versions: map[string]string{},
 	}
 	if err := r.prepare(ctx); err != nil {
@@ -139,16 +138,21 @@ func failure(ctx context.Context, err error) string {
 // databaseRun is the backup of one database.
 type databaseRun struct {
 	*backupRun
-	name  string
-	log   logr.Logger
-	item  Item
+	name string
+	log  logr.Logger
+	item Item
+	// spent counts the attempts, see attempts.
+	spent int
 	notes []string
+	// left names the pods that hold, or may hold, an archive of this run.
+	left []string
 }
 
 func (r *backupRun) backup(ctx context.Context, name string) Item {
 	d := &databaseRun{backupRun: r, name: name, log: r.log.WithValues("database", name), item: Item{Name: name}}
 	var err error
-	for n := 1; n <= attempts; n++ {
+	for d.spent < attempts {
+		before := d.spent
 		if err = ctx.Err(); err == nil {
 			err = d.attempt(ctx)
 		}
@@ -157,7 +161,8 @@ func (r *backupRun) backup(ctx context.Context, name string) Item {
 			d.log.Info("Backup succeeded", "size", d.item.Size)
 			break
 		}
-		d.log.Error(err, "Backup attempt failed", "attempt", n)
+		d.spent = max(d.spent, before+1) // it can fail before any trigger
+		d.log.Error(err, "Backup attempt failed", "attempt", d.spent)
 		if ctx.Err() != nil || errors.Is(err, arcade.ErrUnsupported) || errors.Is(err, errNoLeader) {
 			break
 		}
@@ -166,6 +171,7 @@ func (r *backupRun) backup(ctx context.Context, name string) Item {
 		d.item.Result = v1alpha1.ResultFailed
 		d.notes = append([]string{failure(ctx, err)}, d.notes...)
 	}
+	d.item.LeftOnNode = strings.Join(d.left, ",")
 	d.item.Message = strings.Join(d.notes, "; ")
 	return d.item
 }
@@ -212,6 +218,10 @@ func (l *lostTriggers) archives(db string, listed []arcade.Archive, keep string)
 // asked still leads. After a change of leader the new leader's old archives would all look new, and taking one over
 // would pass off an old backup as today's. The worker then triggers again and reports that the former leader may hold
 // an archive: nothing can list the files of a node that does not lead.
+//
+// A lost trigger has spent its attempt. Looking for its archive, taking it over and waiting for a running operation
+// spend none. When the last attempt is lost too, the worker looks once more and gives up: only another trigger could
+// tell whether that backup still runs, and the server would take it as a third one.
 func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 	var lost *lostTriggers
 	waiting := false
@@ -232,7 +242,14 @@ func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 				for _, extra := range found[1:] {
 					d.remove(ctx, extra)
 				}
+				if len(found) < lost.count {
+					d.mayRemain(leader)
+				}
 				return found[0], nil
+			}
+			if d.spent >= attempts {
+				d.settle(ctx, lost, "", false)
+				return arcade.Archive{}, fmt.Errorf("no archive appeared after %d triggers: %w", lost.count, arcade.ErrConnectionLost)
 			}
 		} else {
 			asked = &lostTriggers{leader: leader, before: make(map[string]bool, len(listed))}
@@ -245,9 +262,14 @@ func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 			d.log.Info("Triggering the backup", "leader", leader)
 		}
 		a, err := d.backups.TriggerBackup(ctx, d.members[leader], d.name)
+		if !errors.Is(err, arcade.ErrInProgress) {
+			d.spent++
+		}
 		switch {
 		case err == nil, errors.Is(err, arcade.ErrArchiveNotDescribed):
-			d.settle(ctx, lost, a.FileName, true)
+			// A node runs one backup of a database at a time: an archive from the same node proves that the lost one is
+			// over. One from another node, after a change of leader, proves nothing.
+			d.settle(ctx, lost, a.FileName, a.Server == leader)
 			return a, err
 		case errors.Is(err, arcade.ErrInProgress):
 			// The lost trigger still runs, or somebody else's backup or restore does. Theirs is not taken over: it
@@ -260,13 +282,14 @@ func (d *databaseRun) obtain(ctx context.Context) (arcade.Archive, error) {
 			lost, waiting = asked, false
 			lost.count++
 			d.log.Info("The answer of the trigger was lost", "leader", leader, "reason", err.Error())
-		case errors.Is(err, arcade.ErrUnsupported):
-			// The server wrote an archive and did not say where.
+		case errors.Is(err, arcade.ErrUnsupported), errors.Is(err, arcade.ErrUnreadableAnswer):
+			// The server wrote an archive and did not say where, or not legibly.
 			asked.count++
 			d.settle(ctx, asked, "", true)
 			return arcade.Archive{}, err
 		default:
-			d.settle(ctx, lost, "", true)
+			// This trigger failed, which says nothing about a lost one before it.
+			d.settle(ctx, lost, "", false)
 			return arcade.Archive{}, err
 		}
 		err = ctx.Err()
@@ -294,8 +317,8 @@ func (d *databaseRun) list(ctx context.Context) (string, []arcade.Archive, error
 }
 
 // settle deletes what lost triggers left, except the file keep, when nobody will look for it any more. It looks once.
-// ended says that the lost backup is known not to run any more; otherwise finding nothing means little, because the
-// server finishes a backup whose client is gone, and the item says that an archive may appear.
+// ended says that an answer proved the lost backups over. Otherwise, with fewer archives than lost triggers, the item says
+// that one may remain: the server finishes a backup whose client is gone, so an archive can still appear.
 func (d *databaseRun) settle(ctx context.Context, lost *lostTriggers, keep string, ended bool) {
 	if lost == nil {
 		return
@@ -319,16 +342,22 @@ func (d *databaseRun) settle(ctx context.Context, lost *lostTriggers, keep strin
 	for _, a := range found {
 		d.remove(ctx, a)
 	}
-	if len(found) == 0 && !ended {
+	if len(found) < lost.count && !ended {
 		d.mayRemain(lost.leader)
 	}
 }
 
 // mayRemain records that pod may hold an archive that cannot be looked for.
 func (d *databaseRun) mayRemain(pod string) {
-	d.item.LeftOnNode = pod
+	d.leftOn(pod)
 	d.notes = append(d.notes, fmt.Sprintf("%s, or the leader it forwarded to, may hold an archive of a backup whose answer was lost", pod))
 	d.log.Info("An archive may be left on a database node", "server", pod)
+}
+
+func (d *databaseRun) leftOn(pod string) {
+	if !slices.Contains(d.left, pod) {
+		d.left = append(d.left, pod)
+	}
 }
 
 // detached returns a context for a cleanup: it outlives ctx, which SIGTERM cancels, and has its own short limit.
@@ -345,7 +374,7 @@ func (d *databaseRun) remove(ctx context.Context, a arcade.Archive) {
 		err = d.backups.DeleteArchive(deleting, endpoint, d.name, a.FileName)
 	}
 	if err != nil {
-		d.item.LeftOnNode = a.Server
+		d.leftOn(a.Server)
 		d.notes = append(d.notes, fmt.Sprintf("the archive %s was not deleted from %s: %v", a.FileName, a.Server, err))
 		d.log.Error(err, "Cannot delete the archive", "file", a.FileName, "server", a.Server)
 		return
