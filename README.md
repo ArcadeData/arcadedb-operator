@@ -593,9 +593,10 @@ When something breaks:
   condition says that the pod has not started.
 - When the connection to the server breaks, for example because the leader restarts, the worker looks for what the server
   did before it tries again. A restore then waits **ten minutes** for the database to appear before it sends the command
-  again, so it takes that much longer. After a lost answer, a restore counts as `Succeeded` only when the server has finished it and a majority of the members has the
-  database. If that cannot be confirmed within an hour, the restore is `Failed`, although the server may still finish it.
-  The message says so. Look for the database before you try again.
+  again, so it takes that much longer. It does the same when the server answers that it does not know the outcome. Such a
+  restore counts as `Succeeded` only when the server has finished it and a majority of the members has the database. If
+  that cannot be confirmed, the restore is `Failed`, although the server may still finish it. The message says so. Look
+  for the database before you try again.
 - An archive can stay on the volume of a database pod: when a running backup is deleted or reaches its `timeout` while the
   server writes, when the leader changes or restarts at that moment, or when a worker is killed without notice (node lost, out
   of memory). `leftOnNode` or the message of the database says so, and after a deletion the Event `Cancelled`. Look in

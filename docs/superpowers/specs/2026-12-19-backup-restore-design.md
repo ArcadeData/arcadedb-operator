@@ -120,6 +120,7 @@ any more, still lists it, and a majority of the members lists it too. A member t
 count. That the target exists is not enough: the leader lists a restored database before it is replicated, and drops it
 again when the replication fails. If the leader does not list the target, the restore is tried again. If it lists it without
 the confirmation for an hour, the restore is `Failed`, with a message that the server may still finish it.
+An answer that says the outcome is unknown (the Raft entry was sent and not confirmed) counts as a lost one.
 
 **Results.** A Job reports through its container termination message, which Kubernetes limits to 4096 bytes, so each Job
 handles up to 10 databases and a run uses as many Jobs as it needs, one after the other **(call)**. Job names derive
