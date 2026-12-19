@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -119,6 +120,7 @@ func (r *RunReconciler) claimRun(ctx context.Context, c *v1alpha1.ArcadeDBCluste
 		return true, nil
 	}
 	c.Status.ActiveRun = &ref
+	claimedLate(c, ref, metav1.NewTime(r.Now()))
 	if err := r.Status().Update(ctx, c); err != nil {
 		return false, fmt.Errorf("claim cluster %s: %w", c.Name, err)
 	}

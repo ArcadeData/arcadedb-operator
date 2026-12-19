@@ -193,9 +193,9 @@ type TLSSpec struct {
 type UpgradePolicy struct {
 	// preUpgradeBackup takes a backup of every database before an upgrade that changes the image. Until it
 	// has succeeded the pods keep their template, also the changes of it that have nothing to do with the
-	// image. When it fails the upgrade is paused, whatever pauseOnFailure says, until the annotation
-	// arcadedb.com/resume-upgrade asks for another one. Needs spec.backup (enforced on the cluster spec,
-	// where both fields are visible).
+	// image. When it fails, or does not start within stepTimeout, the upgrade is paused, whatever
+	// pauseOnFailure says, until the annotation arcadedb.com/resume-upgrade asks for another try. Needs
+	// spec.backup (enforced on the cluster spec, where both fields are visible).
 	// +optional
 	PreUpgradeBackup bool `json:"preUpgradeBackup,omitempty"`
 
@@ -291,6 +291,17 @@ type PreUpgradeState struct {
 	// phase is Backup, Paused, Ready or Started.
 	// +kubebuilder:validation:Enum=Backup;Paused;Ready;Started
 	Phase string `json:"phase"`
+	// keptImage is the image the pods keep until the backup has succeeded.
+	// +optional
+	KeptImage string `json:"keptImage,omitempty"`
+	// startedAt is when the wait for the start of the backup began. The upgrade is paused when it takes longer than
+	// upgradePolicy.stepTimeout. The time moves on while another run, a scale-down or a restart of pods is at work.
+	// +optional
+	StartedAt metav1.Time `json:"startedAt,omitzero"`
+	// notStarted is true when the upgrade is paused because the backup did not start in time. The upgrade goes on
+	// by itself if that backup starts after all.
+	// +optional
+	NotStarted bool `json:"notStarted,omitempty"`
 	// message says why the upgrade is paused.
 	// +optional
 	Message string `json:"message,omitempty"`

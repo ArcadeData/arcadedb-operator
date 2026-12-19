@@ -87,7 +87,7 @@ func (r *ArcadeDBClusterReconciler) gateUpgrade(ctx context.Context, c *v1alpha1
 	switch {
 	case p == nil:
 		return r.closeGate(ctx, c, have, want, replicas)
-	case p.Phase == v1alpha1.PreUpgradeReady && have == want && have == c.Status.LastCompletedImage:
+	case p.Phase == v1alpha1.PreUpgradeReady && have == want && have == p.KeptImage:
 		// Set back before the template changed, or after that and before a pod was replaced.
 		c.Status.PreUpgrade = nil
 		return upgradeGate{}, r.storeGate(ctx, c)
@@ -97,10 +97,7 @@ func (r *ArcadeDBClusterReconciler) gateUpgrade(ctx context.Context, c *v1alpha1
 		if err := r.followImage(ctx, c, want); err != nil {
 			return upgradeGate{}, err
 		}
-		if c.Status.PreUpgrade.Phase == v1alpha1.PreUpgradePaused {
-			return r.stayPaused(ctx, c, have, annotated)
-		}
-		return r.awaitBackup(ctx, c, have)
+		return r.holdGate(ctx, c, have, annotated)
 	case annotated && p.Phase == v1alpha1.PreUpgradePaused:
 		// Nothing is wanted any more. The annotation was meant for this pause and goes first: it must not skip a later one.
 		return upgradeGate{}, r.dropResume(ctx, c)
@@ -122,11 +119,27 @@ func (r *ArcadeDBClusterReconciler) closeGate(ctx context.Context, c *v1alpha1.A
 		// The upgrade would not start. A backup taken now would be old by then, and keep other runs out until then.
 		return upgradeGate{image: have, reason: reasonNeedsThreeMembers, msg: needsThreeMembersMsg}, nil
 	}
-	c.Status.PreUpgrade = newAttempt(c, want)
+	c.Status.PreUpgrade = r.newAttempt(c, have, want)
 	if err := r.storeGate(ctx, c); err != nil {
 		return upgradeGate{}, err
 	}
 	return r.awaitBackup(ctx, c, have)
+}
+
+// holdGate goes on with the attempt that is stored, or with a pause.
+func (r *ArcadeDBClusterReconciler) holdGate(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have string, annotated bool) (upgradeGate, error) {
+	p := c.Status.PreUpgrade
+	if p.Phase == v1alpha1.PreUpgradeBackup && annotated && c.Status.Upgrade == nil {
+		// Nothing is paused that it could resume: it must not skip a later pause. With an upgrade open it may be meant for that one.
+		return upgradeGate{}, r.dropResume(ctx, c)
+	}
+	if p.Phase == v1alpha1.PreUpgradeBackup || p.NotStarted {
+		g, err := r.awaitBackup(ctx, c, have)
+		if err != nil || c.Status.PreUpgrade.Phase != v1alpha1.PreUpgradePaused {
+			return g, err
+		}
+	}
+	return r.stayPaused(ctx, c, have, annotated)
 }
 
 // followImage keeps status.preUpgrade.image in line with the spec. The backup stays the same.
@@ -138,55 +151,93 @@ func (r *ArcadeDBClusterReconciler) followImage(ctx context.Context, c *v1alpha1
 	return r.storeGate(ctx, c)
 }
 
-// stayPaused keeps the gate closed until the resume annotation asks for a new attempt.
+// stayPaused keeps the gate closed until the resume annotation asks for another try. A backup that did not start in time is
+// waited for once more, under the same name: a second one beside it would also run, whenever the cluster lets it.
 func (r *ArcadeDBClusterReconciler) stayPaused(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have string, annotated bool) (upgradeGate, error) {
 	p := c.Status.PreUpgrade
 	if !annotated {
 		return pausedGate(c, have), nil
 	}
-	previous := p.BackupName
-	c.Status.PreUpgrade = newAttempt(c, p.Image)
-	c.Status.PreUpgrade.Resumed = true
+	msg := "Resumed the upgrade with a new backup instead of " + p.BackupName
+	if p.NotStarted {
+		msg = "Resumed the wait for backup " + p.BackupName
+		waitAgain(p, r.metaNow())
+	} else {
+		p = r.newAttempt(c, have, p.Image)
+		c.Status.PreUpgrade = p
+	}
+	p.Resumed = true
 	if err := r.storeGate(ctx, c); err != nil {
 		return upgradeGate{}, err
 	}
-	r.event(c, corev1.EventTypeNormal, "UpgradeResumed", "Resumed the upgrade with a new backup instead of "+previous)
+	r.event(c, corev1.EventTypeNormal, "UpgradeResumed", msg)
 	return upgradeGate{}, r.dropResume(ctx, c)
 }
 
-// awaitBackup creates the backup named in the status, or finds it, and opens the gate once it has succeeded.
+// waitAgain ends the pause for a backup that did not start in time.
+func waitAgain(p *v1alpha1.PreUpgradeState, now metav1.Time) {
+	p.Phase, p.NotStarted, p.Message, p.StartedAt = v1alpha1.PreUpgradeBackup, false, "", now
+}
+
+// findBackup returns the backup named in the status, nil when it was deleted, and creates it when that was not done yet.
+// refused says that err is the answer to the creation.
+func (r *ArcadeDBClusterReconciler) findBackup(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (b *v1alpha1.ArcadeDBBackup, refused bool, err error) {
+	p := c.Status.PreUpgrade
+	b = &v1alpha1.ArcadeDBBackup{}
+	err = r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: p.BackupName}, b)
+	switch {
+	case apierrors.IsNotFound(err) && p.BackupUID != "":
+		return nil, false, nil
+	case apierrors.IsNotFound(err):
+		b = preUpgradeBackup(c)
+		if err := r.Create(ctx, b); err != nil {
+			return nil, true, err
+		}
+		actionsTotal.WithLabelValues("pre_upgrade_backup").Inc()
+		r.event(c, corev1.EventTypeNormal, "PreUpgradeBackup", fmt.Sprintf("Created backup %s before the upgrade to %s", b.Name, p.Image))
+	case err != nil:
+		return nil, false, err
+	case p.BackupUID != "" && b.UID != p.BackupUID:
+		return nil, false, nil
+	}
+	return b, false, nil
+}
+
+// awaitBackup creates the backup named in the status, or finds it, and opens the gate once it has succeeded. During a pause
+// for a backup that did not start in time it only looks what became of it.
 func (r *ArcadeDBClusterReconciler) awaitBackup(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have string) (upgradeGate, error) {
 	p := c.Status.PreUpgrade
-	b := &v1alpha1.ArcadeDBBackup{}
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: p.BackupName}, b)
-	gone, created := apierrors.IsNotFound(err), false
-	if gone && p.BackupUID == "" {
-		b = preUpgradeBackup(c)
-		err = r.Create(ctx, b)
-		gone, created = false, err == nil
+	if p.Phase == v1alpha1.PreUpgradePaused && p.BackupUID == "" {
+		// It could not be created. The next try is up to the resume annotation.
+		return pausedGate(c, have), nil
 	}
+	b, refused, err := r.findBackup(ctx, c)
 	switch {
-	case gone, err == nil && p.BackupUID != "" && b.UID != p.BackupUID:
-		return r.pauseForBackup(ctx, c, have, "was deleted", "")
 	case err != nil:
-		g := waitingGate(c, have, "it cannot be read or created: "+err.Error())
+		why := "it cannot be read or created: " + bounded(err.Error(), quotedBackupMessage)
+		g := waitingGate(c, have, why)
+		if refused {
+			var stored error
+			if g, stored = r.awaitStart(ctx, c, have, why); stored != nil || g.reason == reasonPaused {
+				return g, stored
+			}
+		}
 		if !apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
-			g.err = fmt.Errorf("backup %s before the upgrade: %w", p.BackupName, err)
+			g.err = fmt.Errorf("backup %s before the upgrade: %w", c.Status.PreUpgrade.BackupName, err)
 		}
 		return g, nil
+	case b == nil:
+		return r.pauseForBackup(ctx, c, have, "was deleted", "")
 	case !metav1.IsControlledBy(b, c):
 		return r.pauseForBackup(ctx, c, have, "exists and does not belong to this cluster", "")
 	}
 	if p.BackupUID == "" {
-		p.BackupUID = b.UID
+		// The time it took to create it does not count.
+		p.BackupUID, p.StartedAt = b.UID, r.metaNow()
 		if err := r.storeGate(ctx, c); err != nil {
 			return upgradeGate{}, err
 		}
 		p = c.Status.PreUpgrade
-	}
-	if created {
-		actionsTotal.WithLabelValues("pre_upgrade_backup").Inc()
-		r.event(c, corev1.EventTypeNormal, "PreUpgradeBackup", fmt.Sprintf("Created backup %s before the upgrade to %s", b.Name, p.Image))
 	}
 
 	reason, msg := "", "it has not started"
@@ -196,14 +247,50 @@ func (r *ArcadeDBClusterReconciler) awaitBackup(ctx context.Context, c *v1alpha1
 	switch {
 	case b.Status.Phase == v1alpha1.PhaseSucceeded, b.Status.Phase == v1alpha1.PhaseFailed && reason == reasonNoDatabases:
 		// The leader said that it has no database: there is nothing to lose, and no backup of it could ever succeed.
-		p.Phase = v1alpha1.PreUpgradeReady
+		p.Phase, p.NotStarted, p.Message = v1alpha1.PreUpgradeReady, false, ""
 		return upgradeGate{}, r.storeGate(ctx, c)
 	case runFinished(b.Status.Phase):
 		return r.pauseForBackup(ctx, c, have, fmt.Sprintf("ended %s (%s: %s)", b.Status.Phase, reason, msg), reason)
 	case !b.DeletionTimestamp.IsZero():
 		return r.pauseForBackup(ctx, c, have, "was deleted", "")
+	case p.Phase == v1alpha1.PreUpgradePaused:
+		// When it starts after all, its claim ends the pause: see claimRun.
+		return pausedGate(c, have), nil
+	case b.Status.Phase == v1alpha1.PhaseRunning:
+		// From here on its own timeout ends the wait.
+		return waitingGate(c, have, msg), nil
 	}
-	return waitingGate(c, have, msg), nil
+	return r.awaitStart(ctx, c, have, msg)
+}
+
+// awaitStart waits for a backup that has not started, and pauses the upgrade after upgradePolicy.stepTimeout: what keeps it
+// from starting may never end by itself, such as a cluster that the new image is meant to repair. The time that something
+// else is at work does not count. It is taken off in steps of at least half the timeout, not with a status write on every
+// look, so that at least the other half is left when that work ends.
+func (r *ArcadeDBClusterReconciler) awaitStart(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have, why string) (upgradeGate, error) {
+	p, limit := c.Status.PreUpgrade, stepTimeout(c)
+	waited, busy := r.now().Sub(p.StartedAt.Time), r.clusterAtWork(c)
+	switch {
+	case p.StartedAt.IsZero(), busy && waited > limit/2:
+		p.StartedAt = r.metaNow()
+		if err := r.storeGate(ctx, c); err != nil {
+			return upgradeGate{}, err
+		}
+	case !busy && waited > limit:
+		p.NotStarted = true
+		return r.pauseWith(ctx, c, have, fmt.Sprintf("did not start within %s: %s; set annotation %s=\"true\" to wait for it once more, "+
+			"or upgradePolicy.preUpgradeBackup to false to upgrade without it", limit, why, AnnotationResumeUpgrade))
+	}
+	return waitingGate(c, have, why), nil
+}
+
+// clusterAtWork reports whether the backup waits for something that comes to an end: another run, by its timeout, a
+// scale-down, or the restart of a pod for another change. Such a restart counts as long as no step of it timed out, also
+// with pauseOnFailure false, where a stuck one goes on looking for something to do and never pauses.
+func (r *ArcadeDBClusterReconciler) clusterAtWork(c *v1alpha1.ArcadeDBCluster) bool {
+	run, u := c.Status.ActiveRun, c.Status.Upgrade
+	return (run != nil && !ownBackup(c, *run)) || c.Status.ScaleDown != nil ||
+		(u != nil && u.CurrentPod != "" && len(u.TimedOut) == 0 && !paused(c) && !r.stepTimedOut(c, u))
 }
 
 // pauseForBackup stops the upgrade until the resume annotation asks for another backup. It does so whatever
@@ -211,13 +298,18 @@ func (r *ArcadeDBClusterReconciler) awaitBackup(ctx context.Context, c *v1alpha1
 // the others. To go past the backup would change the data with nothing to go back to, which is what the option is there to
 // prevent. Who does not want that turns the option off.
 func (r *ArcadeDBClusterReconciler) pauseForBackup(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have, problem, reason string) (upgradeGate, error) {
-	p := c.Status.PreUpgrade
 	wayOut := fmt.Sprintf("set annotation %s=\"true\" to take another one", AnnotationResumeUpgrade)
 	if reason == reasonServerTooOld {
 		wayOut = "set upgradePolicy.preUpgradeBackup to false for this upgrade"
 	}
+	c.Status.PreUpgrade.NotStarted = false
+	return r.pauseWith(ctx, c, have, problem+"; "+wayOut)
+}
+
+func (r *ArcadeDBClusterReconciler) pauseWith(ctx context.Context, c *v1alpha1.ArcadeDBCluster, have, problem string) (upgradeGate, error) {
+	p := c.Status.PreUpgrade
 	p.Phase = v1alpha1.PreUpgradePaused
-	p.Message = fmt.Sprintf("backup %s %s; %s", p.BackupName, problem, wayOut)
+	p.Message = fmt.Sprintf("backup %s %s", p.BackupName, problem)
 	if err := r.storeGate(ctx, c); err != nil {
 		return upgradeGate{}, err
 	}
@@ -266,8 +358,8 @@ func (r *ArcadeDBClusterReconciler) upgradeBehindGate(
 }
 
 // imageInUse returns the image in the pod template, and the replicas of the StatefulSet. The image is empty for a new
-// cluster. When somebody deleted the StatefulSet before the upgrade started, its pods and data are still of the last
-// completed image.
+// cluster. When somebody deleted the StatefulSet before the upgrade started, its pods and data are still of the image that
+// is kept for the backup, or of the last completed one.
 func (r *ArcadeDBClusterReconciler) imageInUse(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (image string, replicas int32, err error) {
 	sts := &appsv1.StatefulSet{}
 	err = r.reader().Get(ctx, client.ObjectKeyFromObject(c), sts)
@@ -278,7 +370,10 @@ func (r *ArcadeDBClusterReconciler) imageInUse(ctx context.Context, c *v1alpha1.
 		return "", 0, fmt.Errorf("get StatefulSet: %w", err)
 	}
 	p := c.Status.PreUpgrade
-	if c.Status.Upgrade != nil || (p != nil && p.Phase != v1alpha1.PreUpgradeBackup && p.Phase != v1alpha1.PreUpgradePaused) {
+	switch {
+	case p != nil && (p.Phase == v1alpha1.PreUpgradeBackup || p.Phase == v1alpha1.PreUpgradePaused):
+		return p.KeptImage, c.Spec.Replicas, nil
+	case p != nil, c.Status.Upgrade != nil:
 		return "", 0, nil
 	}
 	return c.Status.LastCompletedImage, c.Spec.Replicas, nil
@@ -291,6 +386,9 @@ func (r *ArcadeDBClusterReconciler) imageUpgradeOpen(ctx context.Context, c *v1a
 		return last != "" && last != have, nil
 	}
 	// It started before the operator recorded images. Other changes of the template restart pods too, but on the same image.
+	// When the operator was updated after the last pod was replaced, and before it saw the upgrade complete, no pod has another
+	// image: that reads as not open, and the next image gets its backup. Every pod is on the image in the template then, so
+	// the backup is one of that version, as it would be had the upgrade been seen to complete.
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(c.Namespace), client.MatchingLabels(resources.SelectorLabels(c))); err != nil {
 		return false, fmt.Errorf("list pods: %w", err)
@@ -307,11 +405,11 @@ func (r *ArcadeDBClusterReconciler) imageUpgradeOpen(ctx context.Context, c *v1a
 
 // newAttempt names a backup that does not exist yet. The name comes from the uid of the cluster and the resourceVersion the
 // attempt is stored from: that write succeeds once, so no two attempts share a name, in this upgrade or a later one.
-func newAttempt(c *v1alpha1.ArcadeDBCluster, image string) *v1alpha1.PreUpgradeState {
+func (r *ArcadeDBClusterReconciler) newAttempt(c *v1alpha1.ArcadeDBCluster, have, want string) *v1alpha1.PreUpgradeState {
 	sum := sha256.Sum256([]byte(string(c.UID) + "/" + c.ResourceVersion))
 	suffix := "-preupgrade-" + hex.EncodeToString(sum[:])[:nameHashLength]
 	return &v1alpha1.PreUpgradeState{
-		Image: image, Phase: v1alpha1.PreUpgradeBackup,
+		Image: want, KeptImage: have, Phase: v1alpha1.PreUpgradeBackup, StartedAt: r.metaNow(),
 		BackupName: shortened(c.Name, validation.DNS1123SubdomainMaxLength-len(suffix)) + suffix,
 	}
 }
@@ -328,18 +426,38 @@ func preUpgradeBackup(c *v1alpha1.ArcadeDBCluster) *v1alpha1.ArcadeDBBackup {
 	}
 }
 
+// ownBackup reports whether ref is the backup of the stored attempt.
+func ownBackup(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) bool {
+	p := c.Status.PreUpgrade
+	return p != nil && ref.Kind == kindBackup && ref.Name == p.BackupName && (p.BackupUID == "" || p.BackupUID == ref.UID)
+}
+
 // isPreUpgradeBackup reports whether ref is the backup the upgrade of the cluster waits for.
 func isPreUpgradeBackup(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) bool {
-	p := c.Status.PreUpgrade
-	return p != nil && p.Phase == v1alpha1.PreUpgradeBackup && ref.Kind == kindBackup && ref.Name == p.BackupName &&
-		(p.BackupUID == "" || p.BackupUID == ref.UID)
+	return ownBackup(c, ref) && c.Status.PreUpgrade.Phase == v1alpha1.PreUpgradeBackup
+}
+
+// claimedLate ends, in the write of the claim, a pause because the backup ref did not start in time: nothing failed, and the
+// upgrade goes on with it. From that write on no other run gets between this backup and the upgrade. Until then it waits its
+// turn like any other run.
+func claimedLate(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef, now metav1.Time) {
+	if p := c.Status.PreUpgrade; ownBackup(c, ref) && p.Phase == v1alpha1.PreUpgradePaused && p.NotStarted {
+		waitAgain(p, now)
+	}
 }
 
 // preUpgradeGoesFirst reports whether the cluster is kept for the backup before an upgrade, or for the start of that
-// upgrade: the backup has to be the newest state before it. While the upgrade is paused for lack of one, other runs may go.
+// upgrade: the backup has to be the newest state before it. While the upgrade is paused for lack of one, other runs may go,
+// and also while it waits for somebody to allow the restart of two members, which may take for ever. The start of the
+// upgrade and a claim still exclude each other then, as both are one write from the resourceVersion that was read.
 func preUpgradeGoesFirst(c *v1alpha1.ArcadeDBCluster) bool {
 	p := c.Status.PreUpgrade
-	return p != nil && (p.Phase == v1alpha1.PreUpgradeBackup || p.Phase == v1alpha1.PreUpgradeReady)
+	if p == nil {
+		return false
+	}
+	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
+	return p.Phase == v1alpha1.PreUpgradeBackup ||
+		(p.Phase == v1alpha1.PreUpgradeReady && (up == nil || up.Reason != reasonNeedsThreeMembers))
 }
 
 // startPreUpgrade records, in the write that starts the upgrade, that its backup has served.

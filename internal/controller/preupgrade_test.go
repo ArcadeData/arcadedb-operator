@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -60,6 +61,11 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		allowKey  = "arcadedb.com/allow-disruptive-upgrade"
 	)
 	var (
+		// staleAt is the number of the next status write of the cluster that gets a conflict, because somebody else changed
+		// the object just before; 0 is none. staleHit says that it happened.
+		staleAt  int
+		staleHit bool
+
 		name string
 		fake *arcade.Fake
 		rec  *record.FakeRecorder
@@ -108,6 +114,16 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 				return write(func() error { return c.Delete(ctx, obj, opts...) })
 			},
 			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if cluster, ok := obj.(*v1alpha1.ArcadeDBCluster); ok && staleAt > 0 {
+					if staleAt--; staleAt == 0 {
+						staleHit = true
+						other := cluster.DeepCopy()
+						other.Labels = map[string]string{"touched": rand.String(8)}
+						if err := k8sClient.Patch(ctx, other, client.MergeFrom(cluster)); err != nil {
+							return err
+						}
+					}
+				}
 				return write(func() error { return c.SubResource(sub).Update(ctx, obj, opts...) })
 			},
 		})
@@ -126,6 +142,7 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		rec = record.NewFakeRecorder(5000)
 		now = start
 		writesLeft = -1
+		staleAt, staleHit = 0, false
 		createError = nil
 		startOperator()
 	})
@@ -345,7 +362,7 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 	}
 	resume := func() {
 		GinkgoHelper()
-		change(func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{resumeKey: "true"} })
+		change(func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{resumeKey: annotationOn} })
 	}
 	option := func(on bool) {
 		GinkgoHelper()
@@ -433,8 +450,11 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		Expect(b.Spec.Databases).To(BeEmpty())
 		Expect(b.Spec.Destination).To(Equal(&getCluster().Spec.Backup.Destination))
 		Expect(b.Spec.Timeout.Duration).To(Equal(12 * time.Hour))
-		Expect(getCluster().Status.PreUpgrade).To(Equal(&v1alpha1.PreUpgradeState{
-			Image: image(newVersion), BackupName: b.Name, BackupUID: b.UID, Phase: v1alpha1.PreUpgradeBackup}))
+		state := getCluster().Status.PreUpgrade
+		Expect(state.StartedAt.Time).To(BeTemporally("==", start))
+		state.StartedAt = metav1.Time{}
+		Expect(state).To(Equal(&v1alpha1.PreUpgradeState{
+			Image: image(newVersion), KeptImage: image(oldVersion), BackupName: b.Name, BackupUID: b.UID, Phase: v1alpha1.PreUpgradeBackup}))
 		up := condition(v1alpha1.ConditionUpgrading)
 		Expect(up.Status).To(Equal(metav1.ConditionTrue))
 		Expect(up.Reason).To(Equal("WaitingForBackup"))
@@ -695,13 +715,13 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 
 	It("says that the option has to be turned off when the server is too old to be backed up", func() {
 		startCluster(nil, "a")
-		fake.Versions[member(0)] = "26.12.1"
+		fake.Versions[member(0)] = testVersion
 		setVersion(newVersion)
 		reconcileCluster()
 		b := theBackup()
 		reconcileBackup(b)
 		reconcileCluster()
-		expectPaused(b, "ServerTooOld", "26.12.1", "preUpgradeBackup to false")
+		expectPaused(b, "ServerTooOld", testVersion, "preUpgradeBackup to false")
 		option(false)
 		settle()
 		Expect(podImages()).To(Equal([]string{image(newVersion)}))
@@ -924,10 +944,14 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		Expect(condition(v1alpha1.ConditionUpgrading).Message).To(ContainSubstring(b))
 		Expect(templateOf()).To(Equal(held))
 
-		now = now.Add(time.Hour)
+		By("the backup gets time of its own after the restart has paused")
+		now = now.Add(6 * time.Minute)
+		reconcileCluster()
+		now = now.Add(5 * time.Minute)
 		reconcileCluster()
 		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
 		Expect(condition(v1alpha1.ConditionUpgrading).Message).To(ContainSubstring(b))
+		Expect(getCluster().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradeBackup))
 		other := userBackup("other")
 		reconcileBackup(other)
 		Expect(phaseOf(other)).To(Equal(v1alpha1.PhasePending), "the paused restart lets runs go, the wanted backup does not")
@@ -958,7 +982,7 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		other := userBackup("other")
 		succeed(other)
 
-		change(func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: "true"} })
+		change(func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: annotationOn} })
 		reconcileCluster()
 		succeed(theBackup())
 		settle()
@@ -1008,6 +1032,387 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		reconcileCluster()
 		Expect(stsImage()).To(Equal(image(oldVersion)))
 		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+	})
+
+	// loseQuorum makes the two followers stop answering; the returned function brings them back.
+	loseQuorum := func() func() {
+		fake.Lock()
+		defer fake.Unlock()
+		for _, i := range []int{1, 2} {
+			fake.Errors[member(i)] = errors.New("connection refused")
+		}
+		return func() {
+			fake.Lock()
+			defer fake.Unlock()
+			clear(fake.Errors)
+		}
+	}
+	expectNotStarted := func(b, why string) {
+		GinkgoHelper()
+		expectPaused(b+" did not start within 10m0s", why, resumeKey, "preUpgradeBackup to false")
+		Expect(getCluster().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradePaused))
+	}
+
+	It("pauses when the backup does not start because the cluster is not Available, and goes on when it starts after all", func() {
+		startCluster(nil, "a")
+		comeBack := loseQuorum()
+		reconcileCluster()
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		now = start.Add(10 * time.Minute)
+		reconcileCluster()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+		now = now.Add(time.Second)
+		for range 3 {
+			reconcileCluster()
+			expectNotStarted(b, "to be Available")
+		}
+
+		By("resuming waits once more for the same backup")
+		resume()
+		reconcileCluster()
+		Expect(getCluster().Annotations).NotTo(HaveKey(resumeKey))
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+		Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+		Expect(theBackup()).To(Equal(b))
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileCluster()
+		expectNotStarted(b, "to be Available")
+
+		By("the cluster recovers: the claim of the backup ends the pause and keeps other runs out")
+		comeBack()
+		reconcileCluster()
+		expectNotStarted(b, "to be Available")
+		reconcileBackup(b)
+		Expect(phaseOf(b)).To(Equal(v1alpha1.PhaseRunning))
+		Expect(getCluster().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradeBackup))
+		succeed(b)
+		other := userBackup("other")
+		reconcileBackup(other)
+		Expect(phaseOf(other)).To(Equal(v1alpha1.PhasePending))
+		settle()
+		Expect(podImages()).To(Equal([]string{image(newVersion)}))
+		Expect(ownBackups()).To(Equal([]string{b}))
+		expectQuiet()
+	})
+
+	It("takes a new backup on resume when the one that did not start was deleted or failed since", func() {
+		startCluster(nil, "a")
+		comeBack := loseQuorum()
+		reconcileCluster()
+		setVersion(newVersion)
+		reconcileCluster()
+		first := theBackup()
+		reconcileBackup(first)
+		now = now.Add(11 * time.Minute)
+		reconcileCluster()
+		expectNotStarted(first, "to be Available")
+		Expect(k8sClient.Delete(bg, getBackup(first))).To(Succeed())
+		reconcileBackup(first)
+		resume()
+		reconcileCluster()
+		second := theBackup()
+		Expect(second).NotTo(Equal(first))
+
+		reconcileBackup(second)
+		now = now.Add(11 * time.Minute)
+		reconcileCluster()
+		expectNotStarted(second, "to be Available")
+		comeBack()
+		fake.Versions[member(0)] = testVersion
+		reconcileCluster()
+		reconcileBackup(second)
+		reconcileCluster()
+		expectPaused(second, "ServerTooOld")
+	})
+
+	It("pauses when the backup cannot be created, and resuming tries again under the same name", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		createError = apierrors.NewForbidden(v1alpha1.SchemeGroupVersion.WithResource("arcadedbbackups").GroupResource(), "x", errors.New("exceeded quota"))
+		_, err := cr.Reconcile(bg, reconcile.Request{NamespacedName: nsName(name)})
+		Expect(err).To(MatchError(ContainSubstring("exceeded quota")))
+		b := getCluster().Status.PreUpgrade.BackupName
+		now = now.Add(10*time.Minute + time.Second)
+		for range 3 {
+			reconcileCluster()
+			expectNotStarted(b, "exceeded quota")
+		}
+		createError = nil
+		reconcileCluster()
+		Expect(ownBackups()).To(BeEmpty(), "nothing is created while it is paused")
+		resume()
+		reconcileCluster()
+		Expect(theBackup()).To(Equal(b))
+		succeed(b)
+		settle()
+		expectQuiet()
+	})
+
+	It("says how a new cluster with a wrong image gets the right one", func() {
+		Expect(k8sClient.Create(bg, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-root", Namespace: testNamespace},
+			StringData: map[string]string{resources.RootPasswordKey: testPassword},
+		})).To(Succeed())
+		Expect(k8sClient.Create(bg, &v1alpha1.ArcadeDBCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: v1alpha1.ArcadeDBClusterSpec{Version: oldVersion, Replicas: 3, CredentialsSecret: name + "-root",
+				Backup:        &v1alpha1.BackupDefaults{Destination: v1alpha1.S3Destination{Bucket: "first-image", CredentialsSecretRef: "s3-keys"}},
+				UpgradePolicy: v1alpha1.UpgradePolicy{PreUpgradeBackup: true}},
+		})).To(Succeed())
+		reconcileCluster()
+		kubernetes(false)
+		reconcileCluster()
+		Expect(getCluster().Status.LastCompletedImage).To(BeEmpty())
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileCluster()
+		expectNotStarted(b, "to be Available")
+		option(false)
+		reconcileCluster()
+		Expect(stsImage()).To(Equal(image(newVersion)))
+		Expect(getCluster().Status.PreUpgrade).To(BeNil())
+	})
+
+	It("pauses when a stuck restart without pauseOnFailure keeps the backup from starting", func() {
+		startCluster(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.PauseOnFailure = new(false) }, "a")
+		change(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("900Gi")}
+		})
+		for range 10 {
+			reconcileCluster()
+			kubernetes(false)
+			if u := getCluster().Status.Upgrade; u != nil && u.Step == stepWaitReady {
+				break
+			}
+		}
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		for range 10 {
+			now = now.Add(4 * time.Minute)
+			reconcileCluster()
+		}
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Reason).To(Equal("UpgradePaused"))
+		Expect(deg.Message).To(And(ContainSubstring(b+" did not start within 10m0s"), ContainSubstring("preUpgradeBackup to false")))
+		Expect(stsImage()).To(Equal(image(oldVersion)))
+	})
+
+	It("does not pause while another run or a scale-down is at work, and does not write each time it looks", func() {
+		startCluster(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 }, "a")
+		other := userBackup("long")
+		reconcileBackup(other)
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		reconcileCluster()
+		before := getCluster().ResourceVersion
+		for range 4 {
+			now = now.Add(time.Minute)
+			reconcileCluster()
+		}
+		Expect(getCluster().ResourceVersion).To(Equal(before))
+		for range 20 {
+			now = now.Add(3 * time.Minute)
+			reconcileCluster()
+			Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+		}
+
+		By("a scale-down wanted together with the backup goes first")
+		change(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 4 })
+		reconcileCluster()
+		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("WaitingForRun"))
+		succeed(other)
+		reconcileBackup(b)
+		Expect(phaseOf(b)).To(Equal(v1alpha1.PhasePending))
+		reconcileCluster()
+		Expect(getCluster().Status.ScaleDown).NotTo(BeNil())
+		// No peer is listed as gone in this fixture, so the scale-down stays at work until the peers say so.
+		for range 10 {
+			now = now.Add(3 * time.Minute)
+			reconcileCluster()
+			Expect(getCluster().Status.ScaleDown).NotTo(BeNil())
+			Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+			reconcileBackup(b)
+			Expect(phaseOf(b)).To(Equal(v1alpha1.PhasePending))
+		}
+		Expect(stsImage()).To(Equal(image(oldVersion)))
+
+		By("the scale-down ends, and the backup starts")
+		fake.Lock()
+		for i := range 4 {
+			fake.Members[member(0)].Peers = append(fake.Members[member(0)].Peers, arcade.Peer{ID: member(i), Address: member(i) + ".headless:2434"})
+		}
+		delete(fake.Members, member(4))
+		fake.Unlock()
+		for range 10 {
+			reconcileCluster()
+			if getCluster().Status.ScaleDown == nil {
+				break
+			}
+		}
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
+		Expect(k8sClient.Delete(bg, getPod(4), client.GracePeriodSeconds(0))).To(Succeed())
+		reconcileCluster()
+		Expect(getCluster().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradeBackup))
+		succeed(b)
+		settle()
+		Expect(podImages()).To(Equal([]string{image(newVersion)}))
+	})
+
+	DescribeTable("lets other runs go while the upgrade waits for the permission to restart two members", func(scaled bool) {
+		startCluster(func(c *v1alpha1.ArcadeDBCluster) {
+			if !scaled {
+				c.Spec.Replicas = 2
+				c.Annotations = map[string]string{allowKey: annotationOn}
+			}
+		}, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		succeed(b)
+		if scaled {
+			change(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+			fake.Lock()
+			for i := range 2 {
+				fake.Members[member(0)].Peers = append(fake.Members[member(0)].Peers, arcade.Peer{ID: member(i), Address: member(i) + ".headless:2434"})
+			}
+			fake.Unlock()
+			for range 10 {
+				reconcileCluster()
+			}
+			Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+			Expect(k8sClient.Delete(bg, getPod(2), client.GracePeriodSeconds(0))).To(Succeed())
+			fake.Lock()
+			delete(fake.Members, member(2))
+			fake.Unlock()
+		} else {
+			change(func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = nil })
+		}
+		reconcileCluster()
+		kubernetes(true)
+		reconcileCluster()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("NeedsThreeMembers"))
+		Expect(getCluster().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradeReady))
+		first := userBackup("first")
+		succeed(first)
+
+		By("with the permission, a claim and the start still exclude each other")
+		second := userBackup("second")
+		reconcileBackup(second)
+		Expect(phaseOf(second)).To(Equal(v1alpha1.PhaseRunning))
+		change(func(c *v1alpha1.ArcadeDBCluster) { c.Annotations = map[string]string{allowKey: annotationOn} })
+		reconcileCluster()
+		Expect(getCluster().Status.Upgrade).To(BeNil())
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForRun"))
+		third := userBackup("third")
+		succeed(second)
+		reconcileBackup(third)
+		Expect(phaseOf(third)).To(Equal(v1alpha1.PhasePending))
+		stale := getCluster()
+		reconcileCluster()
+		Expect(getCluster().Status.Upgrade).NotTo(BeNil())
+		stale.Status.Conditions = nil
+		stale.Status.PreUpgrade = nil
+		_, err := br.claimRun(bg, stale, v1alpha1.RunRef{Kind: kindBackup, Name: "x", UID: "x"})
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		settle()
+		Expect(podImages()).To(Equal([]string{image(newVersion)}))
+		expectQuiet()
+	},
+		Entry("after the annotation was removed", false),
+		Entry("after a scale-down to two", true),
+	)
+
+	It("holds the pause when the resume annotation was set while the backup was still at work", func() {
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		resume()
+		reconcileCluster()
+		Expect(getCluster().Annotations).NotTo(HaveKey(resumeKey))
+		fail(b)
+		for range 3 {
+			reconcileCluster()
+			expectPaused(b)
+		}
+		Expect(theBackup()).To(Equal(b))
+	})
+
+	It("keeps the old image of a cluster that never recorded one when somebody deletes the StatefulSet", func() {
+		startCluster(nil, "a")
+		c := getCluster()
+		c.Status.LastCompletedImage = ""
+		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		for _, paused := range []bool{false, true} {
+			if paused {
+				fail(b)
+				reconcileCluster()
+				expectPaused(b)
+			}
+			Expect(getCluster().Status.LastCompletedImage).To(BeEmpty())
+			Expect(k8sClient.Delete(bg, getSts())).To(Succeed())
+			reconcileCluster()
+			Expect(stsImage()).To(Equal(image(oldVersion)))
+			Expect(getCluster().Status.PreUpgrade.BackupName).To(Equal(b))
+		}
+	})
+
+	It("makes one backup per attempt whichever of its status writes is stale", func() {
+		startCluster(nil, "a")
+		total := 0
+		versions := []string{newVersion, badVersion}
+		for n := 1; ; n++ {
+			By(fmt.Sprintf("a conflict on write %d of each phase", n))
+			staleHit = false
+			stale := func() { staleAt = n }
+			setVersion(versions[n%2])
+			stale()
+			reconcileCluster()
+			total++
+			Expect(ownBackups()).To(HaveLen(total))
+			first := getCluster().Status.PreUpgrade.BackupName
+			staleAt = 0
+			fail(first)
+			stale()
+			reconcileCluster()
+			Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+			resume()
+			stale()
+			reconcileCluster()
+			total++
+			Expect(ownBackups()).To(HaveLen(total))
+			Expect(getCluster().Annotations).NotTo(HaveKey(resumeKey))
+			second := getCluster().Status.PreUpgrade.BackupName
+			Expect(second).NotTo(Equal(first))
+			staleAt = 0
+			succeed(second)
+			stale()
+			reconcileCluster()
+			Expect(stsImage()).To(Equal(image(versions[n%2])))
+			staleAt = 0
+			settle()
+			Expect(ownBackups()).To(HaveLen(total))
+			expectQuiet()
+			if !staleHit {
+				Expect(n).To(BeNumerically(">", 2))
+				return
+			}
+			Expect(n).To(BeNumerically("<", 20))
+		}
 	})
 
 	// The operator stops after each of its writes in turn, and another one goes on.
