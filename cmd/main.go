@@ -17,11 +17,14 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -44,6 +47,7 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 	"github.com/ArcadeData/arcadedb-operator/internal/controller"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/worker"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -96,8 +100,28 @@ func managerOptions(
 	}
 }
 
+// workerCommand is the first argument that makes the image run a backup or restore Job instead of the operator.
+const workerCommand = "worker"
+
+func isWorker(args []string) bool { return len(args) > 1 && args[1] == workerCommand }
+
+// runWorker runs the Job until it is done or told to stop, and returns the exit code.
+func runWorker() int {
+	opts := zapOptions()
+	log := zap.New(zap.UseFlagOptions(&opts))
+	ctrl.SetLogger(log)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	ctx = ctrl.LoggerInto(ctx, log.WithName(workerCommand))
+	return worker.Main(ctx, os.Getenv(worker.ConfigEnv), worker.TerminationLog)
+}
+
 // nolint:gocyclo
 func main() {
+	if isWorker(os.Args) {
+		os.Exit(runWorker())
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var enableLeaderElection bool

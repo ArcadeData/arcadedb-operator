@@ -31,6 +31,12 @@ const (
 	PhaseFailed          = "Failed"
 )
 
+// Values of DatabaseResult.Result.
+const (
+	ResultSucceeded = "Succeeded"
+	ResultFailed    = "Failed"
+)
+
 // S3Destination is an S3 (or S3-compatible) location and how to reach it. All references are in the
 // namespace of the resource that holds the destination.
 // +kubebuilder:validation:XValidation:rule="has(self.credentialsSecretRef) != has(self.serviceAccountName)",message="set exactly one of credentialsSecretRef and serviceAccountName"

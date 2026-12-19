@@ -49,6 +49,21 @@ func TestCacheOptionsRejectsAList(t *testing.T) {
 	}
 }
 
+func TestOnlyTheFirstArgumentSelectsTheWorker(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"worker"}, true},
+		{nil, false},
+		{[]string{"--leader-elect", "worker"}, false},
+	} {
+		if got := isWorker(append([]string{"/manager"}, c.args...)); got != c.want {
+			t.Errorf("%v: %t", c.args, got)
+		}
+	}
+}
+
 func TestLoggingIsProductionByDefault(t *testing.T) {
 	opts := zapOptions()
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
