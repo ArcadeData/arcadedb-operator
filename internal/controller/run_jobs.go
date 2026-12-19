@@ -1,0 +1,296 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/objectstore"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/worker"
+)
+
+func jobMessage(st *v1alpha1.RunStatus, name string, index int) string {
+	first := index * worker.MaxDatabases
+	return fmt.Sprintf("Job %s works on databases %d to %d of %d", name, first+1, min(first+worker.MaxDatabases, len(st.Databases)), len(st.Databases))
+}
+
+// nextJob is the index of the first Job that has a database without a result, -1 when all have one.
+func nextJob(dbs []v1alpha1.DatabaseResult) int {
+	i := slices.IndexFunc(dbs, func(d v1alpha1.DatabaseResult) bool { return d.Result == "" })
+	if i < 0 {
+		return -1
+	}
+	return i / worker.MaxDatabases
+}
+
+// jobDatabases returns the part of the list that the Job with the given index works on.
+func jobDatabases(st *v1alpha1.RunStatus, index int) []v1alpha1.DatabaseResult {
+	first := index * worker.MaxDatabases
+	return st.Databases[first:min(first+worker.MaxDatabases, len(st.Databases))]
+}
+
+// failWithoutResult marks the databases that have no result yet as failed.
+func failWithoutResult(dbs []v1alpha1.DatabaseResult, message string) {
+	for i := range dbs {
+		if dbs[i].Result == "" {
+			dbs[i].Result, dbs[i].Message = v1alpha1.ResultFailed, message
+		}
+	}
+}
+
+func failJob(st *v1alpha1.RunStatus, index int, message string) {
+	failWithoutResult(jobDatabases(st, index), message)
+}
+
+// createJob creates the ConfigMap and the Job with the given index. refused is an answer that trying again cannot
+// change.
+func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.ArcadeDBCluster, index int, deadline time.Time) (refused, err error) {
+	cfg := run.WorkerConfig()
+	cfg.Deadline = deadline
+	cfg.Members = make(map[string]string, len(c.Status.Members))
+	for _, m := range c.Status.Members {
+		cfg.Members[m.Pod] = r.Endpoint(c, ordinalOf(m.Pod))
+	}
+	st := run.RunStatus()
+	cfg.Databases = make([]string, len(st.Databases))
+	for i, d := range st.Databases {
+		cfg.Databases[i] = d.Name
+	}
+	job, cm := resources.WorkerJob(resources.RunInfo{
+		Owner: run.Object(), Kind: run.Kind(), PasswordSecret: c.Spec.CredentialsSecret,
+		Destination: *st.Destination, Worker: cfg, Now: r.Now(),
+	}, index, r.WorkerImage)
+
+	err = r.Create(ctx, cm)
+	if apierrors.IsAlreadyExists(err) {
+		// Left by a reconcile that did not get to the Job.
+		existing := &corev1.ConfigMap{}
+		if err = r.APIReader.Get(ctx, client.ObjectKeyFromObject(cm), existing); err == nil && !metav1.IsControlledBy(existing, run.Object()) {
+			return fmt.Errorf("a ConfigMap %s exists that does not belong to this run", cm.Name), nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create ConfigMap %s: %w", cm.Name, err)
+	}
+	err = r.Create(ctx, job)
+	if apierrors.IsInvalid(err) {
+		return fmt.Errorf("the API server refused Job %s: %w", job.Name, err), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create Job %s: %w", job.Name, err)
+	}
+	logf.FromContext(ctx).Info("Created a Job", "job", job.Name, "cluster", c.Name)
+	return nil, nil
+}
+
+// workerPods lists the pods of the run, of one Job when job is not empty.
+func (r *RunReconciler) workerPods(ctx context.Context, run Run, job string) ([]corev1.Pod, error) {
+	labels := client.MatchingLabels{resources.RunUIDLabel: string(run.Object().GetUID())}
+	if job != "" {
+		labels[resources.JobLabel] = job
+	}
+	pods := &corev1.PodList{}
+	if err := r.APIReader.List(ctx, pods, client.InNamespace(run.Object().GetNamespace()), labels); err != nil {
+		return nil, fmt.Errorf("list the pods of the run: %w", err)
+	}
+	return pods.Items, nil
+}
+
+func workerState(p *corev1.Pod) corev1.ContainerState {
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == resources.WorkerContainerName {
+			return cs.State
+		}
+	}
+	return corev1.ContainerState{}
+}
+
+// podEnded reports whether the worker in the pod has stopped for good.
+func podEnded(p *corev1.Pod) bool {
+	return workerState(p).Terminated != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+}
+
+// jobFinished returns the condition that ended the Job, nil while it can still start a pod.
+func jobFinished(job *batchv1.Job) *batchv1.JobCondition {
+	for i, cond := range job.Status.Conditions {
+		if cond.Status == corev1.ConditionTrue && (cond.Type == batchv1.JobComplete || cond.Type == batchv1.JobFailed) {
+			return &job.Status.Conditions[i]
+		}
+	}
+	return nil
+}
+
+// jobEnd is what a Job left: a report, or the reason there is none.
+type jobEnd struct {
+	over   bool
+	report worker.Report
+	err    error
+	// at is when the worker stopped, if known.
+	at time.Time
+}
+
+// observeJob reads the report from the termination message, whatever the exit code and the Job status say.
+func observeJob(job *batchv1.Job, pods []corev1.Pod) jobEnd {
+	if len(pods) == 0 {
+		cond := jobFinished(job)
+		if cond == nil {
+			return jobEnd{}
+		}
+		return jobEnd{over: true, at: cond.LastTransitionTime.Time,
+			err: fmt.Errorf("the pod of Job %s is gone without a report (%s)", job.Name, joinNonEmpty(cond.Reason, cond.Message))}
+	}
+	end := jobEnd{over: true}
+	for i := range pods {
+		p := &pods[i]
+		if !podEnded(p) {
+			return jobEnd{}
+		}
+		t := workerState(p).Terminated
+		if t == nil {
+			end.err = fmt.Errorf("pod %s ended without a report (%s)", p.Name, joinNonEmpty(p.Status.Reason, p.Status.Message))
+			continue
+		}
+		end.at = t.FinishedAt.Time
+		if t.Message == "" {
+			end.err = fmt.Errorf("pod %s ended without a report (%s, exit code %d)", p.Name, t.Reason, t.ExitCode)
+			continue
+		}
+		report, err := worker.DecodeReport([]byte(t.Message))
+		if err == nil {
+			return jobEnd{over: true, report: report, at: end.at}
+		}
+		end.err = fmt.Errorf("pod %s: %w", p.Name, err)
+	}
+	return end
+}
+
+func joinNonEmpty(parts ...string) string {
+	parts = slices.DeleteFunc(parts, func(s string) bool { return s == "" })
+	if len(parts) == 0 {
+		return "no reason given"
+	}
+	return strings.Join(parts, ": ")
+}
+
+// collect records the results of a Job. A database counts only with exactly one result under its own name; every other
+// one assigned to the Job has failed. It reports whether any did.
+func (r *RunReconciler) collect(run Run, index int, name string, end jobEnd) (failed bool) {
+	st := run.RunStatus()
+	items := map[string][]worker.Item{}
+	for _, it := range end.report.Items {
+		items[it.Name] = append(items[it.Name], it)
+	}
+	l := run.WorkerConfig().Location
+	dbs := jobDatabases(st, index)
+	for i := range dbs {
+		d := &dbs[i]
+		switch found := items[d.Name]; {
+		case d.Result != "":
+		case end.err != nil:
+			d.Result, d.Message = v1alpha1.ResultFailed, end.err.Error()+mayBeLeft
+		case len(found) != 1:
+			d.Result = v1alpha1.ResultFailed
+			d.Message = fmt.Sprintf("Job %s reported no result for this database", name)
+			if len(found) > 1 {
+				d.Message = fmt.Sprintf("Job %s reported more than one result for this database", name)
+			}
+		default:
+			it := found[0]
+			d.Result, d.Size, d.SHA256, d.Message, d.LeftOnNode = it.Result, it.Size, it.SHA256, it.Message, it.LeftOnNode
+			if it.Result == v1alpha1.ResultSucceeded {
+				d.Key = objectstore.Key(l.Prefix, l.Namespace, l.Cluster, l.Run, d.Name, ".zip")
+			}
+		}
+		failed = failed || d.Result != v1alpha1.ResultSucceeded
+	}
+	return failed
+}
+
+// podProblem says what the pods of an unfinished Job are doing, with the reason Kubernetes gives for one that does not
+// start.
+func podProblem(pods []corev1.Pod) string {
+	for i := range pods {
+		p := &pods[i]
+		if podEnded(p) {
+			continue
+		}
+		state := workerState(p)
+		if state.Running != nil {
+			return fmt.Sprintf("pod %s is running", p.Name)
+		}
+		for _, cond := range p.Status.Conditions {
+			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
+				return fmt.Sprintf("pod %s is not scheduled: %s", p.Name, joinNonEmpty(cond.Reason, cond.Message))
+			}
+		}
+		if w := state.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" {
+			return fmt.Sprintf("pod %s cannot start: %s", p.Name, joinNonEmpty(w.Reason, w.Message))
+		}
+		return fmt.Sprintf("pod %s has not started; a missing Secret or key keeps it from starting", p.Name)
+	}
+	return "it has no pod yet"
+}
+
+// stopJobs deletes the Jobs of the run that can still do something, and reports whether none can any more and every
+// worker has stopped. A Job is deleted in the foreground: it is there until its pods are gone, and starts no new one.
+func (r *RunReconciler) stopJobs(ctx context.Context, run Run) (stopped bool, err error) {
+	jobs := &batchv1.JobList{}
+	if err := r.APIReader.List(ctx, jobs, client.InNamespace(run.Object().GetNamespace()),
+		client.MatchingLabels{resources.RunUIDLabel: string(run.Object().GetUID())}); err != nil {
+		return false, fmt.Errorf("list the Jobs of the run: %w", err)
+	}
+	pods, err := r.workerPods(ctx, run, "")
+	if err != nil {
+		return false, err
+	}
+	stopped = true
+	podsOf := map[string]int{}
+	for i := range pods {
+		podsOf[pods[i].Labels[resources.JobLabel]]++
+		stopped = stopped && podEnded(&pods[i])
+	}
+	workersEnded := stopped
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		if job.DeletionTimestamp.IsZero() {
+			// With a backoff limit of 0 a Job whose pod ended starts no other one, also before its status says so.
+			if jobFinished(job) != nil || (workersEnded && podsOf[job.Name] > 0) {
+				continue
+			}
+			err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &job.UID})
+			if client.IgnoreNotFound(err) != nil {
+				return false, fmt.Errorf("delete Job %s: %w", job.Name, err)
+			}
+			logf.FromContext(ctx).Info("Stopping a Job", "job", job.Name)
+		}
+		stopped = false
+	}
+	return stopped, nil
+}

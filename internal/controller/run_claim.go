@@ -1,0 +1,99 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+)
+
+// nextRun decides which of the Pending runs of a cluster goes next: the oldest, then the first by name.
+func nextRun(pending []Run) Run {
+	if len(pending) == 0 {
+		return nil
+	}
+	return slices.MinFunc(pending, func(a, b Run) int {
+		return cmp.Or(a.Object().GetCreationTimestamp().Compare(b.Object().GetCreationTimestamp().Time),
+			strings.Compare(a.Object().GetName(), b.Object().GetName()))
+	})
+}
+
+// pendingRuns returns the runs of the cluster that did not start yet, also those no reconcile has seen.
+func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBCluster) ([]Run, error) {
+	list := &v1alpha1.ArcadeDBBackupList{}
+	if err := r.APIReader.List(ctx, list, client.InNamespace(c.Namespace)); err != nil {
+		return nil, fmt.Errorf("list backups: %w", err)
+	}
+	var runs []Run
+	for i := range list.Items {
+		b := &list.Items[i]
+		if b.Spec.ClusterRef == c.Name && b.DeletionTimestamp.IsZero() && (b.Status.Phase == "" || b.Status.Phase == v1alpha1.PhasePending) {
+			runs = append(runs, backupRun{b})
+		}
+	}
+	return runs, nil
+}
+
+// runBlocked returns why ref may not hold the claim on the cluster now, or "": another run holds it, or pods are being
+// removed or upgraded. A paused upgrade restarts nothing, so it does not block.
+func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {
+	switch {
+	case c.Status.ActiveRun != nil && *c.Status.ActiveRun != ref:
+		return reasonWaitingForRun, "waiting for " + describeRun(c.Status.ActiveRun) + " to finish"
+	case c.Status.ScaleDown != nil:
+		return reasonWaitingForScaleDown, "waiting for the scale-down of the cluster to finish"
+	case c.Status.Upgrade != nil && !paused(c):
+		return reasonWaitingForUpgrade, "waiting for the upgrade of the cluster to finish"
+	}
+	return "", ""
+}
+
+// claimRun records ref as the active run of the cluster and reports whether ref holds the claim. It is one write from
+// the resourceVersion c was read with. An upgrade or a scale-down starts, and a paused upgrade goes on, with such a write
+// too, before it touches a pod: of two that decided on the same read, one gets a conflict, and nothing happens twice.
+func (r *RunReconciler) claimRun(ctx context.Context, c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (bool, error) {
+	if reason, _ := runBlocked(c, ref); reason != "" {
+		return false, nil
+	}
+	if c.Status.ActiveRun != nil {
+		return true, nil
+	}
+	c.Status.ActiveRun = &ref
+	if err := r.Status().Update(ctx, c); err != nil {
+		return false, fmt.Errorf("claim cluster %s: %w", c.Name, err)
+	}
+	return true, nil
+}
+
+// releaseRun gives the claim back if ref holds it. Like claimRun, it fails on a stale read.
+func (r *RunReconciler) releaseRun(ctx context.Context, c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) error {
+	if c.Status.ActiveRun == nil || *c.Status.ActiveRun != ref {
+		return nil
+	}
+	c.Status.ActiveRun = nil
+	if err := r.Status().Update(ctx, c); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("release cluster %s: %w", c.Name, err)
+	}
+	return nil
+}
