@@ -105,7 +105,8 @@ Restore, per database: check that the target does not exist, presign a GET URL, 
 on the leader, and read its progress stream to the end.
 
 **Lost connections (call).** The server finishes an operation even if its client disconnects. The Job therefore waits
-until that operation is no longer in progress. A backup is then triggered again. A restore is a success if the target
+until that operation is no longer in progress. For a backup it then takes over the archive that run left (the oldest one
+that was not listed before the trigger), or triggers again if there is none. A restore is a success if the target
 now exists, because the server puts a restored database in place only once it is whole; otherwise it is tried again.
 
 **Results.** A Job reports through its container termination message, which Kubernetes limits to 4096 bytes, so each Job
