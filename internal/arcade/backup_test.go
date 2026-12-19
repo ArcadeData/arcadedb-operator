@@ -325,6 +325,27 @@ func TestRestoreErrorEventKeepsTheMessageWithoutTheQuery(t *testing.T) {
 	}
 }
 
+// The leader restored the database and handed it to Raft, and does not know whether the cluster has taken it.
+func TestRestoreWithAnUnknownOutcome(t *testing.T) {
+	for exception, unknown := range map[string]bool{
+		"com.arcadedb.server.ha.raft.ReplicationDispatchedTimeoutException": true,
+		"com.arcadedb.exception.TransactionOutcomeUnknownException":         true,
+		"com.arcadedb.server.ha.raft.MajorityCommittedAllFailedException":   true,
+		"com.arcadedb.exception.TransactionCommittedRemotelyException":      true,
+		"com.arcadedb.exception.TransactionException":                       false,
+		"com.arcadedb.network.binary.ServerIsNotTheLeaderException":         false,
+	} {
+		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(`data: {"status":"error","message":"it failed","exception":"` + exception + `"}` + "\n\n"))
+		})
+		err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil)
+		if err == nil || errors.Is(err, ErrOutcomeUnknown) != unknown || !strings.Contains(err.Error(), "it failed") {
+			t.Errorf("%s: err = %v", exception, err)
+		}
+	}
+}
+
 func TestRestoreStreamWithoutAResultIsAConnectionLost(t *testing.T) {
 	srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

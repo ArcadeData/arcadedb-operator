@@ -454,6 +454,17 @@ func urlSecrets(restoreURL string) []string {
 	return secrets
 }
 
+// outcomeUnknown tells from the class of a server exception that a change was handed to Raft and may be committed: nobody
+// knows (the first two), or a majority has it and another member did not confirm it (the last two).
+func outcomeUnknown(exception string) bool {
+	switch exception[strings.LastIndex(exception, ".")+1:] {
+	case "TransactionOutcomeUnknownException", "ReplicationDispatchedTimeoutException",
+		"TransactionCommittedRemotelyException", "MajorityCommittedAllFailedException":
+		return true
+	}
+	return false
+}
+
 // restoreError maps a non-2xx answer to a restore. The server names the exception also when it conceals the detail.
 func (d *driversClient) restoreError(what, db string, code int, body []byte, secrets []string) error {
 	err := d.forwardedError(what, code, body, secrets...)
@@ -523,6 +534,9 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 				// The leader's own error events always name an exception. One without is the follower's: its relay
 				// broke or its deadline passed, and the restore may still be running on the leader.
 				return fmt.Errorf("%s: %w: %s", what, ErrConnectionLost, d.scrub(event.Message, secrets...))
+			}
+			if outcomeUnknown(event.Exception) {
+				return fmt.Errorf("%s: %w: %s", what, ErrOutcomeUnknown, d.scrub(event.Message, secrets...))
 			}
 			return fmt.Errorf("%s: %s", what, d.scrub(event.Message, secrets...))
 		}

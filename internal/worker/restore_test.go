@@ -736,6 +736,26 @@ func TestLostConnectionRetriesWhenItDoesNot(t *testing.T) {
 	}
 }
 
+// The server can answer that it does not know whether the cluster took the database: the worker looks, as after a lost
+// answer, also when that was the last attempt.
+func TestUnknownOutcomeIsLookedFor(t *testing.T) {
+	unknown := fmt.Errorf("restore: %w", arcade.ErrOutcomeUnknown)
+
+	e := newRestoreEnv(t, "orders")
+	e.stored("orders")
+	e.client.Script(restoreOrders, arcade.FakeStep{Err: errBoom},
+		arcade.FakeStep{Err: unknown, Effect: func() { e.listedBy(db0, db1) }})
+	e.wantItems(e.restore(context.Background()), 1, "orders"+ok)
+	e.wantCalls(e.calls("restore"), "restore:db-0:orders", "restore:db-0:orders")
+
+	e = newRestoreEnv(t, "orders")
+	e.stored("orders")
+	e.client.Script(restoreOrders, arcade.FakeStep{Err: errBoom}, arcade.FakeStep{Err: unknown})
+	rep := e.restore(context.Background())
+	e.wantItems(rep, 1, "orders"+fail)
+	e.wantMessage(rep, stillFinish)
+}
+
 func TestAtMostTwoRestoreCommands(t *testing.T) {
 	lost, running, broken := arcade.ErrConnectionLost, arcade.ErrInProgress, errBoom
 	for _, answers := range [][]error{{lost, lost}, {lost, running}, {running, lost}, {running, running}, {broken, broken}, {lost, broken}} {

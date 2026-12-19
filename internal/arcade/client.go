@@ -76,6 +76,10 @@ var ErrInProgress = errors.New("arcadedb: operation already in progress")
 // nothing was sent, is a plain error, and a cancelled context is the context's own error.
 var ErrConnectionLost = errors.New("arcadedb: connection lost before the answer")
 
+// ErrOutcomeUnknown means the server answered that it does not know whether the cluster has taken the restored database,
+// or that only a part of the members confirmed it. As after ErrConnectionLost, the caller looks before it repeats.
+var ErrOutcomeUnknown = errors.New("arcadedb: the server does not know the outcome")
+
 // ErrUnsupported means the server is too old to answer the call: it has no download endpoint, or its answer to
 // trigger backup lacks the fields the operator needs.
 var ErrUnsupported = errors.New("arcadedb: not supported by this server version")
@@ -145,8 +149,9 @@ type BackupClient interface {
 	// Restore creates the database from the archive at url and reads the server's progress stream to its end; it
 	// returns nil only after the success message. A follower forwards the command to the leader. The server refuses a
 	// name that exists (ErrDatabaseExists), an address it does not fetch from (ErrURLRefused), and any restore while an
-	// operation on the same name is running (ErrInProgress): none of the three changes anything. progress gets each line
-	// with any URL reduced to scheme, host and path; no error and no line has a secret part of the URL.
+	// operation on the same name is running (ErrInProgress): none of the three changes anything. After ErrOutcomeUnknown
+	// the database may be there, or appear later. progress gets each line with any URL reduced to scheme, host and path;
+	// no error and no line has a secret part of the URL.
 	Restore(ctx context.Context, endpoint, db, url string, progress func(string)) error
 }
 

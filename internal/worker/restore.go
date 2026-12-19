@@ -202,7 +202,8 @@ type targetRun struct {
 	selection
 	log  logr.Logger
 	item Item
-	// lost says that the answer to a restore command did not arrive: the server may have done it, or may still do it.
+	// lost says that the answer to a restore command did not arrive, or that the server answered that it does not know the
+	// outcome: the server may have done it, or may still do it.
 	lost bool
 	// foreign says that a command was refused because somebody else was working on a database of this name, before any
 	// answer was lost. A target that appears after that can be theirs.
@@ -227,7 +228,7 @@ func (r *restoreRun) restore(ctx context.Context, s selection) Item {
 	d.log.Error(err, "Restore failed")
 	d.item = Item{Name: s.target, Result: v1alpha1.ResultFailed, Message: failure(ctx, notRestored, err)}
 	if d.lost {
-		d.item.Message += "; the answer to a restore command did not arrive: the server may still finish it, look for the database before you try again"
+		d.item.Message += "; the outcome of a restore command is not known: the server may still finish it, look for the database before you try again"
 	}
 	return d.item
 }
@@ -278,7 +279,7 @@ func (d *targetRun) attempt(ctx context.Context) error {
 	case ctx.Err() != nil:
 		d.lost = true
 		return err
-	case errors.Is(err, arcade.ErrConnectionLost):
+	case errors.Is(err, arcade.ErrConnectionLost), errors.Is(err, arcade.ErrOutcomeUnknown):
 		d.lost = true
 	case errors.Is(err, arcade.ErrInProgress):
 		d.foreign = d.foreign || !d.lost
