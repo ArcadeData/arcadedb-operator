@@ -317,19 +317,31 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 	})
 
 	t.Run("the leader dies during a restore", func(t *testing.T) {
-		r := createRestore(t, ns, "cut", v1alpha1.RestoreSource{BackupRef: "moved"},
-			v1alpha1.RestoreDatabase{Name: db, TargetName: "copy"})
-		killPod(t, ns, waitRestoring(t, ns, "copy", r))
-		// The worker looks ten minutes for what the lost command did before it sends another one.
-		waitFor(t, 10*time.Minute+runTimeout, "the end of the restore", func() (bool, string) {
-			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(r), r); err != nil {
-				t.Fatal(err)
+		// A restore takes a few seconds, so the server can have answered before it dies. Such a restore must be right
+		// too, but it proves nothing here: only the log of the worker says that the answer was lost.
+		for try := range 4 {
+			target := fmt.Sprintf("copy%d", try)
+			r := restoreAndKill(t, ns, db, target)
+			// The worker looks ten minutes for what the lost command did before it sends another one.
+			waitFor(t, 10*time.Minute+runTimeout, "the end of the restore", func() (bool, string) {
+				if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(r), r); err != nil {
+					t.Fatal(err)
+				}
+				return finished(r.Status.Phase), describeStatus(&r.Status.RunStatus)
+			})
+			wantPhase(t, r, v1alpha1.PhaseSucceeded, "1 databases")
+			waitAvailable(t, ns, 3)
+			checkRecords(t, ns, podNames(3), map[string]int{target: records, db: records})
+			log, err := kubectl("-n", ns, "logs", "-l", "arcadedb.com/run-uid="+string(r.UID), "--tail=-1")
+			if err != nil {
+				t.Fatalf("read the log of the worker: %v: %s", err, log)
 			}
-			return finished(r.Status.Phase), describeStatus(&r.Status.RunStatus)
-		})
-		wantPhase(t, r, v1alpha1.PhaseSucceeded, "1 databases")
-		waitAvailable(t, ns, 3)
-		checkRecords(t, ns, podNames(3), map[string]int{"copy": records, db: records})
+			if strings.Contains(log, "connection lost before the answer") {
+				return
+			}
+			t.Logf("%s: the server had answered before it died", r.Name)
+		}
+		t.Error("no restore lost its answer")
 	})
 	noSecretShown(t, ns)
 }
@@ -539,8 +551,8 @@ func startBackup(t *testing.T, ns, name string) (b *v1alpha1.ArcadeDBBackup, pod
 	return b, pod
 }
 
-// waitRestoring waits until a server restores the database, and returns its pod, which leads.
-func waitRestoring(t *testing.T, ns, db string, run client.Object) string {
+// restoreAndKill restores db of the backup "moved" under the name target, and kills the server once it is at work.
+func restoreAndKill(t *testing.T, ns, db, target string) *v1alpha1.ArcadeDBRestore {
 	t.Helper()
 	cl := arcade.NewDriversClient("root", rootPassword, nil)
 	urls := map[string]string{}
@@ -549,31 +561,31 @@ func waitRestoring(t *testing.T, ns, db string, run client.Object) string {
 		defer pf.stop()
 		urls[pod] = pf.url()
 	}
+	r := createRestore(t, ns, target, v1alpha1.RestoreSource{BackupRef: "moved"},
+		v1alpha1.RestoreDatabase{Name: db, TargetName: target})
 	deadline := time.Now().Add(runTimeout)
 	for time.Now().Before(deadline) {
 		for pod, url := range urls {
-			running, err := cl.RunningOperations(context.Background(), url, db)
+			running, err := cl.RunningOperations(context.Background(), url, target)
 			if err == nil && len(running) > 0 {
-				t.Logf("%s: %v of %q is running on %s", run.GetName(), running, db, pod)
-				return pod
+				killPod(t, ns, pod)
+				t.Logf("%s: %v was running", target, running)
+				return r
 			}
 		}
-		if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(run), run); err != nil {
-			t.Fatal(err)
-		}
-		if st := statusOf(run); finished(st.Phase) {
-			t.Fatalf("%s ended before it was seen at work: %s", run.GetName(), describeStatus(st))
-		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("%s was not at work within %s", run.GetName(), runTimeout)
-	return ""
+	t.Fatalf("%s was not at work within %s", target, runTimeout)
+	return nil
 }
 
 // killPod deletes a pod without giving it time to stop.
 func killPod(t *testing.T, ns, pod string) {
 	t.Helper()
-	mustKubectl(t, "-n", ns, "delete", "pod", pod, "--grace-period=0", "--force", "--wait=false")
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod}}
+	if err := k8s.Delete(context.Background(), p, client.GracePeriodSeconds(0)); err != nil {
+		t.Fatalf("kill %s: %v", pod, err)
+	}
 	t.Logf("killed %s", pod)
 }
 
