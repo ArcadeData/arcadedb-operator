@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ArcadeData/arcadedb-drivers/go/arcadedb/generated"
 	"github.com/google/uuid"
@@ -45,7 +46,7 @@ var (
 
 const (
 	// maxMessage bounds the server text kept in an error.
-	maxMessage = 300
+	maxMessage = 600
 	// errorNoRoute is what a server without the route answers; an archive that is not there answers differently.
 	errorNoRoute = "The requested resource does not exist"
 )
@@ -69,7 +70,11 @@ func (d *driversClient) scrub(s string, secrets ...string) string {
 		s = strings.ReplaceAll(s, d.password, "<redacted>")
 	}
 	if len(s) > maxMessage {
-		s = s[:maxMessage] + "..."
+		cut := maxMessage
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "..."
 	}
 	return s
 }
@@ -118,6 +123,35 @@ func (d *driversClient) httpError(what string, code int, body []byte, secrets ..
 	return fmt.Errorf("%s: HTTP %d: %s", what, code, d.scrub(serverMessage(body), secrets...))
 }
 
+// forwardedError maps a non-2xx answer to a command that a follower forwards to the leader. Two answers of the follower
+// leave open whether the command runs on the leader (LeaderCommandForwarder, the same in 26.12.1 and 27.1.1): HTTP 504
+// when its deadline passed ("it may still be running on the leader"), and HTTP 500 carrying an I/O exception when the
+// forward broke. Both are ErrConnectionLost. The 504 for a leader it could not connect to says the command did not run,
+// and a refused connection is a ConnectException: those stay plain errors.
+func (d *driversClient) forwardedError(what string, code int, body []byte, secrets ...string) error {
+	var e struct {
+		Error     string `json:"error"`
+		Exception string `json:"exception"`
+	}
+	_ = json.Unmarshal(body, &e)
+	lost := false
+	switch code {
+	case http.StatusGatewayTimeout:
+		lost = !strings.Contains(e.Error, "The command did not run")
+	case http.StatusInternalServerError:
+		lost = e.Exception != "java.net.ConnectException" &&
+			(strings.HasPrefix(e.Exception, "java.io.") || strings.HasPrefix(e.Exception, "java.net.") || strings.HasPrefix(e.Exception, "java.nio."))
+	}
+	if !lost {
+		return d.httpError(what, code, body, secrets...)
+	}
+	msg := serverMessage(body)
+	if e.Exception != "" && !strings.Contains(msg, e.Exception) {
+		msg += " (" + e.Exception + ")"
+	}
+	return fmt.Errorf("%s: HTTP %d: %w: %s", what, code, ErrConnectionLost, d.scrub(msg, secrets...))
+}
+
 // checkName refuses a database name the server would read as another one: it takes the rest of the command line,
 // trimmed, as the name.
 func checkName(db string) error {
@@ -157,7 +191,7 @@ func (d *driversClient) postCommand(ctx context.Context, hc *http.Client, endpoi
 }
 
 // commandJSON runs a command that answers one JSON document, and decodes it into out.
-func (d *driversClient) commandJSON(ctx context.Context, hc *http.Client, endpoint, what, command string, out any) error {
+func (d *driversClient) commandJSON(ctx context.Context, hc *http.Client, endpoint, what, command string, forwarded bool, out any) error {
 	resp, err := d.postCommand(ctx, hc, endpoint, what, command, "")
 	if err != nil {
 		return err
@@ -168,6 +202,9 @@ func (d *driversClient) commandJSON(ctx context.Context, hc *http.Client, endpoi
 		return d.transportError(ctx, what, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if forwarded {
+			return d.forwardedError(what, resp.StatusCode, body)
+		}
 		return d.httpError(what, resp.StatusCode, body)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
@@ -211,7 +248,7 @@ func (d *driversClient) ListDatabases(ctx context.Context, endpoint string) ([]s
 	var out struct {
 		Result []string `json:"result"`
 	}
-	if err := d.commandJSON(ctx, d.httpClient, endpoint, "list databases", "list databases", &out); err != nil {
+	if err := d.commandJSON(ctx, d.httpClient, endpoint, "list databases", "list databases", false, &out); err != nil {
 		return nil, err
 	}
 	if out.Result == nil {
@@ -233,7 +270,7 @@ func (d *driversClient) ListArchives(ctx context.Context, endpoint, db string) (
 			SHA256   string `json:"sha256"`
 		} `json:"backups"`
 	}
-	if err := d.commandJSON(ctx, d.httpClient, endpoint, "list backups", "list backups "+db, &out); err != nil {
+	if err := d.commandJSON(ctx, d.httpClient, endpoint, "list backups", "list backups "+db, false, &out); err != nil {
 		return nil, err
 	}
 	if out.Backups == nil {
@@ -259,17 +296,26 @@ func (d *driversClient) TriggerBackup(ctx context.Context, endpoint, db string) 
 		Size       *int64 `json:"size"`
 		SHA256     string `json:"sha256"`
 	}
-	if err := d.commandJSON(ctx, d.longClient, endpoint, what, "trigger backup "+db, &out); err != nil {
+	if err := d.commandJSON(ctx, d.longClient, endpoint, what, "trigger backup "+db, true, &out); err != nil {
 		return Archive{}, err
 	}
 	name := out.FileName
 	if name == "" {
 		name = out.BackupFile
 	}
-	if name == "" || out.Server == "" || out.Size == nil {
-		return Archive{}, fmt.Errorf("%s: %w: the answer names no node and no size, the server is older than 27.1.1", what, ErrUnsupported)
+	if out.Server == "" {
+		return Archive{}, fmt.Errorf("%s: %w: the answer does not name the node that wrote the archive, the server is older than 27.1.1", what, ErrUnsupported)
 	}
-	return Archive{FileName: name, Server: out.Server, SHA256: out.SHA256, Size: *out.Size}, nil
+	if name == "" {
+		return Archive{}, fmt.Errorf("%s: the answer names no archive file", what)
+	}
+	a := Archive{FileName: name, Server: out.Server, SHA256: out.SHA256}
+	if out.Size == nil {
+		// The server finished the backup and then could not read the archive: it exists, so the caller may delete it.
+		return a, fmt.Errorf("%s: %w: %s on %s has no size and no digest", what, ErrArchiveNotDescribed, name, out.Server)
+	}
+	a.Size = *out.Size
+	return a, nil
 }
 
 // archiveRequest builds a request on the download route. The names are escaped once, as one path segment each.
@@ -373,7 +419,7 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return d.httpError(what, resp.StatusCode, body, query)
+		return d.forwardedError(what, resp.StatusCode, body, query)
 	}
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		return fmt.Errorf("%s: HTTP %d: the answer is not a progress stream", what, resp.StatusCode)
@@ -387,8 +433,9 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 			continue
 		}
 		var event struct {
-			Status  string `json:"status"`
-			Message string `json:"message"`
+			Status    string `json:"status"`
+			Message   string `json:"message"`
+			Exception string `json:"exception"`
 		}
 		if json.Unmarshal([]byte(strings.TrimSpace(data)), &event) != nil {
 			continue
@@ -401,12 +448,17 @@ func (d *driversClient) Restore(ctx context.Context, endpoint, db, restoreURL st
 		case "completed":
 			return nil
 		case "error":
+			if event.Exception == "" {
+				// The leader's own error events always name an exception. One without is the follower's: its relay
+				// broke or its deadline passed, and the restore may still be running on the leader.
+				return fmt.Errorf("%s: %w: %s", what, ErrConnectionLost, d.scrub(event.Message, query))
+			}
 			return fmt.Errorf("%s: %s", what, d.scrub(event.Message, query))
 		}
 	}
 	if err := lines.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			return fmt.Errorf("%s: a line of the progress stream is too long", what)
+			return fmt.Errorf("%s: %w: a line of the progress stream is too long", what, ErrConnectionLost)
 		}
 		return d.transportError(ctx, what, err)
 	}

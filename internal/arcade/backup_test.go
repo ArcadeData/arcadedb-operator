@@ -29,6 +29,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const serverPath = "/api/v1/server"
@@ -271,18 +272,18 @@ func TestRestoreReadsTheStreamToItsSuccess(t *testing.T) {
 		h(w, r)
 	})
 	var lines []string
-	err := c.Restore(context.Background(), srv.URL, "restored1", "http://minio:9000/b/k.zip?X-Amz-Signature=SECRET", func(s string) { lines = append(lines, s) })
+	err := c.Restore(context.Background(), srv.URL, "restored1", "http://host.docker.internal:8765/demo.zip?X-Amz-Signature=SECRET", func(s string) { lines = append(lines, s) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cmd, `restore database restored1 http://minio:9000/b/k.zip?X-Amz-Signature=SECRET`) {
+	if !strings.Contains(cmd, `restore database restored1 http://host.docker.internal:8765/demo.zip?X-Amz-Signature=SECRET`) {
 		t.Errorf("command body = %s", cmd)
 	}
 	if len(lines) != 3 {
 		t.Fatalf("progress = %q", lines)
 	}
 	for _, l := range lines {
-		if strings.Contains(l, "?") && strings.Contains(l, "://") && strings.Contains(l, "SECRET") {
+		if strings.Contains(l, "SECRET") {
 			t.Errorf("progress leaks the URL query: %q", l)
 		}
 	}
@@ -478,5 +479,93 @@ func TestRestoreRefusedURLKeepsTheServersReason(t *testing.T) {
 	err := c.Restore(context.Background(), srv.URL, "d", "http://minio:9000/b/k.zip?X-Amz-Signature=SECRET", nil)
 	if !errors.Is(err, ErrUnauthorized) || !strings.Contains(err.Error(), "restoreImportAllowLocalUrls") || strings.Contains(err.Error(), "SECRET") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+const (
+	forwardReadDeadline504 = `{"error":"The cluster leader at http://l:2480 did not answer the forwarded server command within 3600000 ms (arcadedb.ha.proxyLongCommandTimeout). The command was not executed on this node, but it may still be running on the leader: check there before retrying, or raise arcadedb.ha.proxyLongCommandTimeout if the operation is legitimately slower than that"}`
+	forwardConnect504      = `{"error":"Could not connect to the cluster leader at http://l:2480 within 2000 ms (arcadedb.ha.proxyConnectTimeout) to forward the server command. The command did not run: retry it, or check that the address resolved for the leader is reachable from this node"}`
+	forwardIOException500  = `{"error":"Internal error","requestId":"r-1","exception":"java.io.IOException"}`
+	forwardConnectRefused  = `{"error":"Internal error","requestId":"r-1","exception":"java.net.ConnectException"}`
+	leaderError500         = `{"error":"Cannot execute command","requestId":"r-1","exception":"com.arcadedb.exception.CommandExecutionException"}`
+)
+
+// A follower forwards trigger backup and restore database to the leader (PostServerCommandHandler.isForwardedToLeader). Its answers
+// when the forward breaks are in LeaderCommandForwarder, identical in 26.12.1 and 27.1.1. They split into "the command may have run"
+// (the lost-connection recovery applies) and "it did not run".
+func TestForwardedCommandThatMayStillBeRunningIsAConnectionLost(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code int
+		body string
+		lost bool
+	}{
+		"read deadline":  {504, forwardReadDeadline504, true},
+		"connect 504":    {504, forwardConnect504, false},
+		"IO failure":     {500, forwardIOException500, true},
+		"connect refuse": {500, forwardConnectRefused, false},
+		"leader 500":     {500, leaderError500, false},
+	} {
+		srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, tc.code, []byte(tc.body)) })
+		_, err := c.TriggerBackup(context.Background(), srv.URL, "demo")
+		if errors.Is(err, ErrConnectionLost) != tc.lost || err == nil {
+			t.Errorf("%s: trigger err = %v, want lost=%v", name, err, tc.lost)
+		}
+		err = c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil)
+		if errors.Is(err, ErrConnectionLost) != tc.lost || err == nil {
+			t.Errorf("%s: restore err = %v, want lost=%v", name, err, tc.lost)
+		}
+		if tc.lost && !strings.Contains(err.Error(), "check there before retrying") && !strings.Contains(err.Error(), "java.io.IOException") {
+			t.Errorf("%s: the message is lost: %v", name, err)
+		}
+	}
+}
+
+// The leader's own error events always carry "exception"; the follower's frame for a broken relay or a passed deadline does not.
+func TestStreamErrorEventWithoutExceptionIsAConnectionLost(t *testing.T) {
+	frame := `data: {"status":"error","message":"The connection to the cluster leader at http://l:2480 broke while relaying the progress of the forwarded server command. It may still be running on the leader: check there before retrying"}` + "\n\n"
+	srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(frame))
+	})
+	err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil)
+	if !errors.Is(err, ErrConnectionLost) || !strings.Contains(err.Error(), "check there before retrying") {
+		t.Fatalf("err = %v", err)
+	}
+	// and the leader's own error event stays a plain failure: see TestRestoreErrorEventKeepsTheMessageWithoutTheQuery
+}
+
+func TestAnOverLongStreamLineIsAConnectionLost(t *testing.T) {
+	srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: " + strings.Repeat("x", 2<<20) + "\n\n"))
+	})
+	if err := c.Restore(context.Background(), srv.URL, "d", "http://h/x.zip", nil); !errors.Is(err, ErrConnectionLost) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// 27.1.1 leaves out size and sha256 when it cannot read the finished archive, but names the node and the file: the archive exists.
+func TestTriggerBackupWithAnArchiveItCouldNotDescribe(t *testing.T) {
+	srv, c := newBackupServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, []byte(`{"result":"ok","backupFile":"demo-b.zip","server":"ArcadeDB_1","fileName":"demo-b.zip"}`))
+	})
+	a, err := c.TriggerBackup(context.Background(), srv.URL, "demo")
+	if a.FileName != "demo-b.zip" || a.Server != "ArcadeDB_1" || a.SHA256 != "" || a.Size != 0 {
+		t.Errorf("archive = %+v", a)
+	}
+	if !errors.Is(err, ErrArchiveNotDescribed) || errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "demo-b.zip") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestScrubCutsAtARuneBoundary(t *testing.T) {
+	c := NewDriversClient("root", "secret", nil).(*driversClient)
+	got := c.scrub(strings.Repeat("\u00e9", 400)) // 2 bytes each: 300 falls inside a character only on an odd cut
+	if !utf8.ValidString(got) {
+		t.Errorf("invalid UTF-8: %q", got)
+	}
+	got = c.scrub("a" + strings.Repeat("\u00e9", 400)) // the cut at 300 is inside a character here
+	if !utf8.ValidString(got) {
+		t.Errorf("invalid UTF-8: %q", got)
 	}
 }

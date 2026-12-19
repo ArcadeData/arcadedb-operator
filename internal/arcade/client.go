@@ -77,6 +77,10 @@ var ErrConnectionLost = errors.New("arcadedb: connection lost before the answer"
 // trigger backup lacks the fields the operator needs.
 var ErrUnsupported = errors.New("arcadedb: not supported by this server version")
 
+// ErrArchiveNotDescribed means TriggerBackup wrote an archive that the server could not read afterwards, so the answer
+// has no size and no digest. The Archive returned with it names the file and the node: delete it from there.
+var ErrArchiveNotDescribed = errors.New("arcadedb: the archive was written but cannot be described")
+
 // Archive is one backup archive on a database node.
 type Archive struct {
 	FileName string
@@ -108,7 +112,11 @@ type BackupClient interface {
 	ListArchives(ctx context.Context, endpoint, db string) ([]Archive, error)
 	// TriggerBackup writes an archive of the database. A follower forwards the command to the leader and the archive
 	// stays on the leader; Archive.Server names it. An answer without that name (a server older than 27.1.1) is
-	// ErrUnsupported. A backup or restore of the database already running is ErrInProgress.
+	// ErrUnsupported. A backup or restore of the database already running is ErrInProgress. When the server wrote the
+	// archive but could not read it afterwards, it sends no size and no digest: the Archive returned has the file name
+	// and the node and the error is ErrArchiveNotDescribed, so the caller can delete the file from that node.
+	// A 504 from a follower that gave up waiting for the leader, and a 500 from an I/O failure of the forward, may
+	// mean the backup is still running: ErrConnectionLost. The 504 for a leader it could not connect to is a plain error.
 	TriggerBackup(ctx context.Context, endpoint, db string) (Archive, error)
 	// OpenArchive streams the archive from the node asked, never forwarded: ask the node Archive.Server names. The
 	// size is the Content-Length, and the caller compares what it read with it.
