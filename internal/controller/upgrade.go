@@ -193,15 +193,12 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		}
 	}
 	if wasPaused {
-		// A backup or restore may claim the cluster while the upgrade is paused. Recording the end of the pause before
-		// any pod is touched excludes one that did so since this reconcile read the cluster: the write conflicts.
+		// Only recorded, like the start: the status write fails if a backup or restore claimed the cluster since this
+		// reconcile read it, and the resume annotation is used up before a step can fail or time out again.
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod, "the upgrade goes on at step "+describeStep(u))
-		if err := r.writeStatus(ctx, c); err != nil {
-			return false, false, fmt.Errorf("record the end of the pause: %w", err)
-		}
-		u = c.Status.Upgrade
+	} else {
+		done, err = r.advanceUpgrade(ctx, c, cl, v, u)
 	}
-	done, err = r.advanceUpgrade(ctx, c, cl, v, u)
 	if c.Status.Upgrade != nil && len(c.Status.Upgrade.TimedOut) > 0 {
 		setScaleDegraded(c, reasonUpgradeStepTimedOut, "upgrade steps timed out on "+strings.Join(c.Status.Upgrade.TimedOut, ", "))
 	}
