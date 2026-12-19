@@ -36,6 +36,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -132,6 +133,15 @@ func TestCreateThreeMembers(t *testing.T) {
 	if leaders != 1 {
 		t.Errorf("%d peers have role LEADER, want 1: %v", leaders, peers)
 	}
+
+	t.Run("a backup says that the server is too old", func(t *testing.T) {
+		dest := destination()
+		st := wantPhase(t, createBackup(t, ns, "too-old", &dest), v1alpha1.PhaseFailed, "ServerTooOld")
+		if st.Jobs != 0 {
+			t.Errorf("the backup started %d Jobs", st.Jobs)
+		}
+		noArchiveLeft(t, ns, 3)
+	})
 }
 
 // TestScaleUpAndDown: 3 -> 5 -> 3 under write load. No existing pod restarts
@@ -213,7 +223,7 @@ func TestUpgrade(t *testing.T) {
 			changes++
 			t.Logf("%s: leader is now %s", time.Since(start).Round(time.Second), l)
 		}
-		if upgradeFinished(t, ns, c) {
+		if upgradeFinished(t, ns, c, upgradeImage) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -400,8 +410,8 @@ func newCluster(t *testing.T, ns, image string) string {
 	return newClusterOf(t, ns, image, 3)
 }
 
-// newClusterOf is newCluster with the given number of members.
-func newClusterOf(t *testing.T, ns, image string, replicas int32) string {
+// newClusterOf is newCluster with the given number of members, and with the changes of the spec that edits make.
+func newClusterOf(t *testing.T, ns, image string, replicas int32, edits ...func(*v1alpha1.ArcadeDBClusterSpec)) string {
 	t.Helper()
 	ctx := context.Background()
 	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
@@ -414,7 +424,7 @@ func newClusterOf(t *testing.T, ns, image string, replicas int32) string {
 		if os.Getenv("E2E_KEEP_NAMESPACES") == "true" {
 			return
 		}
-		_ = k8s.Delete(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+		deleteNamespace(t, ns)
 	})
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: secretName},
@@ -441,10 +451,45 @@ func newClusterOf(t *testing.T, ns, image string, replicas int32) string {
 			HA: v1alpha1.HASpec{ExtraArgs: []string{"-Xms256m", "-Xmx512m"}},
 		},
 	}
+	for _, edit := range edits {
+		edit(&c.Spec)
+	}
 	if err := k8s.Create(ctx, c); err != nil {
 		t.Fatalf("create ArcadeDBCluster: %v", err)
 	}
 	return ns
+}
+
+// deleteNamespace deletes ns and waits until it is gone, so that the next test has the memory of its pods. Nothing in
+// it may hold it up: a backup or a restore that is still there has a finalizer, which the operator removes.
+func deleteNamespace(t *testing.T, ns string) {
+	t.Helper()
+	obj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+	if err := k8s.Delete(context.Background(), obj); client.IgnoreNotFound(err) != nil {
+		t.Errorf("delete namespace %s: %v", ns, err)
+		return
+	}
+	err := retry(stepTimeout, func() error {
+		err := k8s.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("it is still there (error %w): %v", err, obj.Status.Conditions)
+	})
+	if err != nil {
+		t.Errorf("namespace %s was not removed within %s: %v", ns, stepTimeout, err)
+	}
+}
+
+// memberPods lists the pods of the cluster in ns, without those of the backup and restore Jobs.
+func memberPods(t *testing.T, ns string) []corev1.Pod {
+	t.Helper()
+	pods := &corev1.PodList{}
+	labels := client.MatchingLabels{"app.kubernetes.io/name": "arcadedb", "app.kubernetes.io/instance": clusterName}
+	if err := k8s.List(context.Background(), pods, client.InNamespace(ns), labels); err != nil {
+		t.Fatal(err)
+	}
+	return pods.Items
 }
 
 func getCluster(t *testing.T, ns string) *v1alpha1.ArcadeDBCluster {
@@ -510,29 +555,26 @@ func waitAvailable(t *testing.T, ns string, n int) *v1alpha1.ArcadeDBCluster {
 	return c
 }
 
-// upgradeFinished reports whether the upgrade is over: no upgrade state, every
-// pod on the new image and Ready, and the cluster Available.
-func upgradeFinished(t *testing.T, ns string, c *v1alpha1.ArcadeDBCluster) bool {
+// upgradeFinished reports whether the upgrade to image is over: no upgrade state, every
+// pod on that image and Ready, and the cluster Available.
+func upgradeFinished(t *testing.T, ns string, c *v1alpha1.ArcadeDBCluster, image string) bool {
 	t.Helper()
 	if c.Status.ObservedGeneration != c.Generation || c.Status.Upgrade != nil ||
 		!meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) ||
 		!meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionUpgrading) {
 		return false
 	}
-	pods := &corev1.PodList{}
-	if err := k8s.List(context.Background(), pods, client.InNamespace(ns)); err != nil {
-		t.Fatal(err)
-	}
-	if len(pods.Items) != 3 {
+	pods := memberPods(t, ns)
+	if len(pods) != 3 {
 		return false
 	}
-	for _, p := range pods.Items {
-		if p.Spec.Containers[0].Image != upgradeImage || !podReady(&p) {
+	for _, p := range pods {
+		if p.Spec.Containers[0].Image != image || !podReady(&p) {
 			return false
 		}
 	}
 	for _, m := range c.Status.Members {
-		if !m.Ready || m.Version != imageTag(upgradeImage) {
+		if !m.Ready || m.Version != imageTag(image) {
 			return false
 		}
 	}
@@ -570,12 +612,8 @@ func podNames(n int) []string {
 // podIdentities maps each pod to its UID and container restart count.
 func podIdentities(t *testing.T, ns string) map[string]string {
 	t.Helper()
-	pods := &corev1.PodList{}
-	if err := k8s.List(context.Background(), pods, client.InNamespace(ns)); err != nil {
-		t.Fatal(err)
-	}
 	ids := map[string]string{}
-	for _, p := range pods.Items {
+	for _, p := range memberPods(t, ns) {
 		restarts := int32(0)
 		for _, cs := range p.Status.ContainerStatuses {
 			restarts += cs.RestartCount
@@ -703,6 +741,8 @@ func mustKubectl(t *testing.T, args ...string) {
 func dumpDiagnostics(t *testing.T, ns string) {
 	for _, args := range [][]string{
 		{"-n", ns, kubectlGet, "arcadedbcluster", "-o", "yaml"},
+		{"-n", ns, kubectlGet, "arcadedbbackups,arcadedbrestores,arcadedbbackupschedules", "-o", "yaml"},
+		{"-n", ns, "logs", "-l", workerSelector, "--tail=200", "--prefix"},
 		{"-n", ns, kubectlGet, "pods", "-o", "wide"},
 		{"-n", ns, kubectlGet, "events", "--sort-by=.lastTimestamp"},
 		{"-n", operatorNS, "logs", "deploy/arcadedb-operator", "--tail=200"},

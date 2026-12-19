@@ -72,18 +72,23 @@ E2E_IMG ?= arcadedb-operator:e2e
 E2E_START_IMAGE ?= arcadedata/arcadedb:26.12.1
 # TODO: pin to arcadedata/arcadedb:27.1.1 once it is released (the nightly until then).
 E2E_UPGRADE_IMAGE ?= arcadedata/arcadedb:27.1.1-SNAPSHOT
-E2E_ENV = KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_KUBECONFIG=$(E2E_KUBECONFIG) E2E_IMG=$(E2E_IMG) \
-	E2E_START_IMAGE=$(E2E_START_IMAGE) E2E_UPGRADE_IMAGE=$(E2E_UPGRADE_IMAGE)
+# The backup tests need servers with the download endpoint, and two images of them for the upgrade: see hack/e2e-setup.sh.
+# TODO: use 27.1.1 and the release after it once they are out.
+E2E_BACKUP_IMAGE ?= arcadedata/arcadedb:27.1.1-SNAPSHOT
+E2E_BACKUP_UPGRADE_IMAGE ?= arcadedata/arcadedb:27.1.1-SNAPSHOT-e2e
+E2E_IMAGES = E2E_START_IMAGE=$(E2E_START_IMAGE) E2E_UPGRADE_IMAGE=$(E2E_UPGRADE_IMAGE) \
+	E2E_BACKUP_IMAGE=$(E2E_BACKUP_IMAGE) E2E_BACKUP_UPGRADE_IMAGE=$(E2E_BACKUP_UPGRADE_IMAGE)
+E2E_ENV = KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_KUBECONFIG=$(E2E_KUBECONFIG) E2E_IMG=$(E2E_IMG) $(E2E_IMAGES)
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Create (or reuse) the e2e kind cluster, load the images and install the operator chart
+setup-test-e2e: ## Create (or reuse) the e2e kind cluster, load the images, install the S3 store and the operator chart
 	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed. Please install Kind manually."; exit 1; }
 	$(E2E_ENV) hack/e2e-setup.sh
 
 .PHONY: test-e2e
 test-e2e: manifests generate fmt vet setup-test-e2e ## Run the e2e tests on kind; the cluster is kept when a test fails
-	KUBECONFIG=$(E2E_KUBECONFIG) E2E_START_IMAGE=$(E2E_START_IMAGE) E2E_UPGRADE_IMAGE=$(E2E_UPGRADE_IMAGE) \
-		go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 90m
+	KUBECONFIG=$(E2E_KUBECONFIG) $(E2E_IMAGES) \
+		go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 120m
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e
