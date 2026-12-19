@@ -504,12 +504,9 @@ func (r *RunReconciler) cancel(ctx context.Context, run Run) (ctrl.Result, error
 		// The object goes away with its status: the Event is what stays.
 		r.event(run, corev1.EventTypeWarning, reasonCancelled, "The run was deleted; "+abandoned)
 	case run.RunStatus().Phase == v1alpha1.PhaseRunning:
-		msg := "Stopped because the run was deleted"
-		if run.Kind() == kindRestore {
-			// A backup cleans up after itself; what the server does with a restore is out of reach.
-			msg += run.MayBeLeft()
-		}
-		r.event(run, corev1.EventTypeNormal, reasonCancelled, msg)
+		// The worker cleans up, but the server finishes what it had begun after its client is gone: a restore, and also
+		// the archive of a backup, which then nobody deletes.
+		r.event(run, corev1.EventTypeNormal, reasonCancelled, "Stopped because the run was deleted"+run.MayBeLeft())
 	}
 	return r.letGo(ctx, run)
 }

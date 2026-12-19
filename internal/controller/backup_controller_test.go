@@ -770,9 +770,12 @@ var _ = Describe("ArcadeDBBackup", func() {
 		Expect(backupGone(b)).To(BeFalse())
 
 		removePod(p)
+		events()
 		reconcileBackup(b)
 		Expect(getCluster().Status.ActiveRun).To(BeNil())
 		Expect(backupGone(b)).To(BeTrue())
+		// The server finishes an archive it had begun, after the worker is gone, and no status is left to say so.
+		Expect(events()).To(And(ContainSubstring("Cancelled"), ContainSubstring("may be left on the database pods")))
 	})
 
 	It("lets a run go that is deleted while it is Pending", func() {
