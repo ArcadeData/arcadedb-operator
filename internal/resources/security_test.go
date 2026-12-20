@@ -160,6 +160,16 @@ func TestSettingsAddToTheTemplate(t *testing.T) {
 	}
 }
 
+// A full restart tells a template of its own from one that somebody else changed by these, the token arguments included.
+func TestTemplateSettingsHaveTheTokenArguments(t *testing.T) {
+	g := NewWithT(t)
+	plain := template(plainCluster(), plainSettings())
+	g.Expect(TemplateSettings(&plain.Spec)).To(Equal(plainSettings()))
+	own := Settings{TokenSecret: tokenSecret}
+	mounted := template(cluster(3), own)
+	g.Expect(TemplateSettings(&mounted.Spec)).To(Equal(own), "the argument of the copy is not one of extraArgs")
+}
+
 func TestTokenArgsOfTheSettingsReplaceTheExtraArgs(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(TokenArgs([]string{extraArg, tokenArg, "-Darcadedb.ha.clusterName=x", tokenPathArg})).To(Equal([]string{tokenArg, tokenPathArg}))

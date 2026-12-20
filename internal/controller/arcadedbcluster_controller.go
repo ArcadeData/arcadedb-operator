@@ -140,6 +140,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	if follows {
+		if wait, res, err := r.firstToken(ctx, c, orig); wait || err != nil {
+			return res, err
+		}
 		c.Status.InitialPeers = c.Spec.Replicas
 		// Written alone, before any owned object is built, from the resourceVersion this
 		// reconcile read: a stale read conflicts here and nothing is applied.
@@ -206,6 +209,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		// A full restart that waits is the next change of the pods. A recorded upgrade keeps its own condition.
 		setUpgrading(c, metav1.ConditionFalse, n.reason, n.msg)
 	}
+	r.reportToken(c, sec.token)
 	if sec.hold {
 		reportHeldImage(c)
 	}

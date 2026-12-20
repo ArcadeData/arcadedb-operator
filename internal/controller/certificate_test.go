@@ -1085,7 +1085,14 @@ var _ = Describe("Certificates of a cluster", func() {
 		})
 
 		It("makes no request about TLS without it, and keeps the template", func() {
-			e.running(3)
+			// One from before TLS and tokens, with the derived token.
+			e.create(3)
+			c := e.get()
+			c.Status.InitialPeers = 3
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			e.settle()
+			e.expectAvailable()
+			e.writes = nil
 			template := e.sts().Spec.Template
 			var reads []string
 			e.r.APIReader = interceptor.NewClient(k8sClientWithWatch(), interceptor.Funcs{
@@ -1103,7 +1110,7 @@ var _ = Describe("Certificates of a cluster", func() {
 				"*v1alpha1.ArcadeDBBackupScheduleList", "*v1.PodList"}), "as before TLS")
 			Expect(e.writes).To(BeEmpty())
 			Expect(e.sts().Spec.Template).To(Equal(template))
-			c := e.get()
+			c = e.get()
 			Expect(c.Status.TLS).To(BeNil())
 			Expect(e.condition("TLSReady").Reason).To(BeEmpty())
 			Expect(e.expiryGauge()).To(BeNil())

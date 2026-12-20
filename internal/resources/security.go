@@ -83,15 +83,22 @@ func InUse(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) Settings {
 		s.TokenArgs = TokenArgs(c.Spec.HA.ExtraArgs)
 		return s
 	}
-	for _, container := range live.Spec.Template.Spec.Containers {
+	s.TokenArgs = templateTokenArgs(&live.Spec.Template.Spec)
+	return s
+}
+
+// templateTokenArgs are the token arguments of extraArgs that a pod template was rendered with, nil without any.
+func templateTokenArgs(spec *corev1.PodSpec) []string {
+	var args []string
+	for _, container := range spec.Containers {
 		if container.Name == ContainerName {
-			s.TokenArgs = slices.DeleteFunc(TokenArgs(container.Command), func(arg string) bool { return arg == tokenCopyArg })
+			args = slices.DeleteFunc(TokenArgs(container.Command), func(arg string) bool { return arg == tokenCopyArg })
 		}
 	}
-	if len(s.TokenArgs) == 0 {
-		s.TokenArgs = nil
+	if len(args) == 0 {
+		return nil
 	}
-	return s
+	return args
 }
 
 // TokenArgs are the arguments that set the cluster token or how it is read.
@@ -201,10 +208,9 @@ func TLSSecretOf(spec *corev1.PodSpec) string {
 	return ""
 }
 
-// TemplateSettings reads back the settings a pod template was rendered with, all but the token arguments: a template that
-// somebody else changed may have others than the status records.
+// TemplateSettings reads back the settings a pod template was rendered with.
 func TemplateSettings(spec *corev1.PodSpec) Settings {
-	var s Settings
+	s := Settings{TokenArgs: templateTokenArgs(spec)}
 	for _, container := range spec.Containers {
 		if container.Name == ContainerName {
 			s.HTTPS = slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool { return port.Name == httpsPortName })
@@ -286,7 +292,24 @@ func TLSCopy(c *v1alpha1.ArcadeDBCluster, m *tlsmaterial.Material, password stri
 
 // TokenCopy renders the Secret the pods mount. The suffix is random: a name that depends on the token would tell about it.
 func TokenCopy(c *v1alpha1.ArcadeDBCluster, token, suffix string) *corev1.Secret {
-	return immutableSecret(c, c.Name+"-cluster-token-"+suffix, map[string][]byte{ClusterTokenKey: []byte(token)})
+	return immutableSecret(c, TokenCopyName(c, suffix), map[string][]byte{ClusterTokenKey: []byte(token)})
+}
+
+// TokenCopyName is the name of the copy of the token with the suffix.
+func TokenCopyName(c *v1alpha1.ArcadeDBCluster, suffix string) string {
+	return c.Name + "-cluster-token-" + suffix
+}
+
+// GeneratedTokenName is the Secret that holds the token the operator generated.
+func GeneratedTokenName(c *v1alpha1.ArcadeDBCluster) string { return c.Name + "-cluster-token" }
+
+// GeneratedToken renders the Secret of the generated token. It is not immutable: the user may replace the token, which
+// then waits for a full restart like any other.
+func GeneratedToken(c *v1alpha1.ArcadeDBCluster, token string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: GeneratedTokenName(c), Namespace: c.Namespace, Labels: Labels(c)},
+		Data:       map[string][]byte{ClusterTokenKey: []byte(token)},
+	}
 }
 
 func immutableSecret(c *v1alpha1.ArcadeDBCluster, name string, data map[string][]byte) *corev1.Secret {

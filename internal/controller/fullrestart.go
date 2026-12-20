@@ -79,31 +79,49 @@ func (r *ArcadeDBClusterReconciler) afterFailedRestart(ctx context.Context, c *v
 		"To allow it, set the annotation " + security.AnnotationAllowFullRestart + ": \"true\""}, true, nil
 }
 
-// restartWithoutTLS is afterFailedRestart for a cluster without TLS, whose restart turned it off. started reports whether
-// a new full restart was stored.
-func (r *ArcadeDBClusterReconciler) restartWithoutTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate) (
-	started, moves bool, err error,
+// planWithoutTLS is the planner, and afterFailedRestart, for a cluster without TLS: what is left to change there is the
+// token, or the template after a failed full restart, such as one that turned TLS off. started reports whether a new full
+// restart was stored; in is what was planned on.
+func (r *ArcadeDBClusterReconciler) planWithoutTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate) (
+	started bool, in security.Input, moves bool, err error,
 ) {
+	in = security.Input{InUse: s.inUse, Want: s.inUse}
 	if restartRuns(c) || s.live == nil {
-		return false, false, nil
+		// A new cluster has the token of its first template, and one whose StatefulSet is gone gets it back as it was.
+		return false, in, false, nil
 	}
-	if s.pods, err = r.memberPods(ctx, c); err != nil {
-		return false, false, err
+	if err = r.wantToken(ctx, c, s); err != nil {
+		return false, in, false, err
 	}
-	single := max(c.Spec.Replicas, int32(len(s.pods)), s.replicas()) == 1
-	allowed := c.Annotations[security.AnnotationAllowFullRestart] == annotationOn || single
-	step, moves, err := r.afterFailedRestart(ctx, c, s, security.Step{Mode: security.None, Settings: s.inUse}, allowed)
+	in = security.Input{
+		InUse: s.inUse, Want: s.withToken(s.inUse),
+		Allowed:   c.Annotations[security.AnnotationAllowFullRestart] == annotationOn,
+		Available: available(c),
+		Failed:    c.Status.FullRestart != nil && c.Status.FullRestart.Failed,
+	}
+	if in.Failed || tokenChanges(in.InUse, in.Want) {
+		// Only then: a cluster with nothing to change reads what it did before there were tokens.
+		if s.pods, err = r.memberPods(ctx, c); err != nil {
+			return false, in, false, err
+		}
+	}
+	in.Members = max(c.Spec.Replicas, int32(len(s.pods)), s.replicas())
+	step, moves, err := r.afterFailedRestart(ctx, c, s, security.Plan(in), in.Allowed || in.Members == 1)
 	switch {
 	case err != nil:
-		return false, moves, err
+		return false, in, moves, err
 	case step.Mode == security.Blocked:
-		noteBlocked(s, step)
-		return false, moves, nil
+		if step.Kind == kindTemplate {
+			noteBlocked(s, step)
+		} else {
+			noteTokenStep(s, in, step)
+		}
+		return false, in, moves, nil
 	case step.Mode != security.FullRestart:
-		return false, moves, nil
+		return false, in, moves, nil
 	}
-	started, err = r.fullRestart(ctx, c, s, gate, step, true)
-	return started, moves, err
+	started, err = r.fullRestart(ctx, c, s, gate, step, in.Failed)
+	return started, in, moves, err
 }
 
 // restartNote is what a full restart that has not started waits for, for the Upgrading condition, which exists with and
@@ -209,6 +227,9 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 			return err
 		}
 	}
+	if err := r.recordToken(ctx, c, s, step.Settings); err != nil {
+		return err
+	}
 	c.Status.FullRestart = &v1alpha1.FullRestartState{
 		Kind: step.Kind, PreviousTLS: prevTLS, PreviousToken: prevToken, Step: v1alpha1.FullRestartStopping, StartedAt: r.metaNow(),
 	}
@@ -285,14 +306,14 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 	return false, nil
 }
 
-// restartCarried reports whether the template of the StatefulSet has the TLS and token settings that the status records.
-// The token arguments are left out: a running cluster takes those from its template.
+// restartCarried reports whether the template of the StatefulSet has the TLS and token settings that the status records,
+// with the token arguments that go with its token.
 func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
 	want, have := resources.InUse(c, nil), resources.TemplateSettings(&sts.Spec.Template.Spec)
 	if !want.UsesTLS() {
 		want.TLSSecret = ""
 	}
-	want.TokenArgs = nil
+	want.TokenArgs = statusTokenArgs(c)
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 

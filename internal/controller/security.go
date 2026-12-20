@@ -62,6 +62,8 @@ type securityOutcome struct {
 	dropAllowance bool
 	// restart is what a full restart that has not started waits for, nil when nothing.
 	restart *restartNote
+	// token is why the token of the spec is not used yet, for Progressing; nil when it is.
+	token *restartNote
 }
 
 // securityState is what one reconcile decides on.
@@ -79,6 +81,11 @@ type securityState struct {
 	next string
 	// note is what a full restart that has not started waits for.
 	note *restartNote
+	// wantSecret and wantArgs are the token the spec asks for, see wantToken.
+	wantSecret string
+	wantArgs   []string
+	// tokenNote is why the token of the spec is not used yet.
+	tokenNote *restartNote
 }
 
 // replicas is the number of members the StatefulSet has.
@@ -96,9 +103,14 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	securityOutcome, error,
 ) {
 	out, err := r.decideSecurity(ctx, c, live, gate)
-	if f := c.Status.FullRestart; f != nil && f.Revision != "" && live != nil {
+	switch f := c.Status.FullRestart; {
+	case f == nil || live == nil:
+	case f.Revision != "":
 		// Every member starts on the revision of the restart, also one that restarts by itself.
 		out.keepTemplate = true
+	case !f.Failed:
+		// The live template may not have the token arguments of the restart yet, if the operator stopped after its start.
+		out.settings.TokenArgs = statusTokenArgs(c)
 	}
 	return out, err
 }
@@ -130,10 +142,7 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 		return securityOutcome{}, err
 	}
 	s.next = s.findNext(c, r.now())
-	if c.Spec.TLS != nil && s.next != "" && c.Status.TLS != nil && c.Status.TLS.SecretName == s.next {
-		// The same certificate from another source. Nothing rests on it before tls is removed.
-		c.Status.TLS.Source = *c.Spec.TLS.DeepCopy()
-	}
+	recordSource(c, s)
 
 	if restartRuns(c) {
 		// The members are on their way to the settings in use. Nothing else starts before they are back.
@@ -141,6 +150,9 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 		return securityOutcome{settings: s.inUse, ready: true, expiry: s.expiry(c), dropAllowance: allowanceSet(c)}, nil
 	}
 
+	if err := r.wantToken(ctx, c, s); err != nil {
+		return securityOutcome{}, err
+	}
 	in := r.planInput(c, s)
 	step, moves, err := r.afterFailedRestart(ctx, c, s, security.Plan(in), in.Allowed || in.Members == 1)
 	if err != nil {
@@ -171,7 +183,7 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 			r.setTLSReady(c, reasonRestartRequired, waits)
 		case waits == "":
 			in.InUse, in.RollCopy, in.NewCA = step.Settings, step.Settings.TLSSecret, false
-			if err := r.startRoll(ctx, c, s, step, security.Plan(in)); err != nil {
+			if err := r.startRoll(ctx, c, s, step, tlsStep(in, security.Plan(in))); err != nil {
 				if isCopyError(err) {
 					r.setTLSReady(c, reasonCertificateInvalid, err.Error())
 					break
@@ -183,34 +195,40 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 			r.reportTLS(c, s, step, waits)
 		}
 	default:
-		r.reportTLS(c, s, notedBlocked(s, step), "")
+		step = notedBlocked(s, step)
+		noteTokenStep(s, in, step)
+		r.reportTLS(c, s, tlsStep(in, step), "")
 	}
-	out.hold, out.expiry, out.restart = holdsImage(c, live), s.expiry(c), s.note
+	out.hold, out.expiry, out.restart, out.token = holdsImage(c, live), s.expiry(c), s.note, s.tokenNote
 	out.dropAllowance = allowanceSet(c) && !r.allowanceWaited(c, s, in, moves)
 	return out, nil
+}
+
+// recordSource notes the source of the spec when it has the certificate in use. Nothing rests on it before tls is removed.
+func recordSource(c *v1alpha1.ArcadeDBCluster, s *securityState) {
+	if c.Spec.TLS != nil && s.next != "" && c.Status.TLS != nil && c.Status.TLS.SecretName == s.next {
+		c.Status.TLS.Source = *c.Spec.TLS.DeepCopy()
+	}
 }
 
 // withoutTLS is a cluster that neither has TLS nor wants it. Only one that never started can still have it in the status.
 func (r *ArcadeDBClusterReconciler) withoutTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate) (securityOutcome, error) {
 	out := securityOutcome{settings: s.inUse, hold: holdsImage(c, s.live), ready: true}
 	meta.RemoveStatusCondition(&c.Status.Conditions, v1alpha1.ConditionTLSReady)
-	if f := c.Status.FullRestart; f != nil {
-		// A restart that turned TLS off, or one of the token.
-		started, moves, err := r.restartWithoutTLS(ctx, c, s, gate)
+	if c.Status.TLS == nil {
+		// A change of the token, or one of the template after a failed full restart, such as one that turned TLS off.
+		started, in, moves, err := r.planWithoutTLS(ctx, c, s, gate)
 		if err != nil {
 			return out, err
 		}
 		if started {
 			out.stored = c.Status.DeepCopy()
 		}
-		out.restart = s.note
-		out.dropAllowance = allowanceSet(c) && !restartWaitsForAllowance(c, moves)
+		out.settings, out.restart, out.token = s.inUse, s.note, s.tokenNote
+		out.dropAllowance = allowanceSet(c) && !r.allowanceWaited(c, s, in, moves)
 		return out, nil
 	}
 	out.dropAllowance = allowanceSet(c)
-	if c.Status.TLS == nil {
-		return out, nil
-	}
 	retire(c, c.Status.TLS.SecretName, "")
 	c.Status.TLS = nil
 	if err := r.storeSecurity(ctx, c); err != nil {
@@ -272,9 +290,9 @@ func (r *ArcadeDBClusterReconciler) readSource(ctx context.Context, c *v1alpha1.
 	return err
 }
 
-// planInput compares what runs with what is wanted. The token stays as it is.
+// planInput compares what runs with what is wanted.
 func (r *ArcadeDBClusterReconciler) planInput(c *v1alpha1.ArcadeDBCluster, s *securityState) security.Input {
-	want := s.inUse
+	want := s.withToken(s.inUse)
 	switch {
 	case c.Spec.TLS == nil:
 		// Turning it off needs no certificate.
@@ -520,7 +538,8 @@ func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alp
 	st.HTTPS, st.Replication = settings.HTTPS, settings.Replication
 	retire(c, old, st.SecretName)
 	c.Status.TLS = st
-	s.inUse = settings
+	// The token is recordToken's.
+	s.inUse.TLSSecret, s.inUse.HTTPS, s.inUse.Replication = settings.TLSSecret, settings.HTTPS, settings.Replication
 	return to, nil
 }
 
@@ -657,6 +676,8 @@ func changeName(kind string) string {
 		return "a change of the encryption of the replication"
 	case security.KindExpired:
 		return "replacing the expired certificate"
+	case security.KindToken:
+		return "changing the cluster token"
 	case kindTemplate:
 		return "a change of the pod template"
 	}
