@@ -48,6 +48,7 @@ const (
 	aZip       = "a.zip"
 	ordersDB   = "orders"
 	testSecret = "s3cr3t-key-value"
+	envRegion  = "eu-south-1"
 )
 
 // fakeS3 is the part of the S3 API the store uses, path style. strict makes it
@@ -239,7 +240,7 @@ func newStore(t *testing.T, endpoint string, partSize int64) *S3 {
 		}
 	}
 	s, err := NewS3(context.Background(), Config{
-		Bucket: testBucket, Region: "us-east-1", Endpoint: endpoint, ForcePathStyle: true, CredentialsDir: dir, PartSize: partSize,
+		Bucket: testBucket, Region: defaultRegion, Endpoint: endpoint, ForcePathStyle: true, CredentialsDir: dir, PartSize: partSize,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -687,9 +688,49 @@ func TestNewS3DefaultChainNeedsNoCredentialsDir(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDENV")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "envsecret")
 	f := newFakeS3()
-	store, err := NewS3(context.Background(), Config{Bucket: testBucket, Region: "us-east-1", Endpoint: f.start(t).URL, ForcePathStyle: true})
+	store, err := NewS3(context.Background(), Config{Bucket: testBucket, Region: defaultRegion, Endpoint: f.start(t).URL, ForcePathStyle: true})
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(store.PutJSON(context.Background(), "k/a.json", 1)).To(Succeed())
+}
+
+func TestRegionDefaultsWithAnEndpointOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, region, env string
+		endpoint          bool
+		want              string
+	}{
+		{name: "endpoint without a region", endpoint: true, want: "us-east-1"},
+		{name: "endpoint and a region", endpoint: true, region: "eu-west-1", want: "eu-west-1"},
+		{name: "endpoint and a region in the environment", endpoint: true, env: envRegion, want: envRegion},
+		{name: "AWS and a region in the environment", env: envRegion, want: envRegion},
+		{name: "AWS without a region"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			t.Setenv("AWS_REGION", tc.env)
+			t.Setenv("AWS_DEFAULT_REGION", "")
+			t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+			t.Setenv("AWS_ACCESS_KEY_ID", "AKIDENV")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "envsecret")
+			cfg := Config{Bucket: testBucket, Region: tc.region, ForcePathStyle: true}
+			if tc.endpoint {
+				cfg.Endpoint = newFakeS3().start(t).URL
+			}
+			store, err := NewS3(context.Background(), cfg)
+			g.Expect(err).NotTo(HaveOccurred())
+			signed, err := store.PresignGet(context.Background(), "k/a.zip", time.Minute)
+			if tc.want == "" {
+				g.Expect(err).To(MatchError(ContainSubstring("region")), "on AWS a guess would reach the wrong region")
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(signed).To(ContainSubstring("%2F" + tc.want + "%2Fs3%2Faws4_request"))
+			if tc.endpoint {
+				g.Expect(store.PutJSON(context.Background(), "k/a.json", 1)).To(Succeed())
+			}
+		})
+	}
 }
 
 func TestFakeFollowsTheSameRules(t *testing.T) {

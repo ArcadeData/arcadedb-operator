@@ -56,7 +56,8 @@ type S3Destination struct {
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 
-	// region of the bucket.
+	// region of the bucket. When it is unset, the region in the environment of the Job is used, and without one
+	// us-east-1 if endpoint is set. AWS itself needs a region.
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Region string `json:"region,omitempty"`

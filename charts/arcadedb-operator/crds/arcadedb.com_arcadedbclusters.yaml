@@ -86,7 +86,9 @@ spec:
                         maxLength: 1024
                         type: string
                       region:
-                        description: region of the bucket.
+                        description: |-
+                          region of the bucket. When it is unset, the region in the environment of the Job is used, and without one
+                          us-east-1 if endpoint is set. AWS itself needs a region.
                         maxLength: 64
                         type: string
                       serviceAccountName:

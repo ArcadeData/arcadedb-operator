@@ -61,11 +61,16 @@ const (
 	partsMargin = 9000
 
 	abortTimeout = 30 * time.Second
+
+	// defaultRegion signs the requests to an S3 compatible store when nothing names a region. Most of these stores have
+	// none and take this one, but the SDK sends nothing without a region.
+	defaultRegion = "us-east-1"
 )
 
 // Config describes the bucket and how to reach it.
 type Config struct {
 	Bucket string
+	// Region of the bucket. Empty means the one the environment names, and without one us-east-1 when Endpoint is set.
 	Region string
 	// Endpoint is the URL of an S3 compatible store (MinIO, Ceph...). Empty means AWS.
 	Endpoint string
@@ -110,6 +115,9 @@ func NewS3(ctx context.Context, cfg Config) (*S3, error) {
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("objectstore: load configuration: %w", err)
+	}
+	if awsCfg.Region == "" && cfg.Endpoint != "" {
+		awsCfg.Region = defaultRegion
 	}
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if cfg.Endpoint != "" {
