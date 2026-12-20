@@ -24,10 +24,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/security"
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial"
 )
@@ -36,9 +38,13 @@ const (
 	// kindTemplate is a full restart for a change of the spec after a failed one, such as another image.
 	kindTemplate = "Template"
 
-	reasonFullRestart           = "FullRestart"
-	reasonFullRestartFailed     = "FullRestartFailed"
-	reasonWaitingForFullRestart = "WaitingForFullRestart"
+	reasonFullRestart                = "FullRestart"
+	reasonFullRestartFailed          = "FullRestartFailed"
+	reasonFullRestartTemplateChanged = "FullRestartTemplateChanged"
+	reasonWaitingForFullRestart      = "WaitingForFullRestart"
+	// reasonFullRestartWaitsForRun on Upgrading holds back the runs queued behind the run that a full restart waits for.
+	// It is not WaitingForRun, which an upgrade sets for the same and which lets the upgrade go first.
+	reasonFullRestartWaitsForRun = "FullRestartWaitingForRun"
 )
 
 // restartRuns reports whether a full restart is under way: recorded, and not failed.
@@ -104,13 +110,10 @@ func (r *ArcadeDBClusterReconciler) restartWithoutTLS(ctx context.Context, c *v1
 // without TLS. reconcile sets it after the upgrade, unless an upgrade is recorded.
 type restartNote struct{ reason, msg string }
 
-// restartNotePrefix starts the message of a restartNote, so that runBlocked tells it from an upgrade that waits for a run.
-const restartNotePrefix = "the full restart"
-
 // noteBlocked reports a change of the template after a failed full restart that waits for the annotation. It is no matter
 // of TLS, so not on TLSReady.
 func noteBlocked(s *securityState, step security.Step) {
-	s.note = &restartNote{reason: reasonRestartRequired, msg: restartNotePrefix + " that failed is open: " + step.Message}
+	s.note = &restartNote{reason: reasonRestartRequired, msg: "the full restart that failed is open: " + step.Message}
 }
 
 // notedBlocked notes a blocked change of the template, and returns the step that is left for TLSReady.
@@ -125,7 +128,7 @@ func notedBlocked(s *securityState, step security.Step) security.Step {
 // restartWaitsForRun reports whether a full restart that has not started waits for a run. The runs queued behind it wait.
 func restartWaitsForRun(c *v1alpha1.ArcadeDBCluster) bool {
 	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
-	return up != nil && up.Reason == reasonWaitingForRun && strings.HasPrefix(up.Message, restartNotePrefix)
+	return up != nil && up.Reason == reasonFullRestartWaitsForRun
 }
 
 // allowanceWaited reports whether a change waits for the annotation that allows a full restart. One that is set while none
@@ -163,7 +166,7 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 	}
 	if reason == reasonWaitingForRun {
 		// It holds back the runs queued behind the one it waits for.
-		s.note = &restartNote{reason: reasonWaitingForRun, msg: restartNotePrefix + " for " + changeName(step.Kind) + " waits for " + waits}
+		s.note = &restartNote{reason: reasonFullRestartWaitsForRun, msg: "the full restart for " + changeName(step.Kind) + " waits for " + waits}
 	}
 	if c.Spec.TLS != nil || c.Status.TLS != nil {
 		r.reportTLS(c, s, security.Step{Kind: step.Kind}, waits)
@@ -241,8 +244,21 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		r.reportRestart(c, f, "stopping every member to start it on revision "+target)
 		return false, nil
 	}
-	// A template that somebody else changed since, such as with kubectl rollout restart, is no reason to stop anybody
-	// again: a member on either revision started after the stop. The difference is rolled after the restart.
+	if target != f.Revision && !restartCarried(c, sts) {
+		// Somebody else changed the template to other settings, such as with kubectl rollout undo. A member that starts on
+		// it does not work with the others: nothing completes and nobody is stopped. After the step timeout it has failed,
+		// and the annotation allows another full restart, which writes the template again.
+		if !f.Failed && r.now().After(f.StartedAt.Add(stepTimeout(c))) {
+			f.Failed = true
+		}
+		msg := fmt.Sprintf("the pod template was changed to settings of TLS or token other than those of the full restart, "+
+			"revision %s instead of %s", target, f.Revision)
+		r.reportRestart(c, f, msg)
+		setScaleDegraded(c, reasonFullRestartTemplateChanged, msg)
+		return false, nil
+	}
+	// A template that somebody else changed with the same settings, such as with kubectl rollout restart, is no reason to
+	// stop anybody again: a member on either revision started after the stop. The difference is rolled after the restart.
 	revisions := []string{f.Revision, target}
 	v, err := r.upgradeView(ctx, c, sts, f.Revision)
 	if err != nil {
@@ -267,6 +283,17 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 	}
 	r.reportRestart(c, f, fmt.Sprintf("waiting for every member to be Ready, caught up and following the leader on revision %s", f.Revision))
 	return false, nil
+}
+
+// restartCarried reports whether the template of the StatefulSet has the TLS and token settings that the status records.
+// The token arguments are left out: a running cluster takes those from its template.
+func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
+	want, have := resources.InUse(c, nil), resources.TemplateSettings(&sts.Spec.Template.Spec)
+	if !want.UsesTLS() {
+		want.TLSSecret = ""
+	}
+	want.TokenArgs = nil
+	return apiequality.Semantic.DeepEqual(want, have)
 }
 
 // settledOnAny is settled with any of the revisions as the target.

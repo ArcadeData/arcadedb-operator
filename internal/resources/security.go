@@ -49,6 +49,9 @@ const (
 
 	// Not in extraArgs: this is the argument of the operator's own copy of the token.
 	tokenCopyArg = "-Darcadedb.ha.clusterTokenPath=" + tokenDir + "/" + ClusterTokenKey
+
+	replicationArg = "-Darcadedb.ha.tls.enabled=true"
+	tokenVolume    = "cluster-token"
 )
 
 // Settings are the TLS and token settings a pod template is rendered with. They are not always those of the spec: a
@@ -120,7 +123,7 @@ func (s Settings) args() []string {
 	}
 	if s.Replication {
 		args = append(args,
-			"-Darcadedb.ha.tls.enabled=true",
+			replicationArg,
 			"-Darcadedb.ha.tls.mutualAuth=true",
 			"-Darcadedb.ha.tls.certChainFile="+tlsDir+"/tls.crt",
 			"-Darcadedb.ha.tls.privateKeyFile="+tlsDir+"/tls.key",
@@ -158,7 +161,7 @@ func (s Settings) addTo(pod *corev1.PodSpec) {
 		mountSecret(pod, tlsVolume, s.TLSSecret, tlsDir)
 	}
 	if s.TokenSecret != "" {
-		mountSecret(pod, "cluster-token", s.TokenSecret, tokenDir)
+		mountSecret(pod, tokenVolume, s.TokenSecret, tokenDir)
 	}
 }
 
@@ -196,6 +199,25 @@ func TLSSecretOf(spec *corev1.PodSpec) string {
 		}
 	}
 	return ""
+}
+
+// TemplateSettings reads back the settings a pod template was rendered with, all but the token arguments: a template that
+// somebody else changed may have others than the status records.
+func TemplateSettings(spec *corev1.PodSpec) Settings {
+	var s Settings
+	for _, container := range spec.Containers {
+		if container.Name == ContainerName {
+			s.HTTPS = slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool { return port.Name == httpsPortName })
+			s.Replication = slices.Contains(container.Command, replicationArg)
+		}
+	}
+	s.TLSSecret = TLSSecretOf(spec)
+	for _, volume := range spec.Volumes {
+		if volume.Name == tokenVolume && volume.Secret != nil {
+			s.TokenSecret = volume.Secret.SecretName
+		}
+	}
+	return s
 }
 
 // MountsSecret reports whether a pod, or a pod template, has a volume of the Secret.

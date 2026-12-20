@@ -165,7 +165,7 @@ var _ = Describe("Full restart", func() {
 		e.expectTLSReady("AsExpected", "waits for")
 		e.expectTLSReady("AsExpected", name)
 		up := e.condition("Upgrading")
-		Expect(up.Reason).To(Equal("WaitingForRun"))
+		Expect(up.Reason).To(Equal("FullRestartWaitingForRun"))
 		Expect(up.Message).To(ContainSubstring(name))
 		Expect(e.events()).NotTo(ContainSubstring("Warning"))
 		Expect(e.deletes()).To(BeEmpty())
@@ -221,7 +221,7 @@ var _ = Describe("Full restart", func() {
 		e.tick()
 		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
 		up = e.condition("Upgrading")
-		Expect(up.Reason).To(Equal("WaitingForRun"))
+		Expect(up.Reason).To(Equal("FullRestartWaitingForRun"))
 		Expect(up.Message).To(ContainSubstring(name))
 		endRun()
 		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: "queued", UID: "q"})
@@ -343,6 +343,54 @@ var _ = Describe("Full restart", func() {
 		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
 		expectPodsServe(true, false)
 	})
+
+	DescribeTable("neither completes nor stops anybody when somebody else takes the template back to the settings of before", func(failed bool) {
+		e.running(3, e.withHTTPSOnly)
+		before := *e.sts().Spec.Template.DeepCopy()
+		e.edit(withReplicationAllowed)
+		e.down[2] = failed
+		e.while(func() bool { f := e.get().Status.FullRestart; return f == nil || f.Step != "Starting" }, e.tick)
+		Expect(e.deletes()).To(HaveLen(3))
+		if failed {
+			e.now = e.now.Add(11 * time.Minute)
+			e.tick()
+			Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		}
+
+		// What kubectl rollout undo does.
+		Eventually(func() error {
+			sts := e.sts()
+			sts.Spec.Template = before
+			return k8sClient.Update(ctx, sts)
+		}).Should(Succeed())
+		e.kube()
+		e.down[2] = false
+		for range 5 {
+			e.tick()
+		}
+		Expect(e.get().Status.FullRestart).NotTo(BeNil(), "not complete")
+		Expect(e.deletes()).To(HaveLen(3), "nobody stopped")
+		deg := e.condition("Degraded")
+		Expect(deg.Reason).To(Equal("FullRestartTemplateChanged"))
+		Expect(deg.Message).To(ContainSubstring("other than those of the full restart"))
+		if failed {
+			_, replication := servesTLS(e.pods()[e.pod(2)].Spec)
+			Expect(replication).To(BeFalse(), "it came back on the template of somebody else")
+		}
+
+		By("failed after the step timeout, the annotation allows another full restart, which writes the template again")
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		e.annotate(allowFullRestart)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsServe(true, true)
+		e.expectAvailable()
+	},
+		Entry("running", false),
+		Entry("failed", true),
+	)
 
 	It("takes another image as the fix after a failure, with the annotation only", func() {
 		failRestart()

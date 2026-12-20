@@ -149,6 +149,13 @@ func TestSettingsAddToTheTemplate(t *testing.T) {
 			want.Spec.Volumes = append(want.Spec.Volumes, tc.volumes...)
 
 			g.Expect(template(c, tc.settings)).To(Equal(want))
+
+			// And back. A copy that nothing mounts is not in the template.
+			back := tc.settings
+			if !back.UsesTLS() {
+				back.TLSSecret = ""
+			}
+			g.Expect(TemplateSettings(&want.Spec)).To(Equal(back))
 		})
 	}
 }
