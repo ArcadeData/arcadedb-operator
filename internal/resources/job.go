@@ -17,6 +17,8 @@ limitations under the License.
 package resources
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -178,6 +180,18 @@ func WorkerJob(run RunInfo, index int, image string) (*batchv1.Job, *corev1.Conf
 		},
 	}
 	return job, &corev1.ConfigMap{ObjectMeta: *meta.DeepCopy(), Immutable: &yes, Data: map[string]string{workerConfigFile: string(data)}}
+}
+
+// NameConfigByContent gives the ConfigMap of a Job a name that depends on its content, for when the usual one is taken by
+// another content.
+func NameConfigByContent(job *batchv1.Job, cm *corev1.ConfigMap) {
+	hash := sha256.Sum256([]byte(cm.Data[workerConfigFile]))
+	cm.Name += "-" + hex.EncodeToString(hash[:])[:10]
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.ConfigMap != nil {
+			v.ConfigMap.Name = cm.Name
+		}
+	}
 }
 
 // workerLabels must not match SelectorLabels: the Services and the StatefulSet of the cluster would take the pod for a

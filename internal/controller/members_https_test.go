@@ -132,6 +132,26 @@ var _ = Describe("Members with HTTPS", func() {
 		_, err := cr.Reconcile(bg, reconcile.Request{NamespacedName: nsName(name)})
 		return err
 	}
+	startPod := func(i int32, https bool) {
+		GinkgoHelper()
+		c := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		ports := []corev1.ContainerPort{{Name: "http", ContainerPort: resources.HTTPPort}}
+		if https {
+			ports = append(ports, corev1.ContainerPort{Name: "https", ContainerPort: resources.HTTPSPort})
+		}
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: podName(c, i), Namespace: testNamespace, Labels: resources.Labels(c)},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: testImage, Ports: ports}}},
+		}
+		Expect(k8sClient.Create(bg, p)).To(Succeed())
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+	}
+	removePod := func(i int32) {
+		GinkgoHelper()
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name, i), Namespace: testNamespace}}
+		Expect(k8sClient.Delete(bg, p, client.GracePeriodSeconds(0))).To(Succeed())
+	}
 	// start creates a cluster with a pod for every entry of https, which says if it serves HTTPS. The first one leads.
 	start := func(replicas int32, https ...bool) {
 		GinkgoHelper()
@@ -146,19 +166,9 @@ var _ = Describe("Members with HTTPS", func() {
 		}
 		Expect(k8sClient.Create(bg, c)).To(Succeed())
 		for i, on := range https {
-			ports := []corev1.ContainerPort{{Name: "http", ContainerPort: resources.HTTPPort}}
-			if on {
-				ports = append(ports, corev1.ContainerPort{Name: "https", ContainerPort: resources.HTTPSPort})
-			}
-			p := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: podName(c, int32(i)), Namespace: testNamespace, Labels: resources.Labels(c)},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Image: testImage, Ports: ports}}},
-			}
-			Expect(k8sClient.Create(bg, p)).To(Succeed())
-			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-			Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+			startPod(int32(i), on)
 			member := url(int32(i), on)
-			fake.Members[member] = &arcade.Member{PeerID: p.Name, IsLeader: i == 0, LeaderID: name + "-0", Capabilities: []string{"cap"}}
+			fake.Members[member] = &arcade.Member{PeerID: podName(c, int32(i)), IsLeader: i == 0, LeaderID: name + "-0", Capabilities: []string{"cap"}}
 			fake.Versions[member] = backupVersion
 			fake.Databases[member] = []string{"db"}
 		}
@@ -228,23 +238,43 @@ var _ = Describe("Members with HTTPS", func() {
 		Expect(asked.urls()).To(BeEmpty())
 	})
 
-	runBackup := func() (raw string, cfg worker.Config) {
+	createBackup := func() *v1alpha1.ArcadeDBBackup {
 		GinkgoHelper()
 		b := &v1alpha1.ArcadeDBBackup{
 			ObjectMeta: metav1.ObjectMeta{Name: name + "-b", Namespace: testNamespace},
 			Spec:       v1alpha1.ArcadeDBBackupSpec{ClusterRef: name},
 		}
 		Expect(k8sClient.Create(bg, b)).To(Succeed())
+		return b
+	}
+	reconcileBackup := func(b *v1alpha1.ArcadeDBBackup) error {
 		_, err := br.Reconcile(bg, reconcile.Request{NamespacedName: nsName(b.Name)})
-		Expect(err).NotTo(HaveOccurred())
+		return err
+	}
+	jobsOf := func(b *v1alpha1.ArcadeDBBackup) []batchv1.Job {
+		GinkgoHelper()
 		jobs := &batchv1.JobList{}
 		Expect(k8sClient.List(bg, jobs, client.InNamespace(testNamespace), client.MatchingLabels{resources.RunUIDLabel: string(b.UID)})).To(Succeed())
-		Expect(jobs.Items).To(HaveLen(1))
+		return jobs.Items
+	}
+	// configOf reads what the pod of the only Job mounts.
+	configOf := func(b *v1alpha1.ArcadeDBBackup) (raw string, cfg worker.Config) {
+		GinkgoHelper()
+		jobs := jobsOf(b)
+		Expect(jobs).To(HaveLen(1))
+		i := slices.IndexFunc(jobs[0].Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.ConfigMap != nil })
 		cm := &corev1.ConfigMap{}
-		Expect(k8sClient.Get(bg, client.ObjectKeyFromObject(&jobs.Items[0]), cm)).To(Succeed())
+		Expect(k8sClient.Get(bg, nsName(jobs[0].Spec.Template.Spec.Volumes[i].ConfigMap.Name), cm)).To(Succeed())
+		Expect(metav1.IsControlledBy(cm, b)).To(BeTrue())
 		raw = cm.Data["config.json"]
 		Expect(json.Unmarshal([]byte(raw), &cfg)).To(Succeed())
 		return raw, cfg
+	}
+	runBackup := func() (string, worker.Config) {
+		GinkgoHelper()
+		b := createBackup()
+		Expect(reconcileBackup(b)).To(Succeed())
+		return configOf(b)
 	}
 
 	It("gives the worker the URL of every member by its state, and the bundle only", func() {
@@ -273,5 +303,68 @@ var _ = Describe("Members with HTTPS", func() {
 		raw, cfg := runBackup()
 		Expect(cfg.Members).To(Equal(map[string]string{name + "-0": url(0, false)}))
 		Expect(raw).NotTo(ContainSubstring(`"ca"`))
+	})
+
+	It("goes by the pods, not by an older status, when a run asks the leader and builds the URLs", func() {
+		start(3, false, false, false)
+		useCopy(copyData())
+		Expect(reconcileCluster()).To(Succeed())
+		removePod(0)
+		startPod(0, true)
+		removePod(1)
+		for _, m := range getCluster().Status.Members {
+			Expect(m.HTTPS).To(BeFalse(), "the status is of before")
+		}
+		fake.Versions[url(0, true)], fake.Databases[url(0, true)] = backupVersion, []string{"db"}
+
+		_, cfg := runBackup()
+		Expect(cfg.Members).To(Equal(map[string]string{name + "-0": url(0, true), name + "-1": url(1, true), name + "-2": url(2, false)}),
+			"the second has no pod, and will start with the settings in use")
+		Expect(fake.CallsSnapshot()).NotTo(BeEmpty())
+		Expect(fake.CallsSnapshot()).To(HaveEach(ContainSubstring(url(0, true))))
+	})
+
+	It("does not give a Job the ConfigMap of an earlier try with other members or another bundle", func() {
+		start(2, false, false)
+		Expect(reconcileCluster()).To(Succeed())
+		good, refusal := br.Client, errors.New("no Job today")
+		br.Client = interceptor.NewClient(k8sClientWithWatch(), interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*batchv1.Job); ok {
+					return refusal
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		})
+		b := createBackup()
+		Expect(reconcileBackup(b)).To(MatchError(refusal))
+		useCopy(copyData())
+		removePod(1)
+		startPod(1, true)
+		for range 2 { // the second try finds what the first one left
+			Expect(reconcileBackup(b)).To(MatchError(refusal))
+		}
+		Expect(jobsOf(b)).To(BeEmpty())
+		br.Client = good
+		Expect(reconcileBackup(b)).To(Succeed())
+
+		_, cfg := configOf(b)
+		Expect(cfg.Members).To(Equal(map[string]string{name + "-0": url(0, false), name + "-1": url(1, true)}))
+		Expect(cfg.CA).To(Equal(string(ca)))
+		maps := &corev1.ConfigMapList{}
+		Expect(k8sClient.List(bg, maps, client.InNamespace(testNamespace), client.MatchingLabels{resources.RunUIDLabel: string(b.UID)})).To(Succeed())
+		Expect(maps.Items).To(HaveLen(2), "one for each content, whatever the number of tries")
+	})
+
+	It("uses no ConfigMap of somebody else", func() {
+		start(1, false)
+		Expect(reconcileCluster()).To(Succeed())
+		b := createBackup()
+		foreign := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: resources.JobName(b.Name, b.UID, 0), Namespace: testNamespace}}
+		Expect(k8sClient.Create(bg, foreign)).To(Succeed())
+		Expect(reconcileBackup(b)).To(Succeed())
+		Expect(jobsOf(b)).To(BeEmpty())
+		Expect(k8sClient.Get(bg, nsName(b.Name), b)).To(Succeed())
+		Expect(b.Status.Databases[0].Message).To(ContainSubstring("does not belong to this run"))
 	})
 })

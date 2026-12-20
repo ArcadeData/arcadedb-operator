@@ -241,7 +241,11 @@ func (r *RunReconciler) start(ctx context.Context, run Run, c *v1alpha1.ArcadeDB
 	}
 	asking, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
-	dbs, err := run.Databases(asking, cl, memberEndpoint(r.Endpoint, c, ordinalOf(c.Status.Leader)))
+	endpoint, err := r.podEndpoints(asking, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	dbs, err := run.Databases(asking, cl, endpoint(ordinalOf(c.Status.Leader)))
 	if err != nil {
 		return r.failStart(ctx, run, c, err)
 	}

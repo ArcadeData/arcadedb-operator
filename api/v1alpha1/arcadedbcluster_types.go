@@ -387,7 +387,7 @@ type MemberStatus struct {
 	AppliedIndex int64    `json:"appliedIndex,omitempty"`
 	Lag          int64    `json:"lag,omitempty"`
 	Ready        bool     `json:"ready"`
-	// https is true when the member serves HTTPS.
+	// https is true when the member serves HTTPS. For a member without a pod it is what its pod will serve.
 	HTTPS bool `json:"https,omitempty"`
 }
 

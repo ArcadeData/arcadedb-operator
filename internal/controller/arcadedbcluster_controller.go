@@ -443,11 +443,16 @@ func memberClient[C any](ctx context.Context, reader client.Reader, build func(u
 // memberEndpoint returns the URL of a member by what status.members says of its pod. One that is not there yet will start
 // with the settings in use.
 func memberEndpoint(endpoint func(*v1alpha1.ArcadeDBCluster, int32, bool) string, c *v1alpha1.ArcadeDBCluster, ordinal int32) string {
-	https := c.Status.TLS != nil && c.Status.TLS.HTTPS
+	https := startsWithHTTPS(c)
 	if m := memberOf(c, podName(c, ordinal)); m != nil {
 		https = m.HTTPS
 	}
 	return endpoint(c, ordinal, https)
+}
+
+// startsWithHTTPS reports whether a pod that starts now serves HTTPS.
+func startsWithHTTPS(c *v1alpha1.ArcadeDBCluster) bool {
+	return c.Status.TLS != nil && c.Status.TLS.HTTPS
 }
 
 func anyUnauthorized(obs []status.Observation) bool {

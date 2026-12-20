@@ -651,7 +651,8 @@ spec:
                         type: string
                       type: array
                     https:
-                      description: https is true when the member serves HTTPS.
+                      description: https is true when the member serves HTTPS. For
+                        a member without a pod it is what its pod will serve.
                       type: boolean
                     lag:
                       format: int64
