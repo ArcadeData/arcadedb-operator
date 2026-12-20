@@ -75,12 +75,8 @@ func exemptRoll(roll *v1alpha1.SecurityRoll, revision string) bool {
 	return roll != nil && (roll.Kind == security.KindRenewal || roll.Kind == security.KindNewCA) && roll.Revision == revision
 }
 
-// startsExemptRoll reports whether an upgrade that starts now is the one of a renewal whose revision is not recorded yet.
-func startsExemptRoll(c *v1alpha1.ArcadeDBCluster) bool {
-	return c.Status.Upgrade == nil && exemptRoll(c.Status.SecurityRoll, "")
-}
-
-// recordRoll notes target as the revision of a change of TLS or token that has none yet.
+// recordRoll notes target as the revision of a change of TLS or token that has none yet. It does so on the first look, also
+// while the upgrade has to wait or is not needed: a later template is not part of the change.
 func recordRoll(c *v1alpha1.ArcadeDBCluster, target string) {
 	if roll := c.Status.SecurityRoll; roll != nil && roll.Revision == "" {
 		roll.Revision = target
@@ -91,7 +87,7 @@ func recordRoll(c *v1alpha1.ArcadeDBCluster, target string) {
 // disruptive upgrade annotation allows restarting them without a majority besides each.
 func disruptiveTwoMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
 	return v.replicas == 2 && (c.Annotations[AnnotationAllowDisruptiveUpgrade] == annotationOn ||
-		exemptRoll(c.Status.SecurityRoll, v.target) || startsExemptRoll(c))
+		exemptRoll(c.Status.SecurityRoll, v.target))
 }
 
 // waitsForThreeMembers reports whether a two-member cluster must wait for the disruptive upgrade annotation.
@@ -151,13 +147,11 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	}
 
 	if u == nil {
+		recordRoll(c, target)
 		if !v.anyOutdated() {
 			if v.allAtTarget(c) && v.allReady() && available(c) {
 				completeImage(c, v.image)
 				c.Status.SecurityRoll = nil
-			} else {
-				// The pods have it without an upgrade, and only have to settle: a later template is not part of it.
-				recordRoll(c, target)
 			}
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
 			return true, false, nil
@@ -181,7 +175,6 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		// That write fails if a backup or restore claimed the cluster since this reconcile read it.
 		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
 		startPreUpgrade(c)
-		recordRoll(c, target)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		r.event(c, corev1.EventTypeNormal, reasonUpgradeStarted, "Started the upgrade to revision "+target)
 		return false, false, nil
@@ -221,6 +214,10 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 			r.event(c, corev1.EventTypeNormal, "UpgradeResumed", "Resumed the upgrade at step "+describeStep(u))
 			u.StartedAt = r.metaNow()
 			r.finishStep(c, v, u)
+		} else if turnsHTTPSOn(c) && u.Step == stepTransferLeader && c.Status.Leader == u.CurrentPod && v.transferTarget(c, u.CurrentPod) != nil {
+			// The step stays, with its start: there is nothing to move on to before the leadership has moved.
+			setScaleDegraded(c, reasonUpgradeStepTimedOut,
+				fmt.Sprintf("the leadership transfer from %s exceeded the step timeout of %s; asking for it again", u.CurrentPod, stepTimeout(c)))
 		} else {
 			r.skipTimedOut(c, u)
 		}
@@ -502,11 +499,14 @@ func (r *ArcadeDBClusterReconciler) pause(c *v1alpha1.ArcadeDBCluster, u *v1alph
 }
 
 // skipTimedOut gives up waiting on the timed-out step and moves on. The pod is
-// remembered in status.upgrade.timedOut, which keeps the cluster Degraded.
+// remembered in status.upgrade.timedOut, which keeps the cluster Degraded and
+// means that nothing waits for it any more. So the old leader of a transfer
+// that turns HTTPS on is not: it has yet to restart, with other pods after it.
 func (r *ArcadeDBClusterReconciler) skipTimedOut(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState) {
 	r.event(c, corev1.EventTypeWarning, "UpgradeStepTimeout",
 		fmt.Sprintf("Step %s exceeded the step timeout of %s; moving on", describeStep(u), stepTimeout(c)))
-	if u.CurrentPod != "" && !slices.Contains(u.TimedOut, u.CurrentPod) {
+	early := u.Step == stepTransferLeader && turnsHTTPSOn(c)
+	if u.CurrentPod != "" && !early && !slices.Contains(u.TimedOut, u.CurrentPod) {
 		u.TimedOut = append(u.TimedOut, u.CurrentPod)
 	}
 	u.Step, u.CurrentPod, u.TransferTarget, u.StartedAt = stepSelectPod, "", "", r.metaNow()

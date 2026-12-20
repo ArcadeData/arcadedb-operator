@@ -942,6 +942,165 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 			Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
 		}
 
+		// expectOneDown expects that at most one member is missing or not settled.
+		expectOneDown := func() {
+			down := []string{}
+			for i := range int(*getSts().Spec.Replicas) {
+				if p := getPod(i); p == nil || !podIsReady(p) {
+					down = append(down, pod(i))
+				}
+			}
+			ExpectWithOffset(2, len(down)).To(BeNumerically("<=", 1), "down: %v, log: %v", down, log.snapshot())
+		}
+		// safely reconciles once and checks the members after it.
+		safely := func() {
+			reconcileOnce()
+			expectOneDown()
+		}
+		// comeBack takes every pod one step further: a missing one is created, one that was there becomes Ready.
+		comeBack := func() {
+			for i := range int(*getSts().Spec.Replicas) {
+				if p := getPod(i); p == nil {
+					createPod(i, getSts().Status.UpdateRevision, false)
+				} else if !podIsReady(p) {
+					setPodReady(p, true)
+				}
+			}
+		}
+		// driveSafely goes on until the upgrade is over. Each pod is missing in one reconcile and not Ready in the next.
+		driveSafely := func() {
+			for range 60 {
+				safely()
+				if get().Status.Upgrade == nil && allAt(getSts().Status.UpdateRevision) {
+					return
+				}
+				safely()
+				comeBack()
+			}
+			Fail(fmt.Sprintf("upgrade did not finish: %+v %v", get().Status.Upgrade, log.snapshot()))
+		}
+		// failEarlyTransfer starts a roll that turns HTTPS on, up to a transfer off leader that timed out, with
+		// pauseOnFailure false.
+		failEarlyTransfer := func(replicas int32, leader, first int) {
+			startCluster(replicas, leader, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.PauseOnFailure = new(false) })
+			setRoll(security.KindHTTPSOn)
+			setUpdateRevision(rollRev)
+			fake.OnCall = func(call string) {
+				if !strings.HasPrefix(call, "transfer:") {
+					log.add(call)
+				}
+			}
+			for range 6 {
+				safely()
+				comeBack()
+			}
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(first)}))
+			events()
+			now = now.Add(10*time.Minute + time.Second)
+			asked := len(fake.CallsSnapshot())
+			for range 3 {
+				safely()
+			}
+			Expect(len(fake.CallsSnapshot())).To(BeNumerically(">", asked), "the transfer is asked for again")
+			deg := condition(v1alpha1.ConditionDegraded)
+			Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+			Expect(deg.Reason).To(Equal("UpgradeStepTimedOut"))
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(first)}))
+		}
+
+		It("turns HTTPS on in five members", func() {
+			startCluster(5, 4, nil)
+			setRoll(security.KindHTTPSOn)
+			setUpdateRevision(rollRev)
+			driveSafely()
+			Expect(log.snapshot()).To(Equal([]string{"delete:" + pod(3), "transfer:" + pod(4) + "->" + pod(3),
+				"delete:" + pod(4), "delete:" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}))
+			Expect(violated).To(BeEmpty())
+		})
+
+		It("goes on without a pause once an early transfer that timed out succeeds", func() {
+			failEarlyTransfer(3, 0, 2)
+			ev := strings.Join(events(), "|")
+			Expect(ev).To(ContainSubstring("asking for it again"))
+			Expect(ev).NotTo(ContainSubstring("moving on"))
+			Expect(strings.Count(ev, "Warning")).To(Equal(1))
+			simulate()
+			driveSafely()
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}))
+			Expect(violated).To(BeEmpty())
+			Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+			Expect(get().Status.SecurityRoll).To(BeNil())
+		})
+
+		It("waits for the old leader after a late transfer, also when the write after its deletion is lost", func() {
+			failEarlyTransfer(5, 4, 3)
+			moveLeader(pod(3))
+			simulate()
+			conflicts = 1
+			safely()
+			Expect(conflicts).To(BeZero())
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(3), "delete:" + pod(4)}))
+			for range 3 {
+				safely()
+			}
+			Expect(deletes()).To(HaveLen(2))
+			driveSafely()
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(3), "delete:" + pod(4), "delete:" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}))
+			Expect(violated).To(BeEmpty())
+		})
+
+		It("waits for the old leader when its pod goes by itself after the transfer timed out", func() {
+			failEarlyTransfer(5, 4, 3)
+			deletePod(4)
+			moveLeader(pod(3))
+			for range 3 {
+				safely()
+			}
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(3)}))
+			simulate()
+			driveSafely()
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(3), "delete:" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}))
+		})
+
+		It("goes past a restarted member that never settles instead of asking for a transfer to nobody", func() {
+			failEarlyTransfer(5, 4, 3)
+			setLag(3, 50)
+			safely()
+			Expect(get().Status.Upgrade.Step).To(Equal(stepWaitReady))
+			Expect(get().Status.Upgrade.CurrentPod).To(Equal(pod(3)))
+			now = now.Add(10*time.Minute + time.Second)
+			reconcileOnce()
+			Expect(get().Status.Upgrade.TimedOut).To(Equal([]string{pod(3)}))
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(3), "delete:" + pod(2)}))
+		})
+
+		DescribeTable("records the revision while something else holds back the start", func(hold, release func(*v1alpha1.ArcadeDBClusterStatus), reason string) {
+			startCluster(2, 1, nil)
+			setRoll(security.KindRenewal)
+			setUpdateRevision(rollRev)
+			// Held in memory only: a whole reconcile would end a scale-down or a run that is not there.
+			c := get()
+			hold(&c.Status)
+			_, _, err := r.reconcileUpgrade(bg, c, getSts(), fake)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading).Reason).To(Equal(reason))
+			Expect(c.Status.Upgrade).To(BeNil())
+			Expect(c.Status.SecurityRoll.Revision).To(Equal(rollRev))
+			release(&c.Status)
+			Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+
+			By("a template that changed meanwhile is not exempt")
+			setUpdateRevision("rev-3")
+			expectWaiting()
+			Expect(deletes()).To(BeEmpty())
+		},
+			Entry("a scale-down", func(s *v1alpha1.ArcadeDBClusterStatus) { s.ScaleDown = &v1alpha1.ScaleDownState{} },
+				func(s *v1alpha1.ArcadeDBClusterStatus) { s.ScaleDown = nil }, "WaitingForScaleDown"),
+			Entry("a backup", func(s *v1alpha1.ArcadeDBClusterStatus) {
+				s.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: "b", UID: "u"}
+			}, func(s *v1alpha1.ArcadeDBClusterStatus) { s.ActiveRun = nil }, "WaitingForRun"),
+		)
+
 		DescribeTable("rolls three members in the order of its kind", func(kind string, leader int, want func() []string) {
 			startCluster(3, leader, nil)
 			setRoll(kind)
@@ -950,13 +1109,16 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 			Expect(get().Status.Upgrade).NotTo(BeNil())
 			Expect(get().Status.SecurityRoll).To(Equal(&v1alpha1.SecurityRoll{Kind: kind, Revision: rollRev}),
 				"recorded in the write that starts the upgrade")
-			drive(40)
+			driveSafely()
 			Expect(log.snapshot()).To(Equal(want()))
 			Expect(violated).To(BeEmpty(), "never delete the pod that leads")
 			Expect(get().Status.SecurityRoll).To(BeNil())
 		},
 			Entry("HTTPS on, pod-0 leads", security.KindHTTPSOn, 0, func() []string {
 				return []string{"delete:" + pod(2), "transfer:" + pod(0) + "->" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}
+			}),
+			Entry("HTTPS on, pod-1 leads", security.KindHTTPSOn, 1, func() []string {
+				return []string{"delete:" + pod(2), "transfer:" + pod(1) + "->" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}
 			}),
 			Entry("HTTPS on, pod-2 leads", security.KindHTTPSOn, 2, func() []string {
 				return []string{"delete:" + pod(1), "transfer:" + pod(2) + "->" + pod(1), "delete:" + pod(2), "delete:" + pod(0)}
@@ -1079,7 +1241,7 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 			setUpdateRevision(rollRev)
 			expectWaiting()
 			Expect(deletes()).To(BeEmpty())
-			Expect(get().Status.SecurityRoll).To(Equal(&v1alpha1.SecurityRoll{Kind: kind}))
+			Expect(get().Status.SecurityRoll).To(Equal(&v1alpha1.SecurityRoll{Kind: kind, Revision: rollRev}))
 
 			annotate(allowKey)
 			drive(30)
