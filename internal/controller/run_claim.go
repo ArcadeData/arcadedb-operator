@@ -93,7 +93,7 @@ func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg s
 		return "", ""
 	case waitsForRun(c, v1alpha1.ConditionProgressing):
 		return reasonWaitingForScaleDown, "the scale-down of the cluster goes first"
-	case waitsForRun(c, v1alpha1.ConditionTLSReady):
+	case restartWaitsForRun(c):
 		return reasonWaitingForFullRestart, "the full restart of the cluster goes first"
 	case isPreUpgradeBackup(c, ref):
 		// The upgrade waits for this one.

@@ -60,6 +60,8 @@ type securityOutcome struct {
 	keepTemplate bool
 	// dropAllowance removes the annotation that allows a full restart, once the status is stored: nothing waits for it.
 	dropAllowance bool
+	// restart is what a full restart that has not started waits for, nil when nothing.
+	restart *restartNote
 }
 
 // securityState is what one reconcile decides on.
@@ -75,6 +77,8 @@ type securityState struct {
 	copies, known map[string]*tlsmaterial.Material
 	// next is the copy the members may roll to for a renewal, see findNext.
 	next string
+	// note is what a full restart that has not started waits for.
+	note *restartNote
 }
 
 // replicas is the number of members the StatefulSet has.
@@ -147,12 +151,14 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 	switch step.Mode {
 	case security.FullRestart:
 		started, err := r.fullRestart(ctx, c, s, gate, step, in.Expired || in.Failed)
-		switch {
-		case isCopyError(err):
+		if isCopyError(err) {
 			r.setTLSReady(c, reasonCertificateInvalid, err.Error())
-		case err != nil:
+			break
+		}
+		if err != nil {
 			return securityOutcome{}, err
-		case started:
+		}
+		if started {
 			out.settings, out.stored = resources.InUse(c, live), c.Status.DeepCopy()
 		}
 	case security.Roll:
@@ -177,9 +183,9 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 			r.reportTLS(c, s, step, waits)
 		}
 	default:
-		r.reportTLS(c, s, step, "")
+		r.reportTLS(c, s, notedBlocked(s, step), "")
 	}
-	out.hold, out.expiry = holdsImage(c, live), s.expiry(c)
+	out.hold, out.expiry, out.restart = holdsImage(c, live), s.expiry(c), s.note
 	out.dropAllowance = allowanceSet(c) && !r.allowanceWaited(c, s, in, moves)
 	return out, nil
 }
@@ -197,6 +203,7 @@ func (r *ArcadeDBClusterReconciler) withoutTLS(ctx context.Context, c *v1alpha1.
 		if started {
 			out.stored = c.Status.DeepCopy()
 		}
+		out.restart = s.note
 		out.dropAllowance = allowanceSet(c) && !restartWaitsForAllowance(c, moves)
 		return out, nil
 	}

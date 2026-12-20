@@ -58,6 +58,36 @@ var _ = Describe("Full restart", func() {
 			e.down[i] = down
 		}
 	}
+	// startRun makes a backup or restore that runs and holds the claim on the cluster, and returns its name.
+	startRun := func(restore bool) string {
+		GinkgoHelper()
+		meta := metav1.ObjectMeta{Name: e.name + "-run", Namespace: testNamespace}
+		var ref v1alpha1.RunRef
+		if restore {
+			rs := &v1alpha1.ArcadeDBRestore{ObjectMeta: meta, Spec: v1alpha1.ArcadeDBRestoreSpec{ClusterRef: e.name,
+				Source: v1alpha1.RestoreSource{BackupRef: "earlier"}}}
+			Expect(k8sClient.Create(ctx, rs)).To(Succeed())
+			rs.Status.Phase = v1alpha1.PhaseRunning
+			Expect(k8sClient.Status().Update(ctx, rs)).To(Succeed())
+			ref = v1alpha1.RunRef{Kind: kindRestore, Name: rs.Name, UID: rs.UID}
+		} else {
+			b := &v1alpha1.ArcadeDBBackup{ObjectMeta: meta, Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
+			Expect(k8sClient.Create(ctx, b)).To(Succeed())
+			b.Status.Phase = v1alpha1.PhaseRunning
+			Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
+			ref = v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
+		}
+		c := e.get()
+		c.Status.ActiveRun = &ref
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		return ref.Name
+	}
+	endRun := func() {
+		GinkgoHelper()
+		c := e.get()
+		c.Status.ActiveRun = nil
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+	}
 	// failRestart starts a full restart that turns the replication on and lets it fail: no member comes back in time.
 	failRestart := func() {
 		GinkgoHelper()
@@ -126,27 +156,23 @@ var _ = Describe("Full restart", func() {
 		Expect(e.deletes()).To(BeEmpty())
 	})
 
-	It("waits for a running backup, then holds back the runs queued behind it, also while it restarts", func() {
+	DescribeTable("waits for a running backup or restore, then holds back the runs queued behind it, also while it restarts", func(restore bool) {
 		e.running(3, e.withHTTPSOnly)
-		b := &v1alpha1.ArcadeDBBackup{ObjectMeta: metav1.ObjectMeta{Name: e.name + "-b", Namespace: testNamespace},
-			Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
-		Expect(k8sClient.Create(ctx, b)).To(Succeed())
-		b.Status.Phase = v1alpha1.PhaseRunning
-		Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
-		c := e.get()
-		c.Status.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
-		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		name := startRun(restore)
 
 		e.edit(withReplicationAllowed)
 		e.settle()
-		e.expectTLSReady("WaitingForRun", b.Name)
+		e.expectTLSReady("AsExpected", "waits for")
+		e.expectTLSReady("AsExpected", name)
+		up := e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("WaitingForRun"))
+		Expect(up.Message).To(ContainSubstring(name))
+		Expect(e.events()).NotTo(ContainSubstring("Warning"))
 		Expect(e.deletes()).To(BeEmpty())
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(e.get().Annotations).To(HaveKey(allowFullRestart), "it waits for the run")
 
-		c = e.get()
-		c.Status.ActiveRun = nil
-		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		endRun()
 		queued := v1alpha1.RunRef{Kind: kindBackup, Name: "queued", UID: "q"}
 		reason, msg := runBlocked(e.get(), queued)
 		Expect(reason).To(Equal("WaitingForFullRestart"))
@@ -162,7 +188,87 @@ var _ = Describe("Full restart", func() {
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		reason, _ = runBlocked(e.get(), queued)
 		Expect(reason).To(BeEmpty())
+	},
+		Entry("a backup", false),
+		Entry("a restore", true),
+	)
+
+	It("after a failed restart that turned TLS off, says what a change waits for and holds back the runs behind it", func() {
+		e.running(3, e.withTLS)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.TLS = nil
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		setDown(true, 3)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.get().Status.TLS).To(BeNil(), "no pod has TLS any more")
+
+		By("a change of the template waits for the annotation, and says so")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+		e.tick()
+		up := e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("RestartRequired"))
+		Expect(up.Message).To(And(ContainSubstring(allowFullRestart), ContainSubstring("unavailable")))
+		Expect(templateImage(e.sts())).To(Equal(testImage))
+
+		By("allowed, it waits for a run, and the runs queued behind it wait for the restart")
+		name := startRun(false)
+		e.annotate(allowFullRestart)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		up = e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("WaitingForRun"))
+		Expect(up.Message).To(ContainSubstring(name))
+		endRun()
+		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: "queued", UID: "q"})
+		Expect(reason).To(Equal("WaitingForFullRestart"))
+
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.LastCompletedImage).To(Equal(otherImage))
+		expectPodsServe(false, false)
 	})
+
+	DescribeTable("stops nobody again for a template that somebody else changed during the restart", func(failed bool) {
+		e.running(3, e.withHTTPSOnly)
+		e.edit(withReplicationAllowed)
+		e.down[2] = failed
+		e.while(func() bool { f := e.get().Status.FullRestart; return f == nil || f.Step != "Starting" }, e.tick)
+		Expect(e.deletes()).To(HaveLen(3))
+		if failed {
+			e.now = e.now.Add(11 * time.Minute)
+			e.tick()
+			Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		}
+
+		// What kubectl rollout restart does.
+		Eventually(func() error {
+			sts := e.sts()
+			if sts.Spec.Template.Annotations == nil {
+				sts.Spec.Template.Annotations = map[string]string{}
+			}
+			sts.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = "now"
+			return k8sClient.Update(ctx, sts)
+		}).Should(Succeed())
+		e.kube()
+		e.down[2] = false
+		e.while(func() bool { return e.get().Status.FullRestart != nil }, func() {
+			Expect(len(slices.DeleteFunc(step(), func(w string) bool { return !strings.HasPrefix(w, "delete Pod ") }))).To(BeNumerically("<=", 1))
+		})
+		e.settle()
+		expectPodsServe(true, true)
+		e.expectAvailable()
+	},
+		Entry("running", false),
+		Entry("failed", true),
+	)
 
 	It("goes on after a stop between any two writes, without stopping a member that runs the new template", func() {
 		e.running(3, e.withHTTPSOnly)
@@ -245,7 +351,10 @@ var _ = Describe("Full restart", func() {
 			e.tick()
 		}
 		Expect(templateImage(e.sts())).To(Equal(testImage))
-		e.expectTLSReady("RestartRequired", allowFullRestart)
+		up := e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("RestartRequired"))
+		Expect(up.Message).To(ContainSubstring(allowFullRestart))
+		e.expectTLSReady("AsExpected", "")
 
 		e.annotate(allowFullRestart)
 		e.tick()

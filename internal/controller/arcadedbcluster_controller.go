@@ -202,6 +202,10 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if n := sec.restart; n != nil && c.Status.Upgrade == nil {
+		// A full restart that waits is the next change of the pods. A recorded upgrade keeps its own condition.
+		setUpgrading(c, metav1.ConditionFalse, n.reason, n.msg)
+	}
 	if sec.hold {
 		reportHeldImage(c)
 	}

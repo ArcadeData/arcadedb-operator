@@ -19,10 +19,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -85,11 +87,45 @@ func (r *ArcadeDBClusterReconciler) restartWithoutTLS(ctx context.Context, c *v1
 	single := max(c.Spec.Replicas, int32(len(s.pods)), s.replicas()) == 1
 	allowed := c.Annotations[security.AnnotationAllowFullRestart] == annotationOn || single
 	step, moves, err := r.afterFailedRestart(ctx, c, s, security.Step{Mode: security.None, Settings: s.inUse}, allowed)
-	if err != nil || step.Mode != security.FullRestart {
+	switch {
+	case err != nil:
 		return false, moves, err
+	case step.Mode == security.Blocked:
+		noteBlocked(s, step)
+		return false, moves, nil
+	case step.Mode != security.FullRestart:
+		return false, moves, nil
 	}
 	started, err = r.fullRestart(ctx, c, s, gate, step, true)
 	return started, moves, err
+}
+
+// restartNote is what a full restart that has not started waits for, for the Upgrading condition, which exists with and
+// without TLS. reconcile sets it after the upgrade, unless an upgrade is recorded.
+type restartNote struct{ reason, msg string }
+
+// restartNotePrefix starts the message of a restartNote, so that runBlocked tells it from an upgrade that waits for a run.
+const restartNotePrefix = "the full restart"
+
+// noteBlocked reports a change of the template after a failed full restart that waits for the annotation. It is no matter
+// of TLS, so not on TLSReady.
+func noteBlocked(s *securityState, step security.Step) {
+	s.note = &restartNote{reason: reasonRestartRequired, msg: restartNotePrefix + " that failed is open: " + step.Message}
+}
+
+// notedBlocked notes a blocked change of the template, and returns the step that is left for TLSReady.
+func notedBlocked(s *securityState, step security.Step) security.Step {
+	if step.Mode != security.Blocked || step.Kind != kindTemplate {
+		return step
+	}
+	noteBlocked(s, step)
+	return security.Step{}
+}
+
+// restartWaitsForRun reports whether a full restart that has not started waits for a run. The runs queued behind it wait.
+func restartWaitsForRun(c *v1alpha1.ArcadeDBCluster) bool {
+	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
+	return up != nil && up.Reason == reasonWaitingForRun && strings.HasPrefix(up.Message, restartNotePrefix)
 }
 
 // allowanceWaited reports whether a change waits for the annotation that allows a full restart. One that is set while none
@@ -125,9 +161,12 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 	if waits == "" {
 		return true, r.startFullRestart(ctx, c, s, step)
 	}
+	if reason == reasonWaitingForRun {
+		// It holds back the runs queued behind the one it waits for.
+		s.note = &restartNote{reason: reasonWaitingForRun, msg: restartNotePrefix + " for " + changeName(step.Kind) + " waits for " + waits}
+	}
 	if c.Spec.TLS != nil || c.Status.TLS != nil {
-		// WaitingForRun holds back the runs queued behind the one it waits for.
-		r.setTLSReady(c, reason, "the full restart for "+changeName(step.Kind)+" waits for "+waits)
+		r.reportTLS(c, s, security.Step{Kind: step.Kind}, waits)
 	}
 	return false, nil
 }
@@ -197,22 +236,24 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 	case target == "" || sts.Status.ObservedGeneration < sts.Generation:
 		r.reportRestart(c, f, fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", sts.Generation))
 		return false, nil
-	case f.Revision != target:
-		// The first look at the new template, or one that somebody else changed: what runs is stopped once more.
+	case f.Revision == "":
 		f.Revision, f.Step, f.StartedAt = target, v1alpha1.FullRestartStopping, r.metaNow()
 		r.reportRestart(c, f, "stopping every member to start it on revision "+target)
 		return false, nil
 	}
+	// A template that somebody else changed since, such as with kubectl rollout restart, is no reason to stop anybody
+	// again: a member on either revision started after the stop. The difference is rolled after the restart.
+	revisions := []string{f.Revision, target}
 	v, err := r.upgradeView(ctx, c, sts, f.Revision)
 	if err != nil {
 		return false, err
 	}
 	if f.Step == v1alpha1.FullRestartStopping {
-		return false, r.stopMembers(ctx, c, v, f)
+		return false, r.stopMembers(ctx, c, v, f, revisions)
 	}
-	settled := v.allAtTarget(c) && available(c)
+	settled := available(c)
 	for i := range v.replicas {
-		settled = settled && v.settled(c, podName(c, i))
+		settled = settled && v.settledOnAny(c, podName(c, i), revisions)
 	}
 	if settled {
 		c.Status.FullRestart = nil
@@ -228,11 +269,27 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 	return false, nil
 }
 
-// stopMembers deletes, in one go, every member that does not run the revision of the restart, each only if it is still the
-// pod that was read.
-func (r *ArcadeDBClusterReconciler) stopMembers(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, f *v1alpha1.FullRestartState) error {
+// settledOnAny is settled with any of the revisions as the target.
+func (v *upgradeView) settledOnAny(c *v1alpha1.ArcadeDBCluster, name string, revisions []string) bool {
+	target := v.target
+	defer func() { v.target = target }()
+	for _, v.target = range revisions {
+		if v.settled(c, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// stopMembers deletes, in one go, every member that runs none of the revisions, each only if it is still the pod that was
+// read.
+func (r *ArcadeDBClusterReconciler) stopMembers(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, f *v1alpha1.FullRestartState,
+	revisions []string) error {
 	var stopped []string
 	for _, p := range v.outdated() {
+		if slices.Contains(revisions, v.revision(p)) {
+			continue
+		}
 		deleted, err := r.deletePod(ctx, p)
 		if err != nil {
 			return err
