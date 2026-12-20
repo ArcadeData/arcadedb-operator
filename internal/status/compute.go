@@ -68,6 +68,11 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		PreUpgrade:         c.Status.PreUpgrade,
 		LastCompletedImage: c.Status.LastCompletedImage,
 		ActiveRun:          c.Status.ActiveRun,
+		TLS:                c.Status.TLS,
+		ClusterToken:       c.Status.ClusterToken,
+		SecurityRoll:       c.Status.SecurityRoll,
+		FullRestart:        c.Status.FullRestart,
+		RetiredSecrets:     c.Status.RetiredSecrets,
 		Conditions:         append([]metav1.Condition(nil), c.Status.Conditions...),
 	}
 

@@ -121,10 +121,26 @@ spec:
                     description: clusterName is the Raft cluster name; defaults to
                       the resource name when unset. Immutable.
                     type: string
+                  clusterToken:
+                    description: |-
+                      clusterToken gives the cluster a token of its own, which authenticates the members to each other.
+                      Without it the server derives the token from the root password. Set it, even as an empty object, to
+                      have one that does not change with the password: the operator then generates the token, or reads it
+                      from clusterToken.secretName.
+                    properties:
+                      secretName:
+                        description: |-
+                          secretName is a Secret that holds the token under the key clusterToken. When unset the operator
+                          generates a token and keeps it in the Secret <name>-cluster-token.
+                        minLength: 1
+                        type: string
+                    type: object
                   extraArgs:
                     description: extraArgs are appended to the ArcadeDB server arguments.
                     items:
+                      maxLength: 4096
                       type: string
+                    maxItems: 256
                     type: array
                 type: object
                 x-kubernetes-validations:
@@ -267,17 +283,61 @@ spec:
                   rule: self == oldSelf
               tls:
                 description: |-
-                  tls enables TLS on the HTTP port with a certificate from a Secret. Not available in
-                  phase 1: a cluster that sets it is rejected.
+                  tls encrypts HTTPS and, unless tls.replication is false, the Raft replication between members.
+                  The certificate comes from a Secret (tls.secretName) or is requested from cert-manager
+                  (tls.issuerRef); the Secret needs tls.crt, tls.key and ca.crt.
                 properties:
+                  extraDnsNames:
+                    description: |-
+                      extraDnsNames are DNS names added to the Certificate, for example the name of an Ingress.
+                      Only with issuerRef.
+                    items:
+                      maxLength: 253
+                      type: string
+                    maxItems: 64
+                    type: array
+                  issuerRef:
+                    description: |-
+                      issuerRef names a cert-manager issuer. The operator then owns a Certificate for the members and
+                      the Services, written to the Secret <name>-tls-source. The issuer must provide ca.crt, which an
+                      ACME issuer does not. Use it instead of secretName.
+                    properties:
+                      group:
+                        default: cert-manager.io
+                        description: group of the issuer.
+                        type: string
+                      kind:
+                        default: Issuer
+                        description: 'kind of the issuer: Issuer (in the namespace
+                          of the cluster) or ClusterIssuer.'
+                        type: string
+                      name:
+                        description: name of the issuer.
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  replication:
+                    default: true
+                    description: |-
+                      replication encrypts the Raft replication between members, with certificates that both sides verify.
+                      Unset means true; false leaves the replication in clear and encrypts HTTPS only.
+                    type: boolean
                   secretName:
-                    description: secretName is a Secret holding the TLS certificate
-                      and key.
+                    description: |-
+                      secretName is a Secret you manage, with tls.crt (the certificate first, then its intermediates), tls.key
+                      and ca.crt (the CAs the members trust). Use it instead of issuerRef.
                     minLength: 1
                     type: string
-                required:
-                - secretName
                 type: object
+                x-kubernetes-validations:
+                - message: set exactly one of secretName (a Secret you manage) and
+                    issuerRef (a cert-manager issuer)
+                  rule: has(self.secretName) != has(self.issuerRef)
+                - message: 'extraDnsNames only applies with issuerRef: with secretName
+                    the names are those of your certificate'
+                  rule: '!has(self.extraDnsNames) || has(self.issuerRef)'
               topology:
                 default: {}
                 description: topology controls how members are spread over failure
@@ -330,9 +390,15 @@ spec:
             x-kubernetes-validations:
             - message: one of image or version must be set
               rule: has(self.image) || has(self.version)
-            - message: TLS arrives in a later phase; operator-to-pod traffic is plain
-                HTTP in phase 1
-              rule: '!has(self.tls)'
+            - message: 'ha.extraArgs may not set arcadedb.ssl.* or arcadedb.ha.tls.*
+                when spec.tls is set: the operator sets them from spec.tls (use spec.tls.replication
+                to leave replication in clear)'
+              rule: '!has(self.tls) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a,
+                a.startsWith(''-Darcadedb.ssl.'') || a.startsWith(''-Darcadedb.ha.tls.''))'
+            - message: 'ha.extraArgs may not set arcadedb.ha.clusterToken* when spec.ha.clusterToken
+                is set: use spec.ha.clusterToken.secretName for your own token'
+              rule: '!has(self.ha.clusterToken) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a,
+                a.startsWith(''-Darcadedb.ha.clusterToken''))'
             - message: upgradePolicy.preUpgradeBackup needs spec.backup
               rule: '!(has(self.upgradePolicy) && has(self.upgradePolicy.preUpgradeBackup)
                 && self.upgradePolicy.preUpgradeBackup) || has(self.backup)'
@@ -361,6 +427,22 @@ spec:
                 - kind
                 - name
                 - uid
+                type: object
+              clusterToken:
+                description: clusterToken is the token the members run on.
+                properties:
+                  secretName:
+                    description: secretName is the copy of the token that the pod
+                      template refers to; empty for Derived and ExtraArgs.
+                    type: string
+                  source:
+                    description: source is Derived, Generated, Secret or ExtraArgs.
+                    enum:
+                    - Derived
+                    - Generated
+                    - Secret
+                    - ExtraArgs
+                    type: string
                 type: object
               conditions:
                 description: |-
@@ -424,6 +506,124 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              fullRestart:
+                description: fullRestart is set from the start of a restart of all
+                  members at once until it has succeeded or was undone.
+                properties:
+                  failed:
+                    description: failed is true when the restart did not succeed and
+                      is being undone.
+                    type: boolean
+                  kind:
+                    description: kind says which change the restart applies.
+                    type: string
+                  previousTLS:
+                    description: previousTLS is the TLS configuration to go back to
+                      when the restart is undone.
+                    properties:
+                      https:
+                        description: https is true when the members serve HTTPS.
+                        type: boolean
+                      notAfter:
+                        description: notAfter is the expiry of the certificate in
+                          that copy.
+                        format: date-time
+                        type: string
+                      replication:
+                        description: replication is true when the Raft replication
+                          between the members is encrypted.
+                        type: boolean
+                      secretName:
+                        description: secretName is the copy of the certificate that
+                          the pod template refers to.
+                        type: string
+                      source:
+                        description: source is the spec.tls the copy was made from,
+                          so a change of it is noticed.
+                        properties:
+                          extraDnsNames:
+                            description: |-
+                              extraDnsNames are DNS names added to the Certificate, for example the name of an Ingress.
+                              Only with issuerRef.
+                            items:
+                              maxLength: 253
+                              type: string
+                            maxItems: 64
+                            type: array
+                          issuerRef:
+                            description: |-
+                              issuerRef names a cert-manager issuer. The operator then owns a Certificate for the members and
+                              the Services, written to the Secret <name>-tls-source. The issuer must provide ca.crt, which an
+                              ACME issuer does not. Use it instead of secretName.
+                            properties:
+                              group:
+                                default: cert-manager.io
+                                description: group of the issuer.
+                                type: string
+                              kind:
+                                default: Issuer
+                                description: 'kind of the issuer: Issuer (in the namespace
+                                  of the cluster) or ClusterIssuer.'
+                                type: string
+                              name:
+                                description: name of the issuer.
+                                minLength: 1
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          replication:
+                            default: true
+                            description: |-
+                              replication encrypts the Raft replication between members, with certificates that both sides verify.
+                              Unset means true; false leaves the replication in clear and encrypts HTTPS only.
+                            type: boolean
+                          secretName:
+                            description: |-
+                              secretName is a Secret you manage, with tls.crt (the certificate first, then its intermediates), tls.key
+                              and ca.crt (the CAs the members trust). Use it instead of issuerRef.
+                            minLength: 1
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set exactly one of secretName (a Secret you manage)
+                            and issuerRef (a cert-manager issuer)
+                          rule: has(self.secretName) != has(self.issuerRef)
+                        - message: 'extraDnsNames only applies with issuerRef: with
+                            secretName the names are those of your certificate'
+                          rule: '!has(self.extraDnsNames) || has(self.issuerRef)'
+                    type: object
+                  previousToken:
+                    description: previousToken is the token to go back to when the
+                      restart is undone.
+                    properties:
+                      secretName:
+                        description: secretName is the copy of the token that the
+                          pod template refers to; empty for Derived and ExtraArgs.
+                        type: string
+                      source:
+                        description: source is Derived, Generated, Secret or ExtraArgs.
+                        enum:
+                        - Derived
+                        - Generated
+                        - Secret
+                        - ExtraArgs
+                        type: string
+                    type: object
+                  startedAt:
+                    description: startedAt is when the current step started.
+                    format: date-time
+                    type: string
+                  step:
+                    description: step is Stopping or Starting.
+                    enum:
+                    - Stopping
+                    - Starting
+                    type: string
+                required:
+                - kind
+                - step
+                type: object
               initialPeers:
                 description: initialPeers is the number of peers the cluster was bootstrapped
                   with.
@@ -449,6 +649,9 @@ spec:
                       items:
                         type: string
                       type: array
+                    https:
+                      description: https is true when the member serves HTTPS.
+                      type: boolean
                     lag:
                       format: int64
                       type: integer
@@ -532,6 +735,14 @@ spec:
                 - image
                 - phase
                 type: object
+              retiredSecrets:
+                description: |-
+                  retiredSecrets are copies of certificates and tokens that no pod refers to any more and that the
+                  operator deletes once it has made sure of that.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               scaleDown:
                 description: scaleDown is set while a scale-down is in progress.
                 properties:
@@ -556,6 +767,97 @@ spec:
                     type: string
                 required:
                 - targetReplicas
+                type: object
+              securityRoll:
+                description: securityRoll is set while a rolling restart applies a
+                  change of TLS or token.
+                properties:
+                  kind:
+                    description: kind says which change the roll applies.
+                    type: string
+                  revision:
+                    description: revision is the pod template revision the roll is
+                      moving the members to.
+                    type: string
+                required:
+                - kind
+                - revision
+                type: object
+              tls:
+                description: tls is the TLS configuration the members run on, with
+                  the expiry of the certificate.
+                properties:
+                  https:
+                    description: https is true when the members serve HTTPS.
+                    type: boolean
+                  notAfter:
+                    description: notAfter is the expiry of the certificate in that
+                      copy.
+                    format: date-time
+                    type: string
+                  replication:
+                    description: replication is true when the Raft replication between
+                      the members is encrypted.
+                    type: boolean
+                  secretName:
+                    description: secretName is the copy of the certificate that the
+                      pod template refers to.
+                    type: string
+                  source:
+                    description: source is the spec.tls the copy was made from, so
+                      a change of it is noticed.
+                    properties:
+                      extraDnsNames:
+                        description: |-
+                          extraDnsNames are DNS names added to the Certificate, for example the name of an Ingress.
+                          Only with issuerRef.
+                        items:
+                          maxLength: 253
+                          type: string
+                        maxItems: 64
+                        type: array
+                      issuerRef:
+                        description: |-
+                          issuerRef names a cert-manager issuer. The operator then owns a Certificate for the members and
+                          the Services, written to the Secret <name>-tls-source. The issuer must provide ca.crt, which an
+                          ACME issuer does not. Use it instead of secretName.
+                        properties:
+                          group:
+                            default: cert-manager.io
+                            description: group of the issuer.
+                            type: string
+                          kind:
+                            default: Issuer
+                            description: 'kind of the issuer: Issuer (in the namespace
+                              of the cluster) or ClusterIssuer.'
+                            type: string
+                          name:
+                            description: name of the issuer.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      replication:
+                        default: true
+                        description: |-
+                          replication encrypts the Raft replication between members, with certificates that both sides verify.
+                          Unset means true; false leaves the replication in clear and encrypts HTTPS only.
+                        type: boolean
+                      secretName:
+                        description: |-
+                          secretName is a Secret you manage, with tls.crt (the certificate first, then its intermediates), tls.key
+                          and ca.crt (the CAs the members trust). Use it instead of issuerRef.
+                        minLength: 1
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set exactly one of secretName (a Secret you manage)
+                        and issuerRef (a cert-manager issuer)
+                      rule: has(self.secretName) != has(self.issuerRef)
+                    - message: 'extraDnsNames only applies with issuerRef: with secretName
+                        the names are those of your certificate'
+                      rule: '!has(self.extraDnsNames) || has(self.issuerRef)'
                 type: object
               upgrade:
                 description: upgrade is set while an upgrade is in progress.

@@ -34,6 +34,29 @@ const (
 	// ConditionBackupFailing is True when the last finished run of a backup schedule of the cluster
 	// was not Succeeded, or no run has succeeded for two schedule intervals.
 	ConditionBackupFailing = "BackupFailing"
+	// ConditionTLSReady is present with spec.tls and for as long as any member uses TLS. It is False, with a
+	// reason, while the certificate cannot be used or a change waits for the allow-full-restart annotation.
+	ConditionTLSReady = "TLSReady"
+)
+
+// Sources of the token in status.clusterToken.source.
+const (
+	// TokenDerived: no token is set; the server derives one from the root password (the default).
+	TokenDerived = "Derived"
+	// TokenGenerated: the operator generated the token and keeps it in a Secret of its own.
+	TokenGenerated = "Generated"
+	// TokenSecret: the token comes from the Secret named by spec.ha.clusterToken.secretName.
+	TokenSecret = "Secret"
+	// TokenExtraArgs: the token is set by an extra argument (clusters that predate spec.ha.clusterToken).
+	TokenExtraArgs = "ExtraArgs"
+)
+
+// Steps of status.fullRestart.
+const (
+	// FullRestartStopping: every member is being stopped, the StatefulSet is scaled to zero.
+	FullRestartStopping = "Stopping"
+	// FullRestartStarting: the StatefulSet is scaled back up and runs on the new settings.
+	FullRestartStarting = "Starting"
 )
 
 // PVCRetention values.
@@ -47,7 +70,8 @@ const DefaultImageRepository = "arcadedata/arcadedb"
 
 // ArcadeDBClusterSpec defines the desired state of ArcadeDBCluster.
 // +kubebuilder:validation:XValidation:rule="has(self.image) || has(self.version)",message="one of image or version must be set"
-// +kubebuilder:validation:XValidation:rule="!has(self.tls)",message="TLS arrives in a later phase; operator-to-pod traffic is plain HTTP in phase 1"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a, a.startsWith('-Darcadedb.ssl.') || a.startsWith('-Darcadedb.ha.tls.'))",message="ha.extraArgs may not set arcadedb.ssl.* or arcadedb.ha.tls.* when spec.tls is set: the operator sets them from spec.tls (use spec.tls.replication to leave replication in clear)"
+// +kubebuilder:validation:XValidation:rule="!has(self.ha.clusterToken) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a, a.startsWith('-Darcadedb.ha.clusterToken'))",message="ha.extraArgs may not set arcadedb.ha.clusterToken* when spec.ha.clusterToken is set: use spec.ha.clusterToken.secretName for your own token"
 // +kubebuilder:validation:XValidation:rule="!(has(self.upgradePolicy) && has(self.upgradePolicy.preUpgradeBackup) && self.upgradePolicy.preUpgradeBackup) || has(self.backup)",message="upgradePolicy.preUpgradeBackup needs spec.backup"
 type ArcadeDBClusterSpec struct {
 	// image is the full container image. It takes precedence over version.
@@ -88,8 +112,9 @@ type ArcadeDBClusterSpec struct {
 	// +required
 	CredentialsSecret string `json:"credentialsSecret"`
 
-	// tls enables TLS on the HTTP port with a certificate from a Secret. Not available in
-	// phase 1: a cluster that sets it is rejected.
+	// tls encrypts HTTPS and, unless tls.replication is false, the Raft replication between members.
+	// The certificate comes from a Secret (tls.secretName) or is requested from cert-manager
+	// (tls.issuerRef); the Secret needs tls.crt, tls.key and ca.crt.
 	// +optional
 	TLS *TLSSpec `json:"tls,omitempty"`
 
@@ -177,16 +202,145 @@ type HASpec struct {
 	ClusterName string `json:"clusterName,omitempty"`
 
 	// extraArgs are appended to the ArcadeDB server arguments.
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MaxLength=4096
 	// +optional
 	ExtraArgs []string `json:"extraArgs,omitempty"`
+
+	// clusterToken gives the cluster a token of its own, which authenticates the members to each other.
+	// Without it the server derives the token from the root password. Set it, even as an empty object, to
+	// have one that does not change with the password: the operator then generates the token, or reads it
+	// from clusterToken.secretName.
+	// +optional
+	ClusterToken *ClusterTokenSpec `json:"clusterToken,omitempty"`
 }
 
-// TLSSpec configures TLS.
+// ClusterTokenSpec configures the cluster token.
+type ClusterTokenSpec struct {
+	// secretName is a Secret that holds the token under the key clusterToken. When unset the operator
+	// generates a token and keeps it in the Secret <name>-cluster-token.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	SecretName string `json:"secretName,omitempty"`
+}
+
+// TLSSpec configures TLS. Exactly one of secretName and issuerRef must be set.
+// +kubebuilder:validation:XValidation:rule="has(self.secretName) != has(self.issuerRef)",message="set exactly one of secretName (a Secret you manage) and issuerRef (a cert-manager issuer)"
+// +kubebuilder:validation:XValidation:rule="!has(self.extraDnsNames) || has(self.issuerRef)",message="extraDnsNames only applies with issuerRef: with secretName the names are those of your certificate"
 type TLSSpec struct {
-	// secretName is a Secret holding the TLS certificate and key.
+	// secretName is a Secret you manage, with tls.crt (the certificate first, then its intermediates), tls.key
+	// and ca.crt (the CAs the members trust). Use it instead of issuerRef.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	SecretName string `json:"secretName,omitempty"`
+
+	// issuerRef names a cert-manager issuer. The operator then owns a Certificate for the members and
+	// the Services, written to the Secret <name>-tls-source. The issuer must provide ca.crt, which an
+	// ACME issuer does not. Use it instead of secretName.
+	// +optional
+	IssuerRef *IssuerRef `json:"issuerRef,omitempty"`
+
+	// extraDnsNames are DNS names added to the Certificate, for example the name of an Ingress.
+	// Only with issuerRef.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=253
+	// +optional
+	ExtraDNSNames []string `json:"extraDnsNames,omitempty"`
+
+	// replication encrypts the Raft replication between members, with certificates that both sides verify.
+	// Unset means true; false leaves the replication in clear and encrypts HTTPS only.
+	// +kubebuilder:default=true
+	// +optional
+	Replication *bool `json:"replication,omitempty"`
+}
+
+// IssuerRef names a cert-manager issuer.
+type IssuerRef struct {
+	// name of the issuer.
 	// +kubebuilder:validation:MinLength=1
 	// +required
-	SecretName string `json:"secretName"`
+	Name string `json:"name"`
+
+	// kind of the issuer: Issuer (in the namespace of the cluster) or ClusterIssuer.
+	// +kubebuilder:default=Issuer
+	// +optional
+	Kind string `json:"kind,omitempty"`
+
+	// group of the issuer.
+	// +kubebuilder:default="cert-manager.io"
+	// +optional
+	Group string `json:"group,omitempty"`
+}
+
+// TLSStatus is the TLS configuration the members run on, recorded before the pod template follows it.
+type TLSStatus struct {
+	// source is the spec.tls the copy was made from, so a change of it is noticed.
+	// +optional
+	Source TLSSpec `json:"source,omitzero"`
+
+	// secretName is the copy of the certificate that the pod template refers to.
+	// +optional
+	SecretName string `json:"secretName,omitempty"`
+
+	// notAfter is the expiry of the certificate in that copy.
+	// +optional
+	NotAfter metav1.Time `json:"notAfter,omitzero"`
+
+	// https is true when the members serve HTTPS.
+	// +optional
+	HTTPS bool `json:"https,omitempty"`
+
+	// replication is true when the Raft replication between the members is encrypted.
+	// +optional
+	Replication bool `json:"replication,omitempty"`
+}
+
+// ClusterTokenStatus is the token the members run on.
+type ClusterTokenStatus struct {
+	// source is Derived, Generated, Secret or ExtraArgs.
+	// +kubebuilder:validation:Enum=Derived;Generated;Secret;ExtraArgs
+	// +optional
+	Source string `json:"source,omitempty"`
+
+	// secretName is the copy of the token that the pod template refers to; empty for Derived and ExtraArgs.
+	// +optional
+	SecretName string `json:"secretName,omitempty"`
+}
+
+// SecurityRoll is the rolling restart in progress that applies a change of TLS or token.
+type SecurityRoll struct {
+	// kind says which change the roll applies.
+	Kind string `json:"kind"`
+
+	// revision is the pod template revision the roll is moving the members to.
+	Revision string `json:"revision"`
+}
+
+// FullRestartState records a change that needs every member stopped at once, so that it can resume
+// after a restart of the operator and be undone.
+type FullRestartState struct {
+	// kind says which change the restart applies.
+	Kind string `json:"kind"`
+
+	// previousTLS is the TLS configuration to go back to when the restart is undone.
+	// +optional
+	PreviousTLS *TLSStatus `json:"previousTLS,omitempty"`
+
+	// previousToken is the token to go back to when the restart is undone.
+	// +optional
+	PreviousToken *ClusterTokenStatus `json:"previousToken,omitempty"`
+
+	// step is Stopping or Starting.
+	// +kubebuilder:validation:Enum=Stopping;Starting
+	Step string `json:"step"`
+
+	// startedAt is when the current step started.
+	// +optional
+	StartedAt metav1.Time `json:"startedAt,omitzero"`
+
+	// failed is true when the restart did not succeed and is being undone.
+	// +optional
+	Failed bool `json:"failed,omitempty"`
 }
 
 // UpgradePolicy configures rolling upgrades.
@@ -232,6 +386,8 @@ type MemberStatus struct {
 	AppliedIndex int64    `json:"appliedIndex,omitempty"`
 	Lag          int64    `json:"lag,omitempty"`
 	Ready        bool     `json:"ready"`
+	// https is true when the member serves HTTPS.
+	HTTPS bool `json:"https,omitempty"`
 }
 
 // ScaleDownState records the progress of a scale-down so it can resume after a restart.
@@ -363,6 +519,28 @@ type ArcadeDBClusterStatus struct {
 	// changes exclude each other through it.
 	// +optional
 	ActiveRun *RunRef `json:"activeRun,omitempty"`
+
+	// tls is the TLS configuration the members run on, with the expiry of the certificate.
+	// +optional
+	TLS *TLSStatus `json:"tls,omitempty"`
+
+	// clusterToken is the token the members run on.
+	// +optional
+	ClusterToken *ClusterTokenStatus `json:"clusterToken,omitempty"`
+
+	// securityRoll is set while a rolling restart applies a change of TLS or token.
+	// +optional
+	SecurityRoll *SecurityRoll `json:"securityRoll,omitempty"`
+
+	// fullRestart is set from the start of a restart of all members at once until it has succeeded or was undone.
+	// +optional
+	FullRestart *FullRestartState `json:"fullRestart,omitempty"`
+
+	// retiredSecrets are copies of certificates and tokens that no pod refers to any more and that the
+	// operator deletes once it has made sure of that.
+	// +listType=set
+	// +optional
+	RetiredSecrets []string `json:"retiredSecrets,omitempty"`
 }
 
 // +kubebuilder:object:root=true
