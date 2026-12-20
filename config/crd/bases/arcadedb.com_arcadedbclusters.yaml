@@ -538,8 +538,9 @@ spec:
                           the pod template refers to.
                         type: string
                       source:
-                        description: source is the spec.tls the copy was made from,
-                          so a change of it is noticed.
+                        description: |-
+                          source is the spec.tls the copy was made from, so a change of it is noticed. It is only ever a verbatim
+                          copy of a spec.tls the API server accepted, so it carries the same rules.
                         properties:
                           extraDnsNames:
                             description: |-
@@ -804,8 +805,9 @@ spec:
                       pod template refers to.
                     type: string
                   source:
-                    description: source is the spec.tls the copy was made from, so
-                      a change of it is noticed.
+                    description: |-
+                      source is the spec.tls the copy was made from, so a change of it is noticed. It is only ever a verbatim
+                      copy of a spec.tls the API server accepted, so it carries the same rules.
                     properties:
                       extraDnsNames:
                         description: |-

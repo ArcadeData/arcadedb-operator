@@ -274,7 +274,8 @@ type IssuerRef struct {
 
 // TLSStatus is the TLS configuration the members run on, recorded before the pod template follows it.
 type TLSStatus struct {
-	// source is the spec.tls the copy was made from, so a change of it is noticed.
+	// source is the spec.tls the copy was made from, so a change of it is noticed. It is only ever a verbatim
+	// copy of a spec.tls the API server accepted, so it carries the same rules.
 	// +optional
 	Source TLSSpec `json:"source,omitzero"`
 
