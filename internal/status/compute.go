@@ -90,6 +90,11 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 			m.AppliedIndex = o.Member.AppliedIndex
 			m.Lag = max(0, o.Member.LeaderCommitIndex-o.Member.AppliedIndex)
 		}
+		m.HTTPS = resources.ServesHTTPS(&o.Pod)
+		if errors.Is(o.Err, ErrPodMissing) {
+			// It comes back with the settings in use, and the URLs of a Job are fixed before that.
+			m.HTTPS = c.Status.TLS != nil && c.Status.TLS.HTTPS
+		}
 		m.Ready = podReady(o.Pod) && o.answered()
 		if m.Ready {
 			ready++

@@ -120,8 +120,8 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  rec,
-			Arcade:    func(_, _ string) arcade.ArcadeClient { return fake },
-			Endpoint:  func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Arcade:    func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil },
+			Endpoint:  testEndpoint,
 			Now:       func() time.Time { return now },
 		}
 	})

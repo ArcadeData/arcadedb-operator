@@ -94,7 +94,6 @@ var _ = Describe("ArcadeDBRestore", func() {
 		rec = record.NewFakeRecorder(1000)
 		now = start
 		reads = nil
-		endpoint := func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) }
 		watching := interceptor.NewClient(k8sClientWithWatch(), interceptor.Funcs{
 			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*corev1.Secret); ok {
@@ -105,14 +104,14 @@ var _ = Describe("ArcadeDBRestore", func() {
 		})
 		runs = RunReconciler{
 			Client: watching, APIReader: watching, Recorder: rec,
-			Arcade:   func(_, _ string) arcade.BackupClient { return fake },
-			Endpoint: endpoint, Now: func() time.Time { return now }, WorkerImage: testWorker,
+			Arcade:   func(_, _ string, _ []byte) (arcade.BackupClient, error) { return fake, nil },
+			Endpoint: testEndpoint, Now: func() time.Time { return now }, WorkerImage: testWorker,
 		}
 		rr, br = &ArcadeDBRestoreReconciler{runs}, &ArcadeDBBackupReconciler{runs}
 		cr = &ArcadeDBClusterReconciler{
 			Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme(), Recorder: rec,
-			Arcade:   func(_, _ string) arcade.ArcadeClient { return fake },
-			Endpoint: endpoint, Now: func() time.Time { return now },
+			Arcade:   func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil },
+			Endpoint: testEndpoint, Now: func() time.Time { return now },
 		}
 	})
 

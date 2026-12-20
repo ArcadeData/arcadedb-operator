@@ -57,7 +57,7 @@ func serverCount(c *v1alpha1.ArcadeDBCluster) int32 {
 func serverList(c *v1alpha1.ArcadeDBCluster) string {
 	hosts := make([]string, 0, serverCount(c))
 	for i := range serverCount(c) {
-		hosts = append(hosts, fmt.Sprintf("%s-%d.%s.%s.svc.cluster.local:%d:%d", c.Name, i, HeadlessName(c), c.Namespace, RaftPort, HTTPPort))
+		hosts = append(hosts, fmt.Sprintf("%s:%d:%d", PodNames(c, i)[1], RaftPort, HTTPPort))
 	}
 	return strings.Join(hosts, ",")
 }

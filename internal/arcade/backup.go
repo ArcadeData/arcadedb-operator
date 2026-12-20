@@ -20,6 +20,7 @@ package arcade
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,6 +94,10 @@ func (d *driversClient) transportError(ctx context.Context, what string, err err
 	}
 	if oerr, ok := errors.AsType[*net.OpError](err); ok && oerr.Op == "dial" {
 		// nothing was sent
+		return fmt.Errorf("%s: %s", what, d.scrub(err.Error()))
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		// nothing was sent either: the request follows the handshake
 		return fmt.Errorf("%s: %s", what, d.scrub(err.Error()))
 	}
 	return fmt.Errorf("%s: %w: %s", what, ErrConnectionLost, d.scrub(err.Error()))

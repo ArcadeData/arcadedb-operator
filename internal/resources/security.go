@@ -34,6 +34,8 @@ import (
 const (
 	// ClusterTokenKey is the key of the Secrets holding the cluster token.
 	ClusterTokenKey = "clusterToken"
+	// CABundleKey is the key of the certificate copy holding the CA bundle.
+	CABundleKey = "ca.crt"
 
 	httpPortName  = "http"
 	httpsPortName = "https"
@@ -170,11 +172,12 @@ func mountSecret(pod *corev1.PodSpec, volume, secret, dir string) {
 	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: volume, MountPath: dir, ReadOnly: true})
 }
 
-// ServesHTTPS reports whether the pod was started with HTTPS, which may differ from the template during a roll.
+// ServesHTTPS reports whether the pod was started with HTTPS, which may differ from the template during a roll. Only the
+// container of the server counts: an injected one can have a port of the same name.
 func ServesHTTPS(p *corev1.Pod) bool {
 	for _, container := range p.Spec.Containers {
-		if slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool { return port.Name == httpsPortName }) {
-			return true
+		if container.Name == ContainerName {
+			return slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool { return port.Name == httpsPortName })
 		}
 	}
 	return false

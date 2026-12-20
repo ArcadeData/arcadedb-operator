@@ -223,7 +223,7 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 	}
 	cctx, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
-	if err := cl.TransferLeadership(cctx, r.Endpoint(c, ord), target.PeerID, transferTimeout); err != nil {
+	if err := cl.TransferLeadership(cctx, memberEndpoint(r.Endpoint, c, ord), target.PeerID, transferTimeout); err != nil {
 		return false, fmt.Errorf("transfer leadership from %s to %s: %w", sd.Removing, target.Pod, err)
 	}
 	if sd.Step != stepTransferLeader || sd.TransferTarget != target.Pod {
@@ -259,7 +259,7 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("%s leads again; moving the leadership before removing it", leader))
 		return false, nil
 	}
-	leaderEndpoint := r.Endpoint(c, ordinalOf(leader))
+	leaderEndpoint := memberEndpoint(r.Endpoint, c, ordinalOf(leader))
 
 	peerID, gone, lookupErr := r.resolvePeerID(ctx, c, cl, leaderEndpoint)
 	if gone {

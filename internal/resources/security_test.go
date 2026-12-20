@@ -210,6 +210,15 @@ func TestServesHTTPS(t *testing.T) {
 	g.Expect(ServesHTTPS(pod(Settings{TLSSecret: tlsSecret, HTTPS: true}))).To(BeTrue())
 	g.Expect(ServesHTTPS(pod(Settings{TLSSecret: tlsSecret, Replication: true}))).To(BeFalse())
 	g.Expect(ServesHTTPS(&corev1.Pod{})).To(BeFalse())
+
+	// An injected proxy can have a port of that name, and comes first or last.
+	proxy := corev1.Container{Name: "proxy", Ports: []corev1.ContainerPort{{Name: httpsPortName, ContainerPort: 8443}}}
+	plain, secure := pod(Settings{}), pod(Settings{TLSSecret: tlsSecret, HTTPS: true})
+	for _, p := range []*corev1.Pod{plain, secure} {
+		p.Spec.Containers = append(append([]corev1.Container{proxy}, p.Spec.Containers...), proxy)
+	}
+	g.Expect(ServesHTTPS(plain)).To(BeFalse())
+	g.Expect(ServesHTTPS(secure)).To(BeTrue())
 }
 
 func TestServicesHaveHTTPSOnlyWithHTTPS(t *testing.T) {

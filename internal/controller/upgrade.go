@@ -337,7 +337,7 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 	}
 	cctx, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
-	if err := cl.TransferLeadership(cctx, r.Endpoint(c, ordinalOf(old)), to.PeerID, transferTimeout); err != nil {
+	if err := cl.TransferLeadership(cctx, memberEndpoint(r.Endpoint, c, ordinalOf(old)), to.PeerID, transferTimeout); err != nil {
 		// Reported, not returned: the step and its start time must reach the status for the step timeout to work.
 		logf.FromContext(ctx).Info("leadership transfer failed", "from", old, "to", to.Pod, "error", err.Error())
 		setUpgrading(c, metav1.ConditionTrue, reasonTransferringLeader, fmt.Sprintf("moving the leadership from %s to %s failed: %v", old, to.Pod, err))

@@ -210,6 +210,26 @@ func TestCopiesOwnedElsewhere(t *testing.T) {
 	g.Expect(cond(st, v1alpha1.ConditionQuorumLost).LastTransitionTime).To(Equal(metav1.NewTime(now)))
 }
 
+func TestHTTPSComesFromThePod(t *testing.T) {
+	g := NewWithT(t)
+	withPort := func(o Observation) Observation {
+		o.Pod.Spec.Containers[1].Ports = []corev1.ContainerPort{{Name: "https", ContainerPort: resources.HTTPSPort}}
+		return o
+	}
+	missing := Observation{Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "c-3"}}, Err: ErrPodMissing}
+	observed := []Observation{withPort(obs(0, true, "peer-0", 1)), withPort(failing(1)), obs(2, false, "peer-0", 1), missing}
+	https := func(tls *v1alpha1.TLSStatus) []bool {
+		out := make([]bool, 0, len(observed))
+		for _, m := range Compute(&v1alpha1.ArcadeDBCluster{Status: v1alpha1.ArcadeDBClusterStatus{TLS: tls}}, observed, now).Members {
+			out = append(out, m.HTTPS)
+		}
+		return out
+	}
+	g.Expect(https(nil)).To(Equal([]bool{true, true, false, false}))
+	g.Expect(https(&v1alpha1.TLSStatus{Replication: true})).To(Equal([]bool{true, true, false, false}))
+	g.Expect(https(&v1alpha1.TLSStatus{HTTPS: true})).To(Equal([]bool{true, true, false, true}), "a missing pod comes back with the settings in use")
+}
+
 func TestErroredMemberKeepsNoStaleData(t *testing.T) {
 	g := NewWithT(t)
 	o := Observation{Pod: pod(0, "a:1", true), Member: member(0, true, "peer-0", 50), Err: errors.New("boom")}

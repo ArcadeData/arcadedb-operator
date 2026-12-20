@@ -71,10 +71,10 @@ type ArcadeDBClusterReconciler struct {
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
-	// Arcade builds the client that talks to the members.
-	Arcade func(user, password string) arcade.ArcadeClient
-	// Endpoint is the HTTP base URL of the member with the given ordinal.
-	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32) string
+	// Arcade builds the client that talks to the members. caPEM is the bundle to verify them with, nil without TLS.
+	Arcade func(user, password string, caPEM []byte) (arcade.ArcadeClient, error)
+	// Endpoint is the HTTP or HTTPS base URL of the member with the given ordinal.
+	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32, https bool) string
 	// Now is the clock; tests fix it.
 	Now func() time.Time
 
@@ -165,15 +165,10 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	password, credErr, err := readPassword(ctx, r.Client, c)
+	// One client per reconcile, for the observation and every action; nil without credentials.
+	cl, credErr, err := r.connect(ctx, c)
 	if err != nil {
 		return ctrl.Result{}, err
-	}
-
-	// One client per reconcile, for the observation and every action; nil without credentials.
-	var cl arcade.ArcadeClient
-	if credErr == nil {
-		cl = r.Arcade(rootUser, password)
 	}
 
 	obs, err := r.observe(ctx, c, sts, cl)
@@ -404,6 +399,57 @@ func readPassword(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeD
 	return string(pw), nil, nil
 }
 
+// caBundle returns the CA bundle of the copy the members run on, nil without TLS. A copy that is missing is an error: to
+// go on without it would look like a cluster without TLS.
+func caBundle(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeDBCluster) ([]byte, error) {
+	if c.Status.TLS == nil || c.Status.TLS.SecretName == "" {
+		return nil, nil
+	}
+	secret := &corev1.Secret{}
+	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Status.TLS.SecretName}
+	if err := reader.Get(ctx, name, secret); err != nil {
+		return nil, fmt.Errorf("read the certificate copy %q: %w", name.Name, err)
+	}
+	ca := secret.Data[resources.CABundleKey]
+	if len(ca) == 0 {
+		return nil, fmt.Errorf("the certificate copy %q has no key %q", name.Name, resources.CABundleKey)
+	}
+	return ca, nil
+}
+
+// connect builds the client of the members. credErr is set, and the client nil, when the credentials are missing.
+func (r *ArcadeDBClusterReconciler) connect(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (cl arcade.ArcadeClient, credErr, err error) {
+	password, credErr, err := readPassword(ctx, r.Client, c)
+	if credErr != nil || err != nil {
+		return nil, credErr, err
+	}
+	cl, err = memberClient(ctx, r.reader(), r.Arcade, c, password)
+	return cl, nil, err
+}
+
+// memberClient builds the client that talks to the members of the cluster, with the bundle of the copy they run on.
+func memberClient[C any](ctx context.Context, reader client.Reader, build func(user, password string, caPEM []byte) (C, error),
+	c *v1alpha1.ArcadeDBCluster, password string) (cl C, err error) {
+	ca, err := caBundle(ctx, reader, c)
+	if err != nil {
+		return cl, err
+	}
+	if cl, err = build(rootUser, password, ca); err != nil {
+		return cl, fmt.Errorf("build the client of the members: %w", err)
+	}
+	return cl, nil
+}
+
+// memberEndpoint returns the URL of a member by what status.members says of its pod. One that is not there yet will start
+// with the settings in use.
+func memberEndpoint(endpoint func(*v1alpha1.ArcadeDBCluster, int32, bool) string, c *v1alpha1.ArcadeDBCluster, ordinal int32) string {
+	https := c.Status.TLS != nil && c.Status.TLS.HTTPS
+	if m := memberOf(c, podName(c, ordinal)); m != nil {
+		https = m.HTTPS
+	}
+	return endpoint(c, ordinal, https)
+}
+
 func anyUnauthorized(obs []status.Observation) bool {
 	for _, o := range obs {
 		if errors.Is(o.Err, arcade.ErrUnauthorized) {
@@ -448,7 +494,8 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 		wg.Go(func() {
 			cctx, cancel := context.WithTimeout(ctx, observeTimeout)
 			defer cancel()
-			m, err := ac.Status(cctx, r.Endpoint(c, i))
+			// From the pod just listed: the status is of an earlier reconcile.
+			m, err := ac.Status(cctx, r.Endpoint(c, i, resources.ServesHTTPS(&pod)))
 			obs[i].Member, obs[i].Err = m, err
 		})
 	}

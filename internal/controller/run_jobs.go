@@ -101,6 +101,11 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 	if err != nil {
 		return nil, err
 	}
+	ca, err := caBundle(ctx, r.APIReader, c)
+	if err != nil {
+		return nil, err
+	}
+	cfg.CA = string(ca)
 	st := run.RunStatus()
 	cfg.Databases = make([]string, len(st.Databases))
 	for i, d := range st.Databases {
@@ -155,7 +160,7 @@ func (r *RunReconciler) members(ctx context.Context, c *v1alpha1.ArcadeDBCluster
 	}
 	urls := make(map[string]string, count)
 	for i := range count {
-		urls[podName(c, i)] = r.Endpoint(c, i)
+		urls[podName(c, i)] = memberEndpoint(r.Endpoint, c, i)
 	}
 	return urls, nil
 }

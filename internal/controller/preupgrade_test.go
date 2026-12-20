@@ -140,12 +140,11 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 				return write(func() error { return c.SubResource(sub).Update(ctx, obj, opts...) })
 			},
 		})
-		endpoint := func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) }
 		clock := func() time.Time { return now }
 		cr = &ArcadeDBClusterReconciler{Client: cl, APIReader: k8sClient, Scheme: k8sClient.Scheme(), Recorder: rec,
-			Arcade: func(_, _ string) arcade.ArcadeClient { return fake }, Endpoint: endpoint, Now: clock}
+			Arcade: func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil }, Endpoint: testEndpoint, Now: clock}
 		br = &ArcadeDBBackupReconciler{RunReconciler{Client: k8sClient, APIReader: k8sClient, Recorder: rec,
-			Arcade: func(_, _ string) arcade.BackupClient { return fake }, Endpoint: endpoint, Now: clock, WorkerImage: testWorker}}
+			Arcade: func(_, _ string, _ []byte) (arcade.BackupClient, error) { return fake, nil }, Endpoint: testEndpoint, Now: clock, WorkerImage: testWorker}}
 	}
 
 	BeforeEach(func() {
