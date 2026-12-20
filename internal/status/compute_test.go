@@ -75,6 +75,22 @@ func cond(st v1alpha1.ArcadeDBClusterStatus, t string) *metav1.Condition {
 	return meta.FindStatusCondition(st.Conditions, t)
 }
 
+func TestComputeKeepsTheClaimOfARun(t *testing.T) {
+	c := &v1alpha1.ArcadeDBCluster{}
+	c.Status.ActiveRun = &v1alpha1.RunRef{Kind: "ArcadeDBBackup", Name: "b", UID: "u"}
+	NewWithT(t).Expect(Compute(c, nil, now).ActiveRun).To(Equal(c.Status.ActiveRun))
+}
+
+func TestComputeKeepsTheStateOfTheBackupBeforeAnUpgrade(t *testing.T) {
+	g := NewWithT(t)
+	c := &v1alpha1.ArcadeDBCluster{}
+	c.Status.PreUpgrade = &v1alpha1.PreUpgradeState{Image: "i", BackupName: "b", Phase: v1alpha1.PreUpgradeBackup}
+	c.Status.LastCompletedImage = "old"
+	st := Compute(c, nil, now)
+	g.Expect(st.PreUpgrade).To(Equal(c.Status.PreUpgrade))
+	g.Expect(st.LastCompletedImage).To(Equal("old"))
+}
+
 func TestCompute(t *testing.T) {
 	tests := []struct {
 		name       string

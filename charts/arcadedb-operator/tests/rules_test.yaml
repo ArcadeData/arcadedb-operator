@@ -11,15 +11,28 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters]
+            resources: [arcadedbclusters, arcadedbrestores]
             verbs: [get, list, patch, watch]
+      # A schedule creates backups and deletes them beyond its history limits.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbbackups]
+            verbs: [create, delete, get, list, patch, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbbackupschedules]
+            verbs: [get, list, watch]
       # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
       # OwnerReferencesPermissionEnforcement admission plugin checks against it.
       - contains:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters/finalizers]
+            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbbackupschedules/finalizers, arcadedbbackupschedules/status, arcadedbclusters/finalizers, arcadedbrestores/finalizers, arcadedbrestores/status]
             verbs: [update]
       - contains:
           path: rules
@@ -39,6 +52,19 @@ tests:
             apiGroups: [""]
             resources: [secrets]
             verbs: [get]
+      # Backups and restores: Jobs and their ConfigMaps.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [jobs]
+            verbs: [create, delete, get, list, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
+            verbs: [create, get]
   - it: gives the Role the same rules
     set:
       watchNamespace: team-a
@@ -48,15 +74,28 @@ tests:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters]
+            resources: [arcadedbclusters, arcadedbrestores]
             verbs: [get, list, patch, watch]
+      # A schedule creates backups and deletes them beyond its history limits.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbbackups]
+            verbs: [create, delete, get, list, patch, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [arcadedb.com]
+            resources: [arcadedbbackupschedules]
+            verbs: [get, list, watch]
       # update on finalizers: SetControllerReference sets blockOwnerDeletion, which the
       # OwnerReferencesPermissionEnforcement admission plugin checks against it.
       - contains:
           path: rules
           content:
             apiGroups: [arcadedb.com]
-            resources: [arcadedbclusters/finalizers]
+            resources: [arcadedbbackups/finalizers, arcadedbbackups/status, arcadedbbackupschedules/finalizers, arcadedbbackupschedules/status, arcadedbclusters/finalizers, arcadedbrestores/finalizers, arcadedbrestores/status]
             verbs: [update]
       - contains:
           path: rules
@@ -76,3 +115,16 @@ tests:
             apiGroups: [""]
             resources: [secrets]
             verbs: [get]
+      # Backups and restores: Jobs and their ConfigMaps.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [jobs]
+            verbs: [create, delete, get, list, watch]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
+            verbs: [create, get]

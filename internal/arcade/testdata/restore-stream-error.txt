@@ -1,0 +1,4 @@
+data: {"status":"progress","message":"Downloading and restoring r3..."}
+
+data: {"status":"error","exception":"com.arcadedb.integration.restore.RestoreException","message":"Error during restore of database from file 'http://host.docker.internal:8765/nope.zip?X-Amz-Signature=SECRET'"}
+

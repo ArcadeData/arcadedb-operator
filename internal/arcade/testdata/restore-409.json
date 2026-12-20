@@ -1,0 +1,1 @@
+{"error":"Cannot execute command","requestId":"af78623212e2f318-1d","exception":"com.arcadedb.server.ServerControlPlane$OperationInProgressException","detail":"Cannot restore database 'slowdb': a restore of it is already in progress"}

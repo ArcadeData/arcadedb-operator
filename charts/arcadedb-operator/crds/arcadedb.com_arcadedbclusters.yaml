@@ -52,6 +52,61 @@ spec:
           spec:
             description: spec defines the desired state of ArcadeDBCluster
             properties:
+              backup:
+                description: backup holds the defaults of the backups of this cluster.
+                  It does not touch the pod template.
+                properties:
+                  destination:
+                    description: destination is used by backups that set none, and
+                      by the backup taken before an upgrade.
+                    properties:
+                      bucket:
+                        description: bucket is the bucket name.
+                        maxLength: 255
+                        minLength: 1
+                        type: string
+                      credentialsSecretRef:
+                        description: |-
+                          credentialsSecretRef names a Secret with the keys accessKeyId and secretAccessKey, and
+                          optionally sessionToken. Exactly one of this and serviceAccountName must be set.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      endpoint:
+                        description: endpoint of an S3-compatible service; the AWS
+                          endpoint of the region is used when unset.
+                        maxLength: 2048
+                        type: string
+                      forcePathStyle:
+                        description: forcePathStyle addresses the bucket in the path
+                          instead of the host name.
+                        type: boolean
+                      prefix:
+                        description: prefix is prepended to every object key.
+                        maxLength: 1024
+                        type: string
+                      region:
+                        description: |-
+                          region of the bucket. When it is unset, the region in the environment of the Job is used, and without one
+                          us-east-1 if endpoint is set. AWS itself needs a region.
+                        maxLength: 64
+                        type: string
+                      serviceAccountName:
+                        description: |-
+                          serviceAccountName names the ServiceAccount the Job runs as (IRSA, workload identity).
+                          Exactly one of this and credentialsSecretRef must be set.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - bucket
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set exactly one of credentialsSecretRef and serviceAccountName
+                      rule: has(self.credentialsSecretRef) != has(self.serviceAccountName)
+                required:
+                - destination
+                type: object
               credentialsSecret:
                 description: credentialsSecret names the Secret holding the root password
                   of the cluster.
@@ -250,12 +305,13 @@ spec:
                       instead of continuing. Unset means true.
                     type: boolean
                   preUpgradeBackup:
-                    description: preUpgradeBackup takes a backup before upgrading.
-                      Not available in phase 1.
+                    description: |-
+                      preUpgradeBackup takes a backup of every database before an upgrade that changes the image. Until it
+                      has succeeded the pods keep their template, also the changes of it that have nothing to do with the
+                      image. When it fails, or does not start within stepTimeout, the upgrade is paused, whatever
+                      pauseOnFailure says, until the annotation arcadedb.com/resume-upgrade asks for another try. Needs
+                      spec.backup (enforced on the cluster spec, where both fields are visible).
                     type: boolean
-                    x-kubernetes-validations:
-                    - message: preUpgradeBackup arrives in phase 2 (needs ArcadeData/arcadedb#15629)
-                      rule: '!self'
                   stepTimeout:
                     default: 10m
                     description: stepTimeout bounds one upgrade step.
@@ -277,13 +333,39 @@ spec:
             - message: TLS arrives in a later phase; operator-to-pod traffic is plain
                 HTTP in phase 1
               rule: '!has(self.tls)'
+            - message: upgradePolicy.preUpgradeBackup needs spec.backup
+              rule: '!(has(self.upgradePolicy) && has(self.upgradePolicy.preUpgradeBackup)
+                && self.upgradePolicy.preUpgradeBackup) || has(self.backup)'
           status:
             description: status defines the observed state of ArcadeDBCluster
             properties:
+              activeRun:
+                description: |-
+                  activeRun is the backup or restore that holds the claim on the cluster. Runs and topology
+                  changes exclude each other through it.
+                properties:
+                  kind:
+                    description: kind is ArcadeDBBackup or ArcadeDBRestore.
+                    enum:
+                    - ArcadeDBBackup
+                    - ArcadeDBRestore
+                    type: string
+                  name:
+                    description: name of the run in the namespace of the cluster.
+                    type: string
+                  uid:
+                    description: uid of the run, so a re-created object of the same
+                      name is not mistaken for it.
+                    type: string
+                required:
+                - kind
+                - name
+                - uid
+                type: object
               conditions:
                 description: |-
                   conditions represent the current state of the ArcadeDBCluster resource
-                  (Available, Progressing, Upgrading, Degraded, QuorumLost).
+                  (Available, Progressing, Upgrading, Degraded, QuorumLost, BackupFailing).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -347,6 +429,11 @@ spec:
                   with.
                 format: int32
                 type: integer
+              lastCompletedImage:
+                description: |-
+                  lastCompletedImage is the last image that every member ran with no upgrade open. Going back to it
+                  during an upgrade needs no backup.
+                type: string
               leader:
                 description: leader is the pod currently leading the Raft group.
                 type: string
@@ -393,6 +480,58 @@ spec:
               phase:
                 description: phase is a short summary of the cluster state.
                 type: string
+              preUpgrade:
+                description: |-
+                  preUpgrade is set from the moment an upgrade needs a backup first (upgradePolicy.preUpgradeBackup)
+                  until that upgrade is complete or no longer wanted.
+                properties:
+                  backupName:
+                    description: backupName is the ArcadeDBBackup of the current attempt.
+                      It is stored before that object is created.
+                    type: string
+                  backupUID:
+                    description: backupUID is set once the backup exists, so that
+                      one that was deleted is not created again.
+                    type: string
+                  image:
+                    description: image is the image the cluster is to be upgraded
+                      to. It follows the spec until the upgrade is complete.
+                    type: string
+                  keptImage:
+                    description: keptImage is the image the pods keep until the backup
+                      has succeeded.
+                    type: string
+                  message:
+                    description: message says why the upgrade is paused.
+                    type: string
+                  notStarted:
+                    description: |-
+                      notStarted is true when the upgrade is paused because the backup did not start in time. The upgrade goes on
+                      by itself if that backup starts after all.
+                    type: boolean
+                  phase:
+                    description: phase is Backup, Paused, Ready or Started.
+                    enum:
+                    - Backup
+                    - Paused
+                    - Ready
+                    - Started
+                    type: string
+                  resumed:
+                    description: resumed is true from a new attempt until the annotation
+                      that asked for it is removed, so that it asks for one only.
+                    type: boolean
+                  startedAt:
+                    description: |-
+                      startedAt is when the wait for the start of the backup began. The upgrade is paused when it takes longer than
+                      upgradePolicy.stepTimeout. The time moves on while another run, a scale-down or a restart of pods is at work.
+                    format: date-time
+                    type: string
+                required:
+                - backupName
+                - image
+                - phase
+                type: object
               scaleDown:
                 description: scaleDown is set while a scale-down is in progress.
                 properties:

@@ -67,6 +67,12 @@ func freePort() (int, error) {
 // (for example svc/db or pod/db-0) in namespace ns.
 func startPortForward(t *testing.T, ns, target string) *portForward {
 	t.Helper()
+	return startPortForwardTo(t, ns, target, 2480)
+}
+
+// startPortForwardTo is startPortForward for any port of target.
+func startPortForwardTo(t *testing.T, ns, target string, remote int) *portForward {
+	t.Helper()
 	local, err := freePort()
 	if err != nil {
 		t.Fatalf("free port: %v", err)
@@ -77,7 +83,7 @@ func startPortForward(t *testing.T, ns, target string) *portForward {
 		defer close(pf.done)
 		for ctx.Err() == nil {
 			cmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "-n", ns,
-				"port-forward", "--address", "127.0.0.1", target, fmt.Sprintf("%d:2480", local))
+				"port-forward", "--address", "127.0.0.1", target, fmt.Sprintf("%d:%d", local, remote))
 			pf.mu.Lock()
 			pf.current = cmd
 			pf.mu.Unlock()

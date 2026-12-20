@@ -32,6 +32,9 @@ import (
 type driversClient struct {
 	user, password string
 	httpClient     *http.Client
+	// longClient is httpClient without its timeout, for the calls that run as long as a database is big. Only the
+	// context bounds them.
+	longClient *http.Client
 }
 
 // DefaultHTTPTimeout bounds every call of the default HTTP client. It is longer
@@ -40,18 +43,26 @@ type driversClient struct {
 // each call, not the client, decides when it gives up.
 const DefaultHTTPTimeout = 45 * time.Second
 
-// NewDriversClient returns an ArcadeClient backed by the generated ArcadeDB
-// drivers client, using HTTP basic auth.
-func NewDriversClient(user, password string, httpClient *http.Client) ArcadeClient {
+// NewDriversClient returns a Client backed by the generated ArcadeDB drivers
+// client, using HTTP basic auth. The timeout of httpClient applies to the HA
+// calls and the short backup calls; TriggerBackup, OpenArchive and Restore use
+// a copy of it without a timeout, so only their context bounds them.
+func NewDriversClient(user, password string, httpClient *http.Client) Client {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: DefaultHTTPTimeout}
 	}
-	return &driversClient{user: user, password: password, httpClient: httpClient}
+	long := *httpClient
+	long.Timeout = 0
+	return &driversClient{user: user, password: password, httpClient: httpClient, longClient: &long}
 }
 
 func (d *driversClient) api(endpoint string) (*generated.ClientWithResponses, error) {
+	return d.apiWith(d.httpClient, endpoint)
+}
+
+func (d *driversClient) apiWith(hc *http.Client, endpoint string) (*generated.ClientWithResponses, error) {
 	return generated.NewClientWithResponses(endpoint,
-		generated.WithHTTPClient(d.httpClient),
+		generated.WithHTTPClient(hc),
 		generated.WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
 			req.SetBasicAuth(d.user, d.password)
 			req.Header.Set("X-Request-Id", uuid.NewString())
@@ -99,6 +110,8 @@ type clusterStatus struct {
 		HTTPAddress  *string  `json:"httpAddress"`
 		Capabilities []string `json:"capabilities"`
 		Lagging      *bool    `json:"lagging"`
+		// InConfiguration is false for a peer of the server list that the cluster does not have.
+		InConfiguration *bool `json:"inConfiguration"`
 	} `json:"peers"`
 }
 
@@ -144,7 +157,7 @@ func (d *driversClient) Status(ctx context.Context, endpoint string) (*Member, e
 	}
 	m.Peers = make([]Peer, 0, len(s.Peers))
 	for _, p := range s.Peers {
-		peer := Peer{ID: p.ID, Address: p.Address, Capabilities: p.Capabilities}
+		peer := Peer{ID: p.ID, Address: p.Address, Capabilities: p.Capabilities, Removed: p.InConfiguration != nil && !*p.InConfiguration}
 		if p.HTTPAddress != nil {
 			peer.HTTPAddress = *p.HTTPAddress
 		}

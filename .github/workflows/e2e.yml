@@ -18,7 +18,7 @@ jobs:
   e2e:
     name: End-to-end on kind
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Check out the code
         uses: actions/checkout@v6

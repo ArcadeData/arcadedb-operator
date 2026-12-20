@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -47,7 +48,7 @@ import (
 
 const (
 	// rootUser is the ArcadeDB user the operator logs in as.
-	rootUser = "root"
+	rootUser = resources.RootUser
 
 	observeTimeout    = 5 * time.Second
 	requeueNotReady   = 15 * time.Second
@@ -76,6 +77,10 @@ type ArcadeDBClusterReconciler struct {
 	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32) string
 	// Now is the clock; tests fix it.
 	Now func() time.Time
+
+	// waitingSince is when this process first looked at a backup that had not started; firstWait sets it.
+	waitingSince time.Time
+	firstWait    sync.Once
 }
 
 // Least privilege: each verb below has a caller.
@@ -84,6 +89,9 @@ type ArcadeDBClusterReconciler struct {
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
 // - pods: read uncached (get, list) and deleted for an upgrade; never watched.
 // - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
+// - arcadedbbackups: read, created, watched, and deleted before its start when not wanted any more, for the backup before an upgrade.
+// - arcadedbbackupschedules are listed and watched with the permissions of their own controller.
+// +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
@@ -130,11 +138,24 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		orig = c.Status.DeepCopy()
 	}
 
-	sts, err := r.applyOwned(ctx, c)
+	if err := r.dropOrphanClaim(ctx, c); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Before the pod template is touched. Its writes store all of the status, so what is to be written is counted from them.
+	read := c.ResourceVersion
+	gate, err := r.gateUpgrade(ctx, c)
+	if c.ResourceVersion != read {
+		orig = c.Status.DeepCopy()
+	}
+	var sts *appsv1.StatefulSet
+	if err == nil {
+		sts, err = r.applyOwned(ctx, c, gate.image)
+	}
 	switch {
 	case apierrors.IsConflict(err):
-		// The StatefulSet controller wrote the object since it was read: retry on a fresh read.
-		log.V(1).Info("owned object changed since it was read; requeueing", "error", err.Error())
+		// The cluster changed, or the StatefulSet controller wrote its object, since it was read: retry on a fresh read.
+		log.V(1).Info("object changed since it was read; requeueing", "error", err.Error())
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
 		// The namespace is being deleted, with this cluster in it: nothing is left to do.
@@ -144,7 +165,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	password, credErr, err := r.readPassword(ctx, c)
+	password, credErr, err := readPassword(ctx, r.Client, c)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -170,13 +191,16 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	default:
 		clearDegraded(c)
 	}
+	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
+	// stored: the schedules are no reason to stop looking after the members.
+	lookAgain, backupsErr := r.reportBackups(ctx, c)
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own.
 	scaleDone, err := r.reconcileScale(ctx, c, sts, cl)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	upgradeDone, resumed, err := r.reconcileUpgrade(ctx, c, sts, cl)
+	upgradeDone, resumed, err := r.upgradeBehindGate(ctx, c, sts, cl, gate)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -198,6 +222,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
+	if err := errors.Join(backupsErr, gate.err); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	after := requeueReady
 	if !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) || !scaleDone || !upgradeDone {
@@ -206,8 +233,42 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if credErr != nil {
 		after = requeueCredential
 	}
+	if !lookAgain.IsZero() {
+		// Never 0, which would mean not to look again at all.
+		after = min(after, max(lookAgain.Sub(r.now()), requeueConflict))
+	}
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// dropOrphanClaim clears status.activeRun when the run that holds it is gone, or is finished and has no finalizer any
+// more, for example because somebody removed it by hand: such a run releases nothing itself. A run of the same name with
+// another uid is another run. The status write at the end of the reconcile stores it.
+func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+	ref := c.Status.ActiveRun
+	if ref == nil {
+		return nil
+	}
+	var run Run
+	switch ref.Kind {
+	case kindBackup:
+		run = backupRun{&v1alpha1.ArcadeDBBackup{}}
+	case kindRestore:
+		run = restoreRun{r: &v1alpha1.ArcadeDBRestore{}}
+	default:
+		return nil
+	}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, run.Object())
+	if client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("get %s: %w", describeRun(ref), err)
+	}
+	if err == nil && run.Object().GetUID() == ref.UID &&
+		(!runFinished(run.RunStatus().Phase) || controllerutil.ContainsFinalizer(run.Object(), runFinalizer)) {
+		return nil
+	}
+	logf.FromContext(ctx).Info("Releasing the claim of a run that is gone or finished", "kind", ref.Kind, "name", ref.Name, "uid", ref.UID)
+	c.Status.ActiveRun = nil
+	return nil
 }
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
@@ -221,7 +282,8 @@ func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.Arcad
 	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil {
 		keys = append(keys, AnnotationForceScaleDown)
 	}
-	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil {
+	// One that a backup is taken for is still to come.
+	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil && c.Status.PreUpgrade == nil {
 		keys = append(keys, AnnotationAllowDisruptiveUpgrade)
 	}
 	return keys
@@ -326,10 +388,10 @@ func mergeLabels(have, want map[string]string) map[string]string {
 
 // readPassword returns the root password. credErr is set (and password empty)
 // when the Secret or its key is missing; err is for anything else.
-func (r *ArcadeDBClusterReconciler) readPassword(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (password string, credErr, err error) {
+func readPassword(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeDBCluster) (password string, credErr, err error) {
 	secret := &corev1.Secret{}
 	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Spec.CredentialsSecret}
-	if err := r.Get(ctx, name, secret); err != nil {
+	if err := reader.Get(ctx, name, secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("credentials Secret %q (key %q) not found", c.Spec.CredentialsSecret, resources.RootPasswordKey), nil
 		}
@@ -394,8 +456,9 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 	return obs, nil
 }
 
-// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet.
-func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (*appsv1.StatefulSet, error) {
+// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet. With keepImage the pod
+// template stays as it is, or has that image when somebody deleted the StatefulSet.
+func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster, keepImage string) (*appsv1.StatefulSet, error) {
 	for _, want := range []*corev1.Service{resources.HeadlessService(c), resources.ClientService(c)} {
 		if err := r.applyService(ctx, c, want); err != nil {
 			return nil, err
@@ -410,8 +473,13 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 		if sts.CreationTimestamp.IsZero() {
 			// Replicas is written only here; scaling afterwards belongs to the scale state machine.
 			sts.Spec = desired.Spec
+			if keepImage != "" {
+				setTemplateImage(sts, keepImage)
+			}
 		} else {
-			sts.Spec.Template = desired.Spec.Template
+			if keepImage == "" {
+				sts.Spec.Template = desired.Spec.Template
+			}
 			sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
 			sts.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
 		}
@@ -489,6 +557,9 @@ func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
+		// The backup before an upgrade, when it ends or is deleted.
+		Owns(&v1alpha1.ArcadeDBBackup{}, builder.WithPredicates(backupEnded())).
+		Watches(&v1alpha1.ArcadeDBBackupSchedule{}, clusterOfSchedule(), builder.WithPredicates(backupEvidencePredicate())).
 		Named("arcadedbcluster").
 		Complete(r)
 }

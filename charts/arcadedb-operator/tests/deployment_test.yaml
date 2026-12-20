@@ -16,6 +16,28 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].image
           value: arcadedata/arcadedb-operator:custom
+  - it: tells the operator its own image, which the backup Jobs run
+    chart:
+      appVersion: 9.8.7
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPERATOR_IMAGE
+            value: arcadedata/arcadedb-operator:9.8.7
+  - it: keeps OPERATOR_IMAGE and the image of the deployment the same
+    set:
+      image.repository: registry.example.com/op
+      image.tag: custom
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/op:custom
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPERATOR_IMAGE
+            value: registry.example.com/op:custom
   - it: runs with the restricted security context
     asserts:
       - equal:

@@ -3,6 +3,13 @@
 - apiGroups:
   - ""
   resources:
+  - configmaps
+  verbs:
+  - create
+  - get
+- apiGroups:
+  - ""
+  resources:
   - events
   verbs:
   - create
@@ -52,7 +59,39 @@
 - apiGroups:
   - arcadedb.com
   resources:
+  - arcadedbbackups
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - arcadedb.com
+  resources:
+  - arcadedbbackups/finalizers
+  - arcadedbbackups/status
+  - arcadedbbackupschedules/finalizers
+  - arcadedbbackupschedules/status
+  - arcadedbclusters/finalizers
+  - arcadedbrestores/finalizers
+  - arcadedbrestores/status
+  verbs:
+  - update
+- apiGroups:
+  - arcadedb.com
+  resources:
+  - arcadedbbackupschedules
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - arcadedb.com
+  resources:
   - arcadedbclusters
+  - arcadedbrestores
   verbs:
   - get
   - list
@@ -61,17 +100,21 @@
 - apiGroups:
   - arcadedb.com
   resources:
-  - arcadedbclusters/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - arcadedb.com
-  resources:
   - arcadedbclusters/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
 - apiGroups:
   - policy
   resources:

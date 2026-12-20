@@ -1,0 +1,114 @@
+# The S3 store of the backup e2e tests: one SeaweedFS (Apache-2.0) server that keeps its data in the pod. The keys below
+# are test values that exist only in this cluster.
+#
+# "admin" belongs to the tests, which create the bucket and look into it. "operator" is what the backup and restore Jobs
+# get: exactly the policy that the README tells users to set up, so the tests prove that it is enough.
+# "no-archive" may write run.json only, so the upload of an archive fails.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-s3
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: seaweedfs
+  namespace: e2e-s3
+data:
+  s3.json: |
+    {
+      "identities": [
+        {
+          "name": "admin",
+          "credentials": [{"accessKey": "e2e-admin-id", "secretKey": "e2e-admin-fake-secret-value"}],
+          "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+        },
+        {
+          "name": "operator",
+          "credentials": [{"accessKey": "e2e-operator-id", "secretKey": "e2e-operator-fake-secret-value"}],
+          "policyNames": ["arcadedb-backups"]
+        },
+        {
+          "name": "no-archive",
+          "credentials": [{"accessKey": "e2e-no-archive-id", "secretKey": "e2e-no-archive-fake-secret-value"}],
+          "policyNames": ["no-archive"]
+        }
+      ],
+      "policies": [
+        {
+          "name": "arcadedb-backups",
+          "content": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:ListBucket\"],\"Resource\":\"arn:aws:s3:::arcadedb-backups\"},{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:AbortMultipartUpload\"],\"Resource\":\"arn:aws:s3:::arcadedb-backups/*\"}]}"
+        },
+        {
+          "name": "no-archive",
+          "content": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::arcadedb-backups/*/run.json\"}]}"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: seaweedfs
+  namespace: e2e-s3
+spec:
+  selector:
+    app.kubernetes.io/name: seaweedfs
+  ports:
+    - name: s3
+      port: 8333
+      targetPort: s3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seaweedfs
+  namespace: e2e-s3
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seaweedfs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seaweedfs
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: seaweedfs
+          image: chrislusf/seaweedfs:4.55
+          args:
+            - server
+            - -ip=127.0.0.1
+            - -ip.bind=0.0.0.0
+            - -volume.max=100
+            - -s3
+            - -s3.config=/etc/seaweedfs/s3.json
+          ports:
+            - name: s3
+              containerPort: 8333
+          readinessProbe:
+            tcpSocket:
+              port: s3
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/seaweedfs
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: config
+          configMap:
+            name: seaweedfs
+        - name: data
+          emptyDir: {}

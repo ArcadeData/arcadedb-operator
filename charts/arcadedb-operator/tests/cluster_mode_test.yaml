@@ -19,8 +19,11 @@ tests:
   - it: does not set WATCH_NAMESPACE
     template: templates/deployment.yaml
     asserts:
-      - notExists:
+      - notContains:
           path: spec.template.spec.containers[0].env
+          content:
+            name: WATCH_NAMESPACE
+          any: true
   - it: passes --leader-elect by default
     template: templates/deployment.yaml
     asserts:

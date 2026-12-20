@@ -16,10 +16,12 @@
 #
 # Prepares the e2e environment: a kind cluster (one control plane, three workers
 # in three zones) with its own kubeconfig, the locally built operator image and
-# the ArcadeDB images loaded into it, and the operator installed from the chart.
+# the ArcadeDB images loaded into it, the S3 store of the backup tests, and the
+# operator installed from the chart.
 # Re-running it reuses the cluster and rolls the operator onto the rebuilt image.
 #
-# Environment: KIND, KIND_CLUSTER, E2E_KUBECONFIG, E2E_IMG, E2E_START_IMAGE, E2E_UPGRADE_IMAGE.
+# Environment: KIND, KIND_CLUSTER, E2E_KUBECONFIG, E2E_IMG, E2E_START_IMAGE, E2E_UPGRADE_IMAGE,
+# E2E_BACKUP_IMAGE, E2E_BACKUP_UPGRADE_IMAGE.
 set -eu
 
 KIND=${KIND:-kind}
@@ -28,6 +30,8 @@ E2E_KUBECONFIG=${E2E_KUBECONFIG:?E2E_KUBECONFIG must name the kubeconfig file to
 E2E_IMG=${E2E_IMG:-arcadedb-operator:e2e}
 E2E_START_IMAGE=${E2E_START_IMAGE:-arcadedata/arcadedb:26.12.1}
 E2E_UPGRADE_IMAGE=${E2E_UPGRADE_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT}
+E2E_BACKUP_IMAGE=${E2E_BACKUP_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT}
+E2E_BACKUP_UPGRADE_IMAGE=${E2E_BACKUP_UPGRADE_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT-e2e}
 
 cd "$(dirname "$0")/.."
 mkdir -p "$(dirname "$E2E_KUBECONFIG")"
@@ -62,10 +66,21 @@ load() {
 
 make docker-build IMG="$E2E_IMG"
 load "$E2E_IMG"
-for image in "$E2E_START_IMAGE" "$E2E_UPGRADE_IMAGE"; do
+s3_image=$(sed -n 's/^ *image: *//p' test/e2e/s3.yaml)
+for image in $(printf '%s\n' "$E2E_START_IMAGE" "$E2E_UPGRADE_IMAGE" "$E2E_BACKUP_IMAGE" "$s3_image" | sort -u); do
   docker pull "$image"
   load "$image"
 done
+# The backup before an upgrade is tested between two images that both have the download endpoint. Only one exists
+# until two releases have it, so it gets a second tag.
+if [ "$E2E_BACKUP_UPGRADE_IMAGE" = "arcadedata/arcadedb:27.1.1-SNAPSHOT-e2e" ]; then
+  docker tag "$E2E_BACKUP_IMAGE" "$E2E_BACKUP_UPGRADE_IMAGE"
+else
+  docker pull "$E2E_BACKUP_UPGRADE_IMAGE"
+fi
+load "$E2E_BACKUP_UPGRADE_IMAGE"
+
+kubectl apply -f test/e2e/s3.yaml
 
 repo=${E2E_IMG%:*}
 tag=${E2E_IMG##*:}
@@ -78,3 +93,4 @@ helm upgrade --install arcadedb-operator charts/arcadedb-operator \
 # The tag does not change between builds: restart so the pod runs the image just loaded.
 kubectl -n arcadedb-operator-system rollout restart deployment/arcadedb-operator
 kubectl -n arcadedb-operator-system rollout status deployment/arcadedb-operator --timeout 5m
+kubectl -n e2e-s3 rollout status deployment/seaweedfs --timeout 5m

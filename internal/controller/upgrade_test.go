@@ -49,9 +49,14 @@ type deleteRecorder struct {
 	recordingClient
 	leaderOf func() string
 	violated *[]string
+	// refusal, when it is set, is the answer to every delete.
+	refusal *error
 }
 
 func (d deleteRecorder) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if *d.refusal != nil {
+		return *d.refusal
+	}
 	if _, ok := obj.(*corev1.Pod); ok && d.leaderOf() == obj.GetName() {
 		*d.violated = append(*d.violated, obj.GetName())
 	}
@@ -74,6 +79,7 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 		log       *scaleLog
 		conflicts int
 		violated  []string
+		refusal   error
 		now       time.Time
 	)
 	bg := context.Background()
@@ -106,9 +112,11 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 		log = &scaleLog{}
 		conflicts = 0
 		violated = nil
+		refusal = nil
 		now = start
 		r = &ArcadeDBClusterReconciler{
-			Client:    deleteRecorder{recordingClient: recordingClient{Client: k8sClient, log: log, conflicts: &conflicts}, leaderOf: fakeLeader, violated: &violated},
+			Client: deleteRecorder{recordingClient: recordingClient{Client: k8sClient, log: log, conflicts: &conflicts},
+				leaderOf: fakeLeader, violated: &violated, refusal: &refusal},
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  rec,
@@ -645,6 +653,40 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 		fake.Unlock()
 		reconcileOnce()
 		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+	})
+
+	It("pauses again at the next timeout when the step right after a resume failed", func() {
+		startCluster(3, 1, nil)
+		setUpdateRevision("rev-2")
+		reconcileOnce()
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2)}))
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+		restartMissing()
+
+		By("the resume, and then a pod delete that fails")
+		c := get()
+		c.Annotations = resumeAnnotation(annotationOn)
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
+		refusal = apierrors.NewInternalError(fmt.Errorf("simulated"))
+		for range 2 {
+			_, err := r.Reconcile(bg, reconcile.Request{NamespacedName: key})
+			if err != nil {
+				Expect(err).To(MatchError(ContainSubstring("simulated")))
+			}
+		}
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).NotTo(Equal("Paused"))
+		Expect(get().Annotations).NotTo(HaveKey(resumeKey), "the end of the pause is stored, so the resume is used up")
+
+		By("the next step runs, and times out")
+		refusal = nil
+		reconcileOnce()
+		Expect(deletes()).To(Equal([]string{"delete:" + pod(2), "delete:" + pod(0)}))
+		now = now.Add(10*time.Minute + time.Second)
+		reconcileOnce()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
 	})
 
 	It("does not lose a resume when the status write right after it conflicts", func() {

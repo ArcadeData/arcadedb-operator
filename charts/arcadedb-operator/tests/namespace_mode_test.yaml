@@ -49,6 +49,11 @@ tests:
           content:
             name: WATCH_NAMESPACE
             value: team-a
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPERATOR_IMAGE
+          any: true
   - it: serves metrics without the authn filter
     template: templates/deployment.yaml
     set:

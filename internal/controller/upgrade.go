@@ -81,7 +81,9 @@ func waitsForThreeMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
 
 // upgradeView is the uncached state of the StatefulSet's pods in one reconcile.
 type upgradeView struct {
-	target   string
+	target string
+	// image is the one of the pod template, which the target revision stands for.
+	image    string
 	replicas int32
 	// pods holds the existing pods by name, ordinals 0..replicas-1 only.
 	pods   map[string]*corev1.Pod
@@ -130,6 +132,9 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 
 	if u == nil {
 		if !v.anyOutdated() {
+			if v.allAtTarget(c) && v.allReady() && available(c) {
+				completeImage(c, v.image)
+			}
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
 			return true, false, nil
 		}
@@ -143,15 +148,30 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 			setUpgrading(c, metav1.ConditionFalse, reasonNeedsThreeMembers, needsThreeMembersMsg)
 			return false, false, nil
 		}
+		if run := c.Status.ActiveRun; run != nil {
+			setUpgrading(c, metav1.ConditionFalse, reasonWaitingForRun,
+				fmt.Sprintf("the upgrade to revision %s waits for %s to finish", target, describeRun(run)))
+			return false, false, nil
+		}
 		// Only recorded: nothing is deleted before the status write that carries the start succeeds.
+		// That write fails if a backup or restore claimed the cluster since this reconcile read it.
 		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
+		startPreUpgrade(c)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		r.event(c, corev1.EventTypeNormal, reasonUpgradeStarted, "Started the upgrade to revision "+target)
+		return false, false, nil
+	}
+	wasPaused := paused(c)
+	if run := c.Status.ActiveRun; run != nil && !r.staysPaused(c, u, target) {
+		// A run starts during a paused upgrade only. What ends the pause waits for it, unconsumed.
+		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForRun,
+			fmt.Sprintf("the upgrade, at step %s, waits for %s to finish", describeStep(u), describeRun(run)))
 		return false, false, nil
 	}
 	if u.TargetRevision != target {
 		r.event(c, corev1.EventTypeNormal, "UpgradeRetargeted", fmt.Sprintf("Revision changed from %s to %s during the upgrade", u.TargetRevision, target))
 		*u = v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
+		startPreUpgrade(c)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		return false, false, nil
 	}
@@ -179,11 +199,24 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 			r.skipTimedOut(c, u)
 		}
 	}
-	done, err = r.advanceUpgrade(ctx, c, cl, v, u)
+	if wasPaused {
+		// Only recorded, like the start: the status write fails if a backup or restore claimed the cluster since this
+		// reconcile read it, and the resume annotation is used up before a step can fail or time out again.
+		setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod, "the upgrade goes on at step "+describeStep(u))
+	} else {
+		done, err = r.advanceUpgrade(ctx, c, cl, v, u)
+	}
 	if c.Status.Upgrade != nil && len(c.Status.Upgrade.TimedOut) > 0 {
 		setScaleDegraded(c, reasonUpgradeStepTimedOut, "upgrade steps timed out on "+strings.Join(c.Status.Upgrade.TimedOut, ", "))
 	}
 	return done, resumed, err
+}
+
+// staysPaused reports whether a paused upgrade has nothing that makes it go on: no resume annotation, no new revision,
+// no longer step timeout, and still the policy to pause.
+func (r *ArcadeDBClusterReconciler) staysPaused(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState, target string) bool {
+	return paused(c) && u.TargetRevision == target && r.stepTimedOut(c, u) &&
+		c.Spec.UpgradePolicy.ShouldPauseOnFailure() && c.Annotations[AnnotationResumeUpgrade] != annotationOn
 }
 
 // finishStep ends a WaitReady whose pod settled, and records the end of a
@@ -241,6 +274,7 @@ func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.
 			return false, nil
 		}
 		c.Status.Upgrade = nil
+		completeImage(c, v.image)
 		setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "upgrade to revision "+v.target+" complete")
 		r.event(c, corev1.EventTypeNormal, "UpgradeComplete", "Every member runs revision "+v.target)
 		return true, nil
@@ -455,7 +489,7 @@ func (r *ArcadeDBClusterReconciler) upgradeView(ctx context.Context, c *v1alpha1
 	if err := r.reader().List(ctx, list, client.InNamespace(c.Namespace), client.MatchingLabels(selector)); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
-	v := &upgradeView{target: target, replicas: replicasOf(sts), pods: map[string]*corev1.Pod{}, maxLag: c.Spec.UpgradePolicy.MaxLag}
+	v := &upgradeView{target: target, image: templateImage(sts), replicas: replicasOf(sts), pods: map[string]*corev1.Pod{}, maxLag: c.Spec.UpgradePolicy.MaxLag}
 	for i := range list.Items {
 		p := &list.Items[i]
 		if o := ordinalOf(p.Name); o >= 0 && o < v.replicas && p.Name == podName(c, o) {
@@ -491,6 +525,15 @@ func (v *upgradeView) allAtTarget(c *v1alpha1.ArcadeDBCluster) bool {
 	for i := range v.replicas {
 		p := v.live(podName(c, i))
 		if p == nil || v.revision(p) != v.target {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *upgradeView) allReady() bool {
+	for _, p := range v.pods {
+		if !podIsReady(p) {
 			return false
 		}
 	}

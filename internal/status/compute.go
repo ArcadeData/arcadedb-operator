@@ -65,6 +65,9 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		InitialPeers:       c.Status.InitialPeers,
 		ScaleDown:          c.Status.ScaleDown,
 		Upgrade:            c.Status.Upgrade,
+		PreUpgrade:         c.Status.PreUpgrade,
+		LastCompletedImage: c.Status.LastCompletedImage,
+		ActiveRun:          c.Status.ActiveRun,
 		Conditions:         append([]metav1.Condition(nil), c.Status.Conditions...),
 	}
 

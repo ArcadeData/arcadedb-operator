@@ -17,19 +17,26 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -44,6 +51,7 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 	"github.com/ArcadeData/arcadedb-operator/internal/controller"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/worker"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -63,15 +71,35 @@ func init() {
 // every namespace otherwise. It backs the namespace-scoped install of the Helm chart.
 // A comma-separated list is rejected: the operator watches one namespace, and a silent misparse
 // would watch a namespace that does not exist.
+//
+// Of all Jobs it holds only those of backups and restores: a cluster can have thousands of others.
 func cacheOptions(watchNamespace string) (cache.Options, error) {
+	ofRuns, err := labels.NewRequirement(resources.RunUIDLabel, selection.Exists, nil)
+	if err != nil {
+		return cache.Options{}, err
+	}
+	opts := cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&batchv1.Job{}: {Label: labels.NewSelector().Add(*ofRuns)},
+	}}
 	ns := strings.TrimSpace(watchNamespace)
 	if ns == "" {
-		return cache.Options{}, nil
+		return opts, nil
 	}
 	if strings.Contains(ns, ",") {
 		return cache.Options{}, fmt.Errorf("WATCH_NAMESPACE %q must name a single namespace, not a list", ns)
 	}
-	return cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}}, nil
+	opts.DefaultNamespaces = map[string]cache.Config{ns: {}}
+	return opts, nil
+}
+
+// workerImage checks the image the backup and restore Jobs run, which is the one of the operator itself. A pod cannot
+// find out its own image without asking the API server, so the deployment says it.
+func workerImage(env string) (string, error) {
+	image := strings.TrimSpace(env)
+	if image == "" {
+		return "", errors.New("OPERATOR_IMAGE is empty: set it to the image of this operator, which the backup Jobs run")
+	}
+	return image, nil
 }
 
 // zapOptions are the logging defaults: production (JSON, no stack traces on
@@ -96,8 +124,28 @@ func managerOptions(
 	}
 }
 
+// workerCommand is the first argument that makes the image run a backup or restore Job instead of the operator.
+const workerCommand = "worker"
+
+func isWorker(args []string) bool { return len(args) > 1 && args[1] == workerCommand }
+
+// runWorker runs the Job until it is done or told to stop, and returns the exit code.
+func runWorker() int {
+	opts := zapOptions()
+	log := zap.New(zap.UseFlagOptions(&opts))
+	ctrl.SetLogger(log)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	ctx = ctrl.LoggerInto(ctx, log.WithName(workerCommand))
+	return worker.Main(ctx, os.Getenv(worker.ConfigEnv), worker.TerminationLog)
+}
+
 // nolint:gocyclo
 func main() {
+	if isWorker(os.Args) {
+		os.Exit(runWorker())
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var enableLeaderElection bool
@@ -180,6 +228,11 @@ func main() {
 		setupLog.Error(err, "Invalid configuration")
 		os.Exit(1)
 	}
+	image, err := workerImage(os.Getenv("OPERATOR_IMAGE"))
+	if err != nil {
+		setupLog.Error(err, "Invalid configuration")
+		os.Exit(1)
+	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(),
 		managerOptions(metricsServerOptions, probeAddr, enableLeaderElection, cacheOpts))
@@ -201,6 +254,36 @@ func main() {
 		Now:      time.Now,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbcluster")
+		os.Exit(1)
+	}
+	runs := controller.RunReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
+		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
+		Arcade: func(user, password string) arcade.BackupClient {
+			return arcade.NewDriversClient(user, password, nil)
+		},
+		Endpoint:    resources.PodEndpoint,
+		Now:         time.Now,
+		WorkerImage: image,
+	}
+	if err := (&controller.ArcadeDBBackupReconciler{RunReconciler: runs}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbbackup")
+		os.Exit(1)
+	}
+	if err := (&controller.ArcadeDBRestoreReconciler{RunReconciler: runs}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbrestore")
+		os.Exit(1)
+	}
+	if err := (&controller.ArcadeDBBackupScheduleReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
+		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
+		Now:      time.Now,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbbackupschedule")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

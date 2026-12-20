@@ -1,0 +1,8 @@
+data: {"status":"progress","message":"Downloading and restoring restored1..."}
+
+data: {"status":"progress","message":"Executing full restore of database from file 'http://host.docker.internal:8765/demo.zip?X-Amz-Signature=SECRET' to '/home/arcadedb/./databases/.restore-tmp-restored1-368550899019380' (single threaded)..."}
+
+data: {"status":"progress","message":"Full restore completed in 0 seconds 0b -> 64.33KB (100% compression)"}
+
+data: {"status":"completed","message":"restored1 restored successfully"}
+
