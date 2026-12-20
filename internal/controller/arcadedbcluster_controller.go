@@ -133,8 +133,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	orig := c.Status.DeepCopy()
 
-	// The initial peer list is fixed before the StatefulSet is first built and never changes.
-	if c.Status.InitialPeers == 0 {
+	// The initial peer list is fixed before the StatefulSet is first built, and never changes after that.
+	follows, err := r.initialPeersFollow(ctx, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if follows {
 		c.Status.InitialPeers = c.Spec.Replicas
 		// Written alone, before any owned object is built, from the resourceVersion this
 		// reconcile read: a stale read conflicts here and nothing is applied.
@@ -230,6 +234,20 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	after := r.nextLook(c, problem, scaleDone && upgradeDone, lookAgain)
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// initialPeersFollow reports whether the initial peers are to be set to the replicas of the spec: when they are not known, and
+// also later while the cluster waits for its certificate and no member ever started. A StatefulSet that somebody deleted
+// leaves its members in the status, and its volumes have the peers of before.
+func (r *ArcadeDBClusterReconciler) initialPeersFollow(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (bool, error) {
+	switch {
+	case c.Status.InitialPeers == 0:
+		return true, nil
+	case c.Status.InitialPeers == c.Spec.Replicas || len(c.Status.Members) > 0:
+		return false, nil
+	}
+	live, err := r.liveStatefulSet(ctx, c)
+	return err == nil && live == nil, err
 }
 
 // nextLook is when to reconcile again. The Secrets of certificates are not watched, so this is also how a change of one is seen.

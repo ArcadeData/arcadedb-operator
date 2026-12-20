@@ -110,9 +110,26 @@ func newTLSEnv() *tlsEnv {
 		if strings.HasPrefix(call, "transfer:") {
 			e.lead(call[strings.Index(call, "->")+2:])
 		}
+		if strings.HasPrefix(call, "remove:") {
+			e.fake.Lock()
+			delete(e.fake.Members, call[strings.LastIndex(call, ":")+1:])
+			e.listPeers()
+			e.fake.Unlock()
+		}
 	}
 	e.restartOperator()
 	return e
+}
+
+// listPeers lets every member list the members there are. The fake is locked.
+func (e *tlsEnv) listPeers() {
+	peers := make([]arcade.Peer, 0, len(e.fake.Members))
+	for name := range e.fake.Members {
+		peers = append(peers, arcade.Peer{ID: name, Address: name + ":2434"})
+	}
+	for _, m := range e.fake.Members {
+		m.Peers = peers
+	}
 }
 
 // restartOperator replaces the reconciler by a new one, which remembers nothing.
@@ -439,8 +456,14 @@ func (e *tlsEnv) kube() {
 		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
 	}
+	for name, p := range pods {
+		if ordinalOf(name) >= *sts.Spec.Replicas {
+			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
+		}
+	}
 	e.fake.Lock()
 	defer e.fake.Unlock()
+	defer e.listPeers()
 	leader := ""
 	for name, m := range e.fake.Members {
 		if m.IsLeader {
@@ -676,6 +699,46 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.get().Status.TLS).To(BeNil())
 			Expect(e.copies()).To(BeEmpty())
 			Expect(e.condition("TLSReady").Reason).To(BeEmpty())
+		})
+
+		DescribeTable("starts with the members of the spec when their number changes during the wait", func(from, to int32, stop bool) {
+			e.create(from, e.withTLS)
+			e.tick()
+			Expect(e.get().Status.InitialPeers).To(Equal(from))
+			e.stopAfterWrite = stop
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = to })
+			e.setSource(e.issue(e.ca, max(from, to)))
+			e.while(func() bool { return e.sts() == nil }, e.reconcile)
+			Expect(e.get().Status.InitialPeers).To(Equal(to), "stored before the StatefulSet")
+			e.settle()
+			e.expectAvailable()
+			sts := e.sts()
+			Expect(sts.Spec.Replicas).To(HaveValue(Equal(to)))
+			Expect(e.peersIn(sts)).To(Equal(int(to)))
+
+			By("but never after that")
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = to + 2 })
+			e.setSource(e.issue(e.ca, to+2))
+			e.settle()
+			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(to + 2)))
+			Expect(e.get().Status.InitialPeers).To(Equal(to))
+			Expect(e.peersIn(e.sts())).To(Equal(int(to)))
+		},
+			Entry("down to one", int32(5), int32(1), false),
+			Entry("down to one, with a stop after every write", int32(5), int32(1), true),
+			Entry("up", int32(1), int32(3), false),
+			Entry("up, with a stop after every write", int32(1), int32(3), true),
+		)
+
+		It("keeps the peers of the volumes when somebody deletes the StatefulSet", func() {
+			e.running(3, e.withTLS)
+			sts := e.sts()
+			Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 })
+			e.tick()
+			Expect(e.sts()).NotTo(BeNil())
+			Expect(e.get().Status.InitialPeers).To(Equal(int32(3)))
+			Expect(e.sts().Spec.Template).To(Equal(sts.Spec.Template))
 		})
 
 		It("accepts a certificate without client auth only without replication", func() {
@@ -919,6 +982,65 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.condition("TLSReady").Reason).To(BeEmpty())
 			Expect(e.templates).To(Equal([]string{"", used, ""}))
 		})
+
+		It("turns HTTPS off again during a pause also when the source changed meanwhile", func() {
+			e.running(3)
+			e.edit(e.withHTTPSOnly)
+			e.pauseHalfway()
+			used := e.get().Status.TLS.SecretName
+			e.setSource(e.issue(e.ca, 3))
+			e.tick()
+			Expect(e.get().Status.SecurityRoll.Kind).To(Equal("HTTPSOn"))
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.TLS = nil })
+			e.tick()
+			Expect(e.get().Status.SecurityRoll.Kind).To(Equal("HTTPSOff"))
+			e.settle()
+			Expect(e.get().Status.TLS).To(BeNil())
+			Expect(e.templates).To(Equal([]string{"", used, ""}))
+			Expect(e.copies()).To(BeEmpty())
+		})
+
+		It("turns HTTPS off again during a pause also when members are to go in the same edit", func() {
+			e.running(3)
+			e.edit(e.withHTTPSOnly)
+			e.pauseHalfway()
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.TLS = nil
+				c.Spec.Replicas = 2
+			})
+			e.tick()
+			Expect(e.get().Status.SecurityRoll.Kind).To(Equal("HTTPSOff"), "the scale-down itself waits for the paused upgrade")
+			e.settle()
+			Expect(e.get().Status.TLS).To(BeNil())
+			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+		})
+
+		DescribeTable("rolls after a scale-down of the same edit", func(from, to int32, first bool) {
+			e.running(from)
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+				e.withHTTPSOnly(c)
+				c.Spec.Replicas = to
+			})
+			e.tick()
+			Expect(e.get().Status.SecurityRoll != nil).To(Equal(first))
+			if !first {
+				e.expectTLSReady("AsExpected", "waits for the scale-down")
+				e.while(func() bool { return *e.sts().Spec.Replicas != to }, func() {
+					e.tick()
+					if e.get().Status.ScaleDown != nil {
+						Expect(e.get().Status.SecurityRoll).To(BeNil())
+					}
+				})
+				from = to
+			}
+			e.settle()
+			e.expectTLSReady("AsExpected", "in use")
+			Expect(e.deletes()).To(HaveLen(int(from)))
+			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(from)))
+		},
+			Entry("that is accepted", int32(4), int32(3), false),
+			Entry("but not after one that is refused", int32(3), int32(1), true),
+		)
 
 		It("does not replace a paused roll that turns HTTPS on by a renewal", func() {
 			e.running(3)
@@ -1353,6 +1475,134 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.deletes()).To(BeEmpty())
 		})
 
+		// nearExpiry is a cluster whose certificate expires at the returned time, half an hour from now, with a renewal in the source.
+		nearExpiry := func(change ...func(c *v1alpha1.ArcadeDBCluster)) time.Time {
+			GinkgoHelper()
+			e.running(3, append(change, e.withTLS)...)
+			expiry := e.get().Status.TLS.NotAfter.Time
+			e.now = expiry.Add(-30 * time.Minute)
+			e.setSource(e.issue(e.ca, 3, func(o *tlstest.Options) { o.NotAfter = expiry.Add(90 * 24 * time.Hour) }))
+			return expiry
+		}
+		noPause := func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.PauseOnFailure = new(false) }
+
+		It("offers the full restart when the old certificate expires during a paused renewal, until no member has it", func() {
+			expiry := nearExpiry()
+			e.pauseHalfway()
+			e.expectTLSReady("AsExpected", "under way")
+
+			e.now = expiry.Add(time.Minute)
+			e.tick()
+			e.expectTLSReady("RestartRequired", "expired")
+			e.expectTLSReady("RestartRequired", allowFullRestart)
+			Expect(e.condition("Upgrading").Reason).To(Equal("Paused"))
+
+			By("a roll that goes on after all is not interrupted")
+			e.annotate(resumeUpgrade)
+			e.tick()
+			e.while(func() bool { return e.get().Status.SecurityRoll != nil }, func() {
+				e.tick()
+				e.expectTLSReady("AsExpected", "")
+			})
+			e.settle()
+			e.expectTLSReady("AsExpected", "in use")
+			Expect(e.deletes()).To(HaveLen(3))
+		})
+
+		It("does not offer the full restart while the renewal makes progress", func() {
+			expiry := nearExpiry()
+			e.while(func() bool { return len(e.deletes()) == 0 }, e.tick)
+			e.now = expiry.Add(time.Minute)
+			e.while(func() bool { return e.get().Status.SecurityRoll != nil }, func() {
+				e.tick()
+				e.expectTLSReady("AsExpected", "")
+			})
+			Expect(e.deletes()).To(HaveLen(3))
+		})
+
+		It("offers the full restart when the old certificate expires after a step that timed out", func() {
+			expiry := nearExpiry(noPause)
+			e.down[2] = true
+			e.while(func() bool { return len(e.deletes()) == 0 }, e.tick)
+			e.now = e.now.Add(11 * time.Minute)
+			e.while(func() bool { return len(e.get().Status.Upgrade.TimedOut) == 0 }, e.tick)
+			e.expectTLSReady("AsExpected", "under way")
+			e.now = expiry.Add(time.Minute)
+			e.tick()
+			e.expectTLSReady("RestartRequired", allowFullRestart)
+		})
+
+		It("offers the full restart when the members with the expired certificate keep the renewal from going on", func() {
+			expiry := nearExpiry(noPause)
+			e.now = expiry.Add(-time.Minute)
+			e.tick()
+			Expect(e.get().Status.SecurityRoll).NotTo(BeNil())
+			Expect(e.deletes()).To(BeEmpty())
+			e.now = expiry.Add(time.Minute)
+			e.fake.Lock()
+			for i := range 3 {
+				e.fake.Errors[e.pod(i)] = errors.New("certificate has expired")
+			}
+			e.fake.Unlock()
+			e.tick()
+			e.tick()
+			Expect(e.condition("Available").Status).NotTo(Equal(metav1.ConditionTrue))
+			e.expectTLSReady("AsExpected", "")
+			e.now = e.now.Add(11 * time.Minute)
+			for range 3 {
+				e.tick()
+				e.expectTLSReady("RestartRequired", allowFullRestart)
+			}
+			Expect(e.get().Status.Upgrade.TimedOut).To(BeEmpty(), "nothing else tells that the roll is stuck")
+		})
+
+		It("offers the full restart for HTTPS off with an expired certificate, also without a source", func() {
+			e.running(3, e.withHTTPSOnly)
+			e.now = e.get().Status.TLS.NotAfter.Add(time.Hour)
+			Expect(k8sClient.Delete(ctx, e.secret(e.sourceName()))).To(Succeed())
+			e.settle()
+			e.expectTLSReady("SecretMissing", "")
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.TLS = nil })
+			e.settle()
+			e.expectTLSReady("RestartRequired", allowFullRestart)
+			Expect(e.deletes()).To(BeEmpty())
+		})
+
+		It("turns HTTPS off with one roll when the source has a new CA", func() {
+			e.running(3, e.withHTTPSOnly)
+			used := e.get().Status.TLS.SecretName
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.TLS = nil })
+			e.setSource(e.issue(tlstest.NewCA(GinkgoTB(), "b"), 3))
+			e.settle()
+			Expect(e.templates).To(Equal([]string{used, ""}))
+			Expect(e.deletes()).To(HaveLen(3))
+			Expect(e.get().Status.TLS).To(BeNil())
+		})
+
+		It("says how to get back a copy that trusts two CAs", func() {
+			e.running(3, e.withTLS)
+			b := tlstest.NewCA(GinkgoTB(), "b")
+			next := e.issue(b, 3)
+			e.setSource(next)
+			e.settle()
+			used := e.get().Status.TLS.SecretName
+			Expect(k8sClient.Delete(ctx, e.secret(used))).To(Succeed())
+			e.lost = used
+			e.settle()
+			deg := e.condition("Degraded")
+			Expect(deg.Reason).To(Equal("CertificateCopyUnusable"))
+			Expect(deg.Message).NotTo(ContainSubstring("does not hold that certificate"))
+			Expect(deg.Message).To(And(ContainSubstring(used), ContainSubstring("both CAs"), ContainSubstring("backup")))
+
+			By("and that works")
+			next[caKey] = tlstest.Bundle(b, e.ca)
+			e.setSource(next)
+			e.settle()
+			Expect(e.secret(used)).NotTo(BeNil())
+			Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+			e.expectAvailable()
+		})
+
 		It("writes the copy in use again when somebody deleted it", func() {
 			e.running(3, e.withTLS)
 			used := e.get().Status.TLS.SecretName
@@ -1383,6 +1633,18 @@ var _ = Describe("Certificates of a cluster", func() {
 		})
 	})
 })
+
+// peersIn counts the peers the template starts a new member with.
+func (e *tlsEnv) peersIn(sts *appsv1.StatefulSet) int {
+	GinkgoHelper()
+	for _, arg := range sts.Spec.Template.Spec.Containers[0].Command {
+		if list, ok := strings.CutPrefix(arg, "-Darcadedb.ha.serverList="); ok {
+			return len(strings.Split(list, ","))
+		}
+	}
+	Fail("no server list")
+	return 0
+}
 
 func (e *tlsEnv) materialOf(data map[string][]byte) *tlsmaterial.Material {
 	GinkgoHelper()

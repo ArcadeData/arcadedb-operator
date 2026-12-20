@@ -230,17 +230,46 @@ func (r *ArcadeDBClusterReconciler) planInput(c *v1alpha1.ArcadeDBCluster, s *se
 	}
 	in := security.Input{
 		InUse: s.inUse, Want: want, RollCopy: s.inUse.TLSSecret,
-		Expired:   s.source != nil && c.Status.TLS != nil && !c.Status.TLS.NotAfter.IsZero() && r.now().After(c.Status.TLS.NotAfter.Time),
+		Expired:   r.expiredInUse(c, s),
 		Members:   max(c.Spec.Replicas, int32(len(s.pods)), s.replicas()),
 		Allowed:   c.Annotations[security.AnnotationAllowFullRestart] == annotationOn,
 		Available: available(c),
 		Failed:    c.Status.FullRestart != nil && c.Status.FullRestart.Failed,
 	}
-	if s.next != "" && s.inUse.UsesTLS() {
+	// HTTPS that is to go off needs no new certificate first, and a paused HTTPSOn could not be undone after a renewal.
+	// With encrypted replication it waits for a full restart, and until then the certificate must not expire.
+	goesOff := c.Spec.TLS == nil && !s.inUse.Replication
+	if s.next != "" && s.inUse.UsesTLS() && !goesOff {
 		in.RollCopy = s.next
 	}
 	in.NewCA = s.source != nil && in.RollCopy != resources.TLSCopyName(c, s.source)
 	return in
+}
+
+// expiredInUse reports whether a member runs on an expired certificate and only a full restart helps. The operator cannot
+// verify that member any more, so a roll gets no further, but one that still does is not to be interrupted.
+func (r *ArcadeDBClusterReconciler) expiredInUse(c *v1alpha1.ArcadeDBCluster, s *securityState) bool {
+	if s.source == nil && c.Spec.TLS != nil {
+		// There is nothing to start the members with.
+		return false
+	}
+	// That of the status can be the next one already, which not every member has.
+	expiry := s.expiry(c)
+	return !expiry.IsZero() && r.now().After(expiry) && !r.rollGoesOn(c)
+}
+
+// rollGoesOn reports whether a rolling restart is under way and not stuck. With pauseOnFailure false a step that times out
+// without a pod leaves no trace, so a cluster that is not Available for the time of a step counts as stuck as well.
+func (r *ArcadeDBClusterReconciler) rollGoesOn(c *v1alpha1.ArcadeDBCluster) bool {
+	u := c.Status.Upgrade
+	if u == nil && c.Status.SecurityRoll == nil {
+		return false
+	}
+	if paused(c) || (u != nil && len(u.TimedOut) > 0) {
+		return false
+	}
+	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionAvailable)
+	return up == nil || up.Status == metav1.ConditionTrue || r.now().Before(up.LastTransitionTime.Add(stepTimeout(c)))
 }
 
 // findNext returns the copy the members may roll to for a renewal. It is "" when there is none that works with every
@@ -283,7 +312,8 @@ func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.A
 		return "the upgrade of the image", true, nil
 	case c.Status.FullRestart != nil:
 		return "the full restart", true, nil
-	case c.Status.ScaleDown != nil:
+	case c.Status.ScaleDown != nil, c.Status.Upgrade == nil && scaleDownAccepted(c, s.replicas()):
+		// Also one that is not recorded yet. During an upgrade it would itself wait for the upgrade.
 		return "the scale-down", true, nil
 	case c.Status.ActiveRun != nil:
 		// The URLs of the members must not change under a Job.

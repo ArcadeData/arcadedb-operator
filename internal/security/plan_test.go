@@ -140,6 +140,13 @@ func TestPlan(t *testing.T) {
 			in: Input{InUse: encrypted(oldCopy), Want: encrypted(newCopy), RollCopy: newCopy, Expired: true}},
 		{name: "expired, new CA", allowed: yes, mode: FullRestart, kind: KindExpired, want: encrypted(newCopy),
 			in: Input{InUse: encrypted(oldCopy), Want: encrypted(newCopy), RollCopy: rollCopy, NewCA: true, Expired: true}},
+		// The renewal is recorded, or HTTPS goes off, but members still have the expired certificate.
+		{name: "expired on some members", allowed: no, down: true, mode: Blocked, kind: KindExpired, want: encrypted(newCopy),
+			in: Input{InUse: encrypted(newCopy), Want: encrypted(newCopy), RollCopy: newCopy, Expired: true}},
+		{name: "expired on some members", allowed: yes, down: true, mode: FullRestart, kind: KindExpired, want: encrypted(newCopy),
+			in: Input{InUse: encrypted(newCopy), Want: encrypted(newCopy), RollCopy: newCopy, Expired: true}},
+		{name: "expired while HTTPS goes off", allowed: yes, down: true, mode: FullRestart, kind: KindExpired,
+			in: Input{InUse: resources.Settings{TLSSecret: oldCopy}, RollCopy: oldCopy, Expired: true}},
 		{name: "expired, not Available", allowed: no, down: true, mode: Blocked, kind: KindExpired, want: httpsOn(oldCopy),
 			in: Input{InUse: httpsOn(oldCopy), Want: httpsOn(newCopy), RollCopy: newCopy, Expired: true}},
 		{name: "expired, not Available", allowed: yes, down: true, mode: FullRestart, kind: KindExpired, want: httpsOn(newCopy),

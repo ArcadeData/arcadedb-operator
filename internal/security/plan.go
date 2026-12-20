@@ -62,7 +62,8 @@ type Input struct {
 	RollCopy string
 	// NewCA is true when RollCopy is not Want.TLSSecret.
 	NewCA bool
-	// Expired is true when the certificate in use has expired and the source is good.
+	// Expired is true when a member runs on an expired certificate, no roll can replace it, and Want can start. The member may
+	// be one that InUse has not reached, also when InUse has no TLS any more.
 	Expired bool
 	// Members is the number of running members. Only exactly one needs no permission: 0 is a number that is not known.
 	Members int32
@@ -89,7 +90,6 @@ type change struct{ kind, text string }
 
 // Plan returns the next step.
 func Plan(in Input) Step {
-	in.Expired = in.Expired && in.InUse.UsesTLS()
 	changes, full := pending(in)
 	if len(changes) == 0 {
 		return Step{Mode: None, Settings: in.InUse}

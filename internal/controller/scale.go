@@ -141,6 +141,13 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 	return true
 }
 
+// scaleDownAccepted reports whether the spec asks for fewer members than the current number, and not for less than a
+// majority of them without the annotation that forces it.
+func scaleDownAccepted(c *v1alpha1.ArcadeDBCluster, cur int32) bool {
+	want := c.Spec.Replicas
+	return want < cur && (want >= cur/2+1 || c.Annotations[AnnotationForceScaleDown] == annotationOn)
+}
+
 // startRemoval picks the highest ordinal as the next member to remove. It
 // only records the choice: nothing is called until a later reconcile, so the
 // decision to remove a member is never acted on before the status write that
@@ -148,7 +155,7 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 // The same write excludes a backup or restore that claims the cluster meanwhile;
 // one that holds the claim already is waited for.
 func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, cur, want int32) {
-	if majority := cur/2 + 1; want < majority && c.Annotations[AnnotationForceScaleDown] != annotationOn {
+	if !scaleDownAccepted(c, cur) {
 		c.Status.ScaleDown = nil
 		setScaleDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")

@@ -211,8 +211,11 @@ func readCopy(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeDBClu
 	err := reader.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, secret)
 	switch {
 	case apierrors.IsNotFound(err):
-		return nil, &copyError{missing: true, message: fmt.Sprintf("the copy %q of the certificate the members run on is missing, "+
-			"and the source does not hold that certificate any more", name)}
+		// After a new CA the copy trusts the old one as well, so it can be missing although the source has the certificate.
+		return nil, &copyError{missing: true, message: fmt.Sprintf("the copy %q of the certificate the members run on is missing, and cannot be "+
+			"rebuilt from the source as it is. Restore that Secret from a backup, with its owner reference, or put the same certificate and "+
+			"key back into the source, with the same CAs in %s: after a change of the CA these are both CAs, the new and the old one",
+			name, resources.CABundleKey)}
 	case err != nil:
 		return nil, fmt.Errorf("read the certificate copy %q: %w", name, err)
 	case !metav1.IsControlledBy(secret, c):
