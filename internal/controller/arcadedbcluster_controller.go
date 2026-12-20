@@ -268,7 +268,7 @@ func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1al
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
 // the resume of a paused upgrade, the force of a scale-down that finished, and
-// the disruptive upgrade allowance of an upgrade that completed.
+// the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it.
 func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, resumed bool) []string {
 	var keys []string
 	if resumed {
@@ -278,7 +278,8 @@ func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.Arcad
 		keys = append(keys, AnnotationForceScaleDown)
 	}
 	// One that a backup is taken for is still to come.
-	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil && c.Status.PreUpgrade == nil {
+	if _, ok := c.Annotations[AnnotationAllowDisruptiveUpgrade]; ok && orig.Upgrade != nil && c.Status.Upgrade == nil && c.Status.PreUpgrade == nil &&
+		!exemptRoll(orig.SecurityRoll, orig.Upgrade.TargetRevision) {
 		keys = append(keys, AnnotationAllowDisruptiveUpgrade)
 	}
 	return keys

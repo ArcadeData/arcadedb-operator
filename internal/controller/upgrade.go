@@ -34,6 +34,7 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/security"
 )
 
 // Upgrade steps recorded in status.upgrade.step. TransferLeader is shared with the scale-down.
@@ -68,10 +69,29 @@ const (
 var needsThreeMembersMsg = fmt.Sprintf("an upgrade without downtime needs at least 3 members; set annotation %s: \"true\" "+
 	"to restart one member at a time with a write outage", AnnotationAllowDisruptiveUpgrade)
 
-// disruptiveTwoMembers reports whether the cluster has two members and the
+// exemptRoll reports whether the roll to revision is a renewal, which restarts two members without asking: a short outage
+// is better than an expired certificate. A template that changed again has another revision and asks as usual.
+func exemptRoll(roll *v1alpha1.SecurityRoll, revision string) bool {
+	return roll != nil && (roll.Kind == security.KindRenewal || roll.Kind == security.KindNewCA) && roll.Revision == revision
+}
+
+// startsExemptRoll reports whether an upgrade that starts now is the one of a renewal whose revision is not recorded yet.
+func startsExemptRoll(c *v1alpha1.ArcadeDBCluster) bool {
+	return c.Status.Upgrade == nil && exemptRoll(c.Status.SecurityRoll, "")
+}
+
+// recordRoll notes target as the revision of a change of TLS or token that has none yet.
+func recordRoll(c *v1alpha1.ArcadeDBCluster, target string) {
+	if roll := c.Status.SecurityRoll; roll != nil && roll.Revision == "" {
+		roll.Revision = target
+	}
+}
+
+// disruptiveTwoMembers reports whether the cluster has two members and a renewal or the
 // disruptive upgrade annotation allows restarting them without a majority besides each.
 func disruptiveTwoMembers(c *v1alpha1.ArcadeDBCluster, v *upgradeView) bool {
-	return v.replicas == 2 && c.Annotations[AnnotationAllowDisruptiveUpgrade] == annotationOn
+	return v.replicas == 2 && (c.Annotations[AnnotationAllowDisruptiveUpgrade] == annotationOn ||
+		exemptRoll(c.Status.SecurityRoll, v.target) || startsExemptRoll(c))
 }
 
 // waitsForThreeMembers reports whether a two-member cluster must wait for the disruptive upgrade annotation.
@@ -134,6 +154,10 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		if !v.anyOutdated() {
 			if v.allAtTarget(c) && v.allReady() && available(c) {
 				completeImage(c, v.image)
+				c.Status.SecurityRoll = nil
+			} else {
+				// The pods have it without an upgrade, and only have to settle: a later template is not part of it.
+				recordRoll(c, target)
 			}
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
 			return true, false, nil
@@ -157,6 +181,7 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		// That write fails if a backup or restore claimed the cluster since this reconcile read it.
 		c.Status.Upgrade = &v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
 		startPreUpgrade(c)
+		recordRoll(c, target)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		r.event(c, corev1.EventTypeNormal, reasonUpgradeStarted, "Started the upgrade to revision "+target)
 		return false, false, nil
@@ -172,6 +197,7 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		r.event(c, corev1.EventTypeNormal, "UpgradeRetargeted", fmt.Sprintf("Revision changed from %s to %s during the upgrade", u.TargetRevision, target))
 		*u = v1alpha1.UpgradeState{TargetRevision: target, Step: stepSelectPod, StartedAt: r.metaNow()}
 		startPreUpgrade(c)
+		recordRoll(c, target)
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradeStarted, "upgrading to revision "+target)
 		return false, false, nil
 	}
@@ -249,7 +275,8 @@ func (r *ArcadeDBClusterReconciler) advanceUpgrade(ctx context.Context, c *v1alp
 
 // selectNext picks the next action: wait for a restarted pod, restart the
 // outdated follower with the highest ordinal, move the leadership off an
-// outdated leader, or finish.
+// outdated leader, or finish. While HTTPS is turned on, the leadership moves
+// as soon as one member is settled.
 func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, v *upgradeView, u *v1alpha1.UpgradeState) (bool, error) {
 	u.Step, u.CurrentPod, u.TransferTarget = stepSelectPod, "", ""
 	// A pod that is gone, terminating, or on the target revision but not settled is
@@ -274,6 +301,8 @@ func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.
 			return false, nil
 		}
 		c.Status.Upgrade = nil
+		// Also one whose revision the upgrade left behind for a newer one, which includes it.
+		c.Status.SecurityRoll = nil
 		completeImage(c, v.image)
 		setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "upgrade to revision "+v.target+" complete")
 		r.event(c, corev1.EventTypeNormal, "UpgradeComplete", "Every member runs revision "+v.target)
@@ -294,18 +323,34 @@ func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.
 		// Nobody to hand the leadership to: the single member restarts as it is.
 		return r.restartSingle(ctx, c, v, u, outdated[0])
 	}
+	if turnsHTTPSOn(c) && v.transferTarget(c, leader) != nil &&
+		slices.ContainsFunc(outdated, func(p *corev1.Pod) bool { return p.Name == leader }) {
+		return r.moveLeadership(ctx, c, cl, v, u)
+	}
 	// Followers first, highest ordinal first; outdated is in ascending ordinal order.
 	for _, p := range slices.Backward(outdated) {
 		if p.Name != leader {
 			return r.restartPod(ctx, c, v, u, p)
 		}
 	}
-	u.Step, u.CurrentPod, u.StartedAt = stepTransferLeader, leader, r.metaNow()
+	return r.moveLeadership(ctx, c, cl, v, u)
+}
+
+// turnsHTTPSOn reports whether the upgrade turns HTTPS on. A member that has it forwards requests to the leader over HTTPS
+// only, so every restarted member fails to while an outdated one leads.
+func turnsHTTPSOn(c *v1alpha1.ArcadeDBCluster) bool {
+	return c.Status.SecurityRoll != nil && c.Status.SecurityRoll.Kind == security.KindHTTPSOn
+}
+
+// moveLeadership starts the step that moves the leadership off the current leader.
+func (r *ArcadeDBClusterReconciler) moveLeadership(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, v *upgradeView, u *v1alpha1.UpgradeState) (bool, error) {
+	u.Step, u.CurrentPod, u.StartedAt = stepTransferLeader, c.Status.Leader, r.metaNow()
 	return r.upgradeLeader(ctx, c, cl, v, u)
 }
 
 // upgradeLeader moves the leadership off status.upgrade.currentPod, asking
-// again on every reconcile while it still leads, then restarts it.
+// again on every reconcile while it still leads, then restarts it. After the
+// early transfer of turning HTTPS on it is an ordinary follower.
 func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, v *upgradeView, u *v1alpha1.UpgradeState) (bool, error) {
 	old := u.CurrentPod
 	leader := c.Status.Leader
@@ -316,8 +361,8 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 	case leader != old:
 		u.TransferTarget = ""
 		p := v.live(old)
-		if p == nil || v.revision(p) == v.target {
-			// Restarted meanwhile by someone else: choose again.
+		if p == nil || v.revision(p) == v.target || turnsHTTPSOn(c) {
+			// Restarted meanwhile by someone else, or not next in line: choose again.
 			return r.selectNext(ctx, c, cl, v, u)
 		}
 		return r.restartPod(ctx, c, v, u, p)
@@ -361,7 +406,10 @@ func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.
 		return false, nil
 	}
 	msg := fmt.Sprintf("Deleted pod %s to restart it on revision %s", p.Name, v.target)
-	if disruptiveTwoMembers(c, v) {
+	switch {
+	case v.replicas == 2 && exemptRoll(c.Status.SecurityRoll, v.target):
+		msg += "; writes stop until it is back (renewal of the certificate)"
+	case disruptiveTwoMembers(c, v):
 		msg += "; writes stop until it is back (" + AnnotationAllowDisruptiveUpgrade + ")"
 	}
 	return r.deleteForUpgrade(ctx, c, v, u, p, msg)
@@ -398,7 +446,7 @@ func (r *ArcadeDBClusterReconciler) deleteForUpgrade(ctx context.Context, c *v1a
 // restartBlocked returns why pod may not be restarted now, or "" when it may:
 // the cluster must be Available with a leader, pod must not lead, and the Ready
 // members other than pod must be a majority of all the members. skipMajority
-// drops only the last check (a two-member cluster with the disruptive annotation).
+// drops only the last check (a two-member cluster with the disruptive annotation or a renewal).
 func restartBlocked(c *v1alpha1.ArcadeDBCluster, pod string, skipMajority bool) string {
 	leader := c.Status.Leader
 	switch {
