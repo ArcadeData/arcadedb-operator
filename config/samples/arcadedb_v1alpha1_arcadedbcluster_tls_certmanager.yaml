@@ -1,0 +1,48 @@
+# A cluster with TLS from cert-manager. The issuer must provide ca.crt (a CA issuer does, ACME does not), and it should be
+# used for this cluster only: the Raft port accepts any certificate with client auth from the same CA.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: demo-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: demo-ca
+spec:
+  isCA: true
+  commonName: demo-ca
+  secretName: demo-ca
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: demo-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: demo-ca
+spec:
+  ca:
+    secretName: demo-ca
+---
+apiVersion: arcadedb.com/v1alpha1
+kind: ArcadeDBCluster
+metadata:
+  name: demo
+spec:
+  version: "26.12.1"
+  replicas: 3
+  credentialsSecret: arcadedb-root
+  tls:
+    issuerRef:
+      kind: Issuer
+      name: demo-ca
+    # extraDnsNames: [db.example.com]
+    # replication: false      # leaves the Raft replication in clear
+  ha:
+    clusterToken: {}          # the operator generates a token of its own

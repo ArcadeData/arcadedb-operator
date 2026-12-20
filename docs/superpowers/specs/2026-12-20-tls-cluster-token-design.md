@@ -154,7 +154,7 @@ goes on with it. An annotation that is set while no change waits for it is remov
 
 It starts only from an `Available` cluster, with two exceptions: the certificate in use has expired, or the last full restart
 failed. One has failed when the members are not back within `upgradePolicy.stepTimeout`. The cluster is then `Degraded`,
-`status.fullRestart` stays open with the settings used before, and any further change of the spec, with the annotation, starts
+`status.fullRestart` stays open with the settings used before, and any further change of the pod template (not of the rest of the spec), with the annotation, starts
 another full restart. Setting the spec back, with the annotation, therefore restores the earlier settings. The same holds for
 a one-member cluster whose restart failed, without the annotation.
 

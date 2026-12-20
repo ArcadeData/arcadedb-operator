@@ -30,6 +30,8 @@ For each `ArcadeDBCluster` the operator:
   members are a majority;
 - **backs up** every database to S3 or an S3-compatible store, on demand, on a schedule and before an upgrade, and
   **restores** from there, also into a new cluster (see [Backup and restore](#backup-and-restore));
+- encrypts HTTPS and the Raft replication with certificates from a Secret or cert-manager, renews them without
+  stopping the cluster, and gives the cluster a token of its own (see [TLS and cluster token](#tls-and-cluster-token));
 - emits Kubernetes Events for every membership change, leadership transfer, upgrade step and backup, and Prometheus
   metrics (`arcadedb_operator_actions_total`, `arcadedb_operator_reconcile_errors_total`,
   `arcadedb_operator_upgrade_step_seconds`, and four for [scheduled backups](#metrics-and-alerts)).
@@ -123,8 +125,12 @@ leader, replicas) and `kubectl describe arcadedbcluster demo` (conditions, membe
 | `storage.storageClassName` | cluster default | Storage class of the volumes. **Immutable.** |
 | `storage.backupsSize` | unset | Size of a separate backups volume per member; without it backups go to the data volume. **Immutable.** |
 | `ha.clusterName` | the resource name | Raft cluster name. **Immutable.** |
-| `ha.extraArgs` | `[]` | Extra arguments appended to the ArcadeDB server command line. A change restarts the members (an upgrade). |
-| `tls` | - | Reserved. **Rejected**: TLS arrives in a later phase. |
+| `ha.extraArgs` | `[]` | Extra arguments appended to the ArcadeDB server command line, at most 256 of at most 4096 characters. A change restarts the members (an upgrade). With `tls` they may not set `arcadedb.ssl.*` or `arcadedb.ha.tls.*`, and with `ha.clusterToken` no `arcadedb.ha.clusterToken*`. |
+| `ha.clusterToken` | unset | Gives the cluster a token of its own. Set it, even as `{}`, and the operator generates one; `ha.clusterToken.secretName` names a Secret with the key `clusterToken` instead (see [TLS and cluster token](#tls-and-cluster-token)). |
+| `tls.secretName` | - | A Secret you manage, with `tls.crt`, `tls.key` and `ca.crt`. Exactly one of `tls.secretName` and `tls.issuerRef`. |
+| `tls.issuerRef` | - | A cert-manager issuer (`name`, `kind` `Issuer` or `ClusterIssuer`, `group` `cert-manager.io`). The operator owns the `Certificate`. |
+| `tls.extraDnsNames` | `[]` | Names added to the `Certificate`, for example the one of an Ingress. Only with `issuerRef`. |
+| `tls.replication` | `true` | Encrypts the Raft replication between members. `false` encrypts HTTPS only. |
 | `backup.destination` | - | Where backups of this cluster go when they name no destination, and where the backup before an upgrade goes (see [Backup and restore](#backup-and-restore)). Setting or changing it restarts no pod. |
 | `topology.zoneSpread` | on when `replicas >= 3` (counted at creation) | Spread members over `topology.kubernetes.io/zone` and hosts. |
 | `podDisruptionBudget.enabled` | `true` | Create the PodDisruptionBudget. Disabling it deletes it. |
@@ -178,6 +184,181 @@ An upgrade or a scale-down waits for a running backup or restore (`Upgrading` or
 
 When a new cluster was created with an image that does not exist, correct the image and then delete the pods by hand:
 the operator restarts no pod while the cluster has never been available.
+
+## TLS and cluster token
+
+`spec.tls` encrypts HTTPS and, unless `tls.replication` is `false`, the Raft replication between members. The members
+verify each other with certificates (mutual authentication). `spec.ha.clusterToken` gives the cluster a token of its own,
+which the members use to authenticate each other, instead of one derived from the root password. The two do not depend
+on each other. The design is in [the TLS and cluster token design](docs/superpowers/specs/2026-12-20-tls-cluster-token-design.md).
+
+### The certificate
+
+**From a Secret you manage** (`tls.secretName`). It has three keys:
+
+| Key | Content |
+|---|---|
+| `tls.crt` | The certificate first, then its intermediates. |
+| `tls.key` | The private key, RSA or ECDSA. |
+| `ca.crt` | One or more CAs. The members trust exactly these. |
+
+```yaml
+spec:
+  tls:
+    secretName: demo-tls
+```
+
+**From cert-manager** (`tls.issuerRef`). The operator owns a `Certificate` named like the cluster, which writes the Secret
+`<name>-tls-source`. It asks for the usages server auth and client auth, an ECDSA P-256 key in PKCS#8, cert-manager's default
+duration and renewal time, and these names:
+
+- `<name>`, `<name>.<namespace>`, `<name>.<namespace>.svc`, `<name>.<namespace>.svc.cluster.local`
+- `*.<name>-headless.<namespace>.svc` and `*.<name>-headless.<namespace>.svc.cluster.local`, which cover every member, so a
+  scale-up needs no new certificate
+- `localhost`, and `tls.extraDnsNames`
+
+```yaml
+spec:
+  tls:
+    issuerRef: {kind: ClusterIssuer, name: my-ca}   # kind defaults to Issuer
+    extraDnsNames: [db.example.com]
+```
+
+Clusters without `issuerRef` work where cert-manager is not installed. With it and without cert-manager, `TLSReady` says
+`CertManagerMissing`.
+
+**`ca.crt` is required**, because the members verify each other against it. An ACME issuer (Let's Encrypt) writes no
+`ca.crt`, so it does not work for this; use a CA or self-signed issuer of your own. Use a CA or an Issuer for this cluster
+only: the Raft port accepts any certificate with client auth from the same CA.
+
+For a Secret you manage, the certificate needs the names above (both forms of every member's pod name, as a wildcard or
+listed), and the usages server auth and, with replication, client auth. A missing client Service name is only a Warning
+Event (`ServiceNameNotCovered`).
+
+**What the operator checks** before it uses a certificate: the key matches the certificate; it is RSA or ECDSA; it is valid
+now (a certificate that is not valid yet is refused, and used once it is, without an edit); its chain verifies against
+`ca.crt` (a missing intermediate gives a message that says so); and the names and usages above. A bad certificate never
+restarts a pod: `TLSReady` is `False` (`CertificateInvalid`), the members keep running on the material they have, and the
+operator recovers by itself when the source is good. Replacing `tls.crt` and `tls.key` in two edits is therefore safe.
+
+The operator reads the source on every reconcile, at least once a minute, and writes an immutable copy of its own,
+`<name>-tls-<hash>`, which the pods mount (the PEM files and both PKCS12 stores with a random password). A copy that no pod
+uses any more is deleted.
+
+### The cluster token
+
+- A **new cluster** gets a random token: 32 random bytes as hex, in the Secret `<name>-cluster-token` under the key
+  `clusterToken`. If that Secret is deleted, the operator restores it from the copy in use.
+- With `ha.clusterToken.secretName` the token comes from your Secret, under the key `clusterToken`.
+- A token from a Secret must have at least 32 characters. A token in `ha.extraArgs` (`-Darcadedb.ha.clusterToken=...`) is
+  passed through as written: the minimum applies only to tokens from Secrets, generated or `secretName`.
+- Members read the token from a file of an immutable copy, `<name>-cluster-token-<suffix>`, so editing your Secret in
+  place cannot split the cluster: the change shows as `RestartRequired`.
+- A cluster that exists without a token **keeps the derived one**. `ha.clusterToken: {}` or a `secretName` asks for the
+  change.
+- Once the cluster has restarted on an explicit token, removing `ha.clusterToken` changes nothing. Before that, removing it
+  undoes the change.
+- Without TLS the token crosses the network in clear.
+
+Move a running cluster off the derived token:
+
+```sh
+kubectl patch arcadedbcluster demo --type=merge -p '{"spec":{"ha":{"clusterToken":{}}}}'
+kubectl annotate arcadedbcluster demo arcadedb.com/allow-full-restart=true   # see below
+```
+
+### Changing a running cluster
+
+A **new cluster** with `tls` waits for a valid certificate before it creates the StatefulSet; HTTPS, replication TLS and the
+token are on from the first start. A change of a running cluster is applied in one of two ways, one change at a time, and an
+image change always goes first, as its own upgrade.
+
+**Rolling restart**: the [upgrade logic](#upgrading), one member at a time, leader last, without the backup before an
+upgrade. It is used for:
+
+| Change | Notes |
+|---|---|
+| Renewal of the certificate | When the new one verifies against the CAs the members trust now, and the one in use against the new `ca.crt`. |
+| A new CA | In two rolls: first every member trusts the old and the new CA, then every member gets the new certificate. The old CA is dropped at the next renewal. |
+| Turning HTTPS on | The leadership moves to the first restarted member at once, not at the end. |
+| Turning HTTPS off | Only when the replication is not encrypted. |
+
+**Full restart**: every pod stops, then all start on the new template. It is used when members in the old and the new state
+cannot work together:
+
+- turning replication TLS on or off,
+- any change of the cluster token on a running cluster: `ha.clusterToken` added or changed, and a token argument in
+  `ha.extraArgs` added, changed or removed,
+- renewal after the certificate in use has expired, because the operator cannot reach the members any more.
+
+A full restart needs the annotation `arcadedb.com/allow-full-restart: "true"` (a one-member cluster needs none: every change is
+one restart). Until it is set, `TLSReady` (for the token, `Progressing`) has the reason `RestartRequired` and says what will
+be unavailable. The operator removes the annotation once the restart has started, and removes one that is set while no
+change waits for it. Do not keep it in Git. The restart waits for a running backup, restore, upgrade or scale-down
+(`Upgrading` has the reason `FullRestartWaitingForRun`), and holds back new ones (a waiting backup or restore says
+`WaitingForFullRestart`). Its progress is in `status.fullRestart`, so a
+restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
+
+It starts only from an `Available` cluster, with two exceptions: the certificate in use has expired, or the last full restart
+failed. A restart has failed when the members are not back within `upgradePolicy.stepTimeout`. The cluster is then `Degraded`
+(`FullRestartFailed`) and `status.fullRestart` stays open with the settings used before. **Any further change of the pod
+template**, with the annotation, starts another full restart; setting the spec back, with the annotation, restores the earlier
+settings. A one-member cluster whose restart failed needs no annotation. If somebody changes the pod template during a
+restart (for example `kubectl rollout undo`), the change is adopted only when it carries the settings of the restart.
+Otherwise nothing is stopped, `Degraded` has the reason `FullRestartTemplateChanged`, and after the step timeout the restart
+has failed.
+
+So adding `tls` to a running cluster turns HTTPS on by a roll, and replication TLS waits for the annotation; with the
+annotation set together, one full restart does both. Removing `tls` while the replication is encrypted waits for it too, and
+until then the members keep TLS and the operator keeps renewing from the source in the status.
+
+**Renewal in small clusters.** A renewal, also one with a new CA, restarts the members of one- and two-member clusters without
+the annotation, because a short outage is better than an expired certificate. One member: a short full outage. Two members:
+one after the other, the second only when the first is back and caught up. Writes stop during each restart, so twice, or four
+times for a new CA. `allow-disruptive-upgrade` is not needed for a renewal and is not used up by one. Every other roll of a
+two-member cluster, turning HTTPS on or off included, needs it as before.
+
+### Expiry
+
+From 14 days before the certificate in use expires, and while a renewal has not reached every member, the cluster is
+`Degraded` with the reason `CertificateExpiring` and a Warning Event. This also covers a renewal held back by a paused
+upgrade. The gauge `arcadedb_operator_certificate_expiry_timestamp_seconds{namespace,cluster}` has the expiry of the first
+certificate a member runs on, as a Unix time. There is no series without TLS.
+
+```yaml
+- alert: ArcadeDBCertificateExpiresSoon
+  expr: arcadedb_operator_certificate_expiry_timestamp_seconds - time() < 7 * 86400
+  for: 15m
+  labels: {severity: warning}
+```
+
+### Rights of the operator
+
+TLS and the token add `create` and `delete` on Secrets (today only `get`) and `get`, `create` and `patch` on
+`certificates.cert-manager.io`. Kubernetes cannot limit `create` to certain names, so the operator can create a Secret
+with any name in the namespaces it watches. In [namespace mode](#namespace-scoped) the rights stay in the watched
+namespace. The operator never watches Secrets or Certificates: it reads them when it reconciles.
+
+### Close the plain port
+
+The server always opens port 2480, so a client can still send its password over it. The operator uses HTTPS for every member
+that serves it, never falls back to plain HTTP for one that does, and never skips verification (TLS 1.2 or later). To keep
+clients off 2480, use a NetworkPolicy: [`config/samples/networkpolicy_close_plain_http.yaml`](config/samples/networkpolicy_close_plain_http.yaml).
+More samples: [`config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_secret.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_secret.yaml)
+and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_certmanager.yaml).
+
+### Known limits of TLS and the token
+
+- Port 2480 stays open by design: there is no server setting to close it yet. A backup or restore Job keeps the URLs it
+  started with, also when a plain member is recreated with HTTPS while it runs.
+- Any certificate with client auth from the same CA is accepted on the Raft port: use a CA or Issuer for this cluster only.
+- The server logs a warning that the key is readable by the group. Kubernetes sets that mode with `fsGroup`.
+- A certificate and a CA are read only when the server starts, so every renewal restarts the members.
+- A certificate whose total lifetime is under 14 days keeps the cluster `Degraded`, because the expiry warning starts 14 days
+  before expiry.
+- Changing `issuerRef` to `secretName`, or removing `tls`, leaves the cert-manager `Certificate` behind. Delete it by hand.
+- TLS covers HTTPS and the replication. Bolt, Postgres, gRPC and the metrics endpoint of the operator are not covered, and
+  there are no HTTPS client certificates.
 
 ## Backup and restore
 
@@ -586,8 +767,11 @@ Space and network:
 - The archive of one database at a time lies on the volume of the leader until it is uploaded. That volume needs free space
   for the largest one. `storage.backupsSize` gives archives their own volume. Set it
   when you create the cluster: storage cannot change later.
-- Archives cross the cluster network over plain HTTP, with the root password in a basic-auth header, because the operator
-  has no TLS to the database pods yet. The traffic to S3 uses HTTPS unless `endpoint` says `http://`.
+- Without `spec.tls`, archives cross the cluster network over plain HTTP, with the root password in a basic-auth header.
+  With it the Jobs use HTTPS and verify the members (see [TLS and cluster token](#tls-and-cluster-token)). The traffic to
+  S3 uses HTTPS unless `endpoint` says `http://`.
+- A backup or restore Job keeps the URLs it started with. When a member that was plain is recreated with HTTPS while the
+  Job runs, the Job still uses plain HTTP for it, and that works because port 2480 stays open.
 - ArcadeDB does not download from private addresses. To restore from a store inside the cluster or the company network, add
   `-Darcadedb.server.restoreImportAllowLocalUrls=true` to `ha.extraArgs`. This restarts the members once. It also lets
   everybody who may restore read `file://` URLs on the server, so the operator never sets it by itself. Backups do not need
@@ -666,6 +850,7 @@ used, after the status that used them is stored.
 | `arcadedb.com/force-scale-down` | Lets a scale-down go below a majority of the current members. Members are still removed one at a time, each through the leader. | When the forced scale-down finishes. |
 | `arcadedb.com/resume-upgrade` | Resumes a paused upgrade. After a step timeout the step gets a fresh `stepTimeout`. After a failed [backup before the upgrade](#backup-before-an-upgrade) another backup is taken. Set while nothing is paused it is left alone and **pre-arms** the next pause: the next step timeout resumes at once instead of pausing. | When it resumes a step or a backup. While the backup before an upgrade is at work it is removed without effect. |
 | `arcadedb.com/allow-disruptive-upgrade` | Lets a two-member cluster upgrade with a write outage (see Upgrading). Ignored with 3 or more members. | When the upgrade completes. |
+| `arcadedb.com/allow-full-restart` | Allows a full restart: every pod stops and all start again (see [TLS and cluster token](#tls-and-cluster-token)). A one-member cluster needs none. Do not keep it in Git. | When the restart has started. One that is set while no change waits for it is removed at once. |
 
 ```sh
 kubectl annotate arcadedbcluster demo arcadedb.com/resume-upgrade=true
@@ -682,6 +867,10 @@ peer id, leader id, version, capabilities, applied index, lag, ready), `observed
 | `activeRun` | The backup or restore that has the cluster now: its kind, name and uid. Absent when there is none. |
 | `preUpgrade` | The [backup before an upgrade](#backup-before-an-upgrade): the name of the backup, the image the pods keep, the image they get, the phase (`Backup`, `Paused`, `Ready`, `Started`), and why it is paused. Absent when no upgrade uses one. |
 | `lastCompletedImage` | The image that every member ran when the last upgrade, or the creation of the cluster, was complete. |
+| `tls` | The certificate the members run on: the copy in use, its expiry, and whether HTTPS and the replication are encrypted now. Also the `spec.tls` it was made from. |
+| `clusterToken` | Where the token the members run on comes from (`Derived`, `Generated`, `Secret` or `ExtraArgs`) and the copy in use. Never the token. |
+| `securityRoll` | The rolling restart that applies a change of TLS or token. Absent when none runs. |
+| `fullRestart` | The [full restart](#changing-a-running-cluster) from its start until it has succeeded or was undone: step, revision, and whether it failed. |
 
 Phases:
 
@@ -698,24 +887,30 @@ Conditions:
 |---|---|---|
 | `Available` | A leader is known and a majority is Ready. `Unknown` when no member could be observed. | `LeaderElected`, `NoLeader`, `MajorityUnreachable`, `NoMembers`, `CannotObserve` |
 | `QuorumLost` | The opposite of `Available` (detection only: the operator does not recover a lost quorum). | same as `Available` |
-| `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected` |
-| `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected` |
-| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected` |
+| `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
+| `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun` |
+| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
+| `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
+
+Events of TLS and the token: `SecurityRollStarted`, `FullRestartStarted`, `FullRestartPods` (the pods deleted to start
+them on the new template), `FullRestartComplete`, `ServiceNameNotCovered` (the certificate lacks the name of a Service: a
+warning only), and a Warning Event with the reason of each new problem condition above.
 
 ## Known limits
 
 The limits of backups are in [their own list](#known-limits-of-backup-and-restore).
 
-- **No TLS.** `spec.tls` is rejected. The operator talks to the members over **plain HTTP** inside the cluster, with
-  the root password in a basic-auth header; restrict pod traffic with NetworkPolicies.
-- **No cluster token.** No `arcadedb.ha.clusterToken` is configured, so the server derives the token the members use
-  to authenticate each other from the cluster name and the root password: choose a strong root password, and know
-  that the token cannot be rotated on its own.
+- **Without `spec.tls` the operator talks to the members over plain HTTP**, with the root password in a basic-auth
+  header, and the cluster token crosses the network in clear. Restrict pod traffic with NetworkPolicies, or set `tls`.
+  The limits of TLS are in [their own list](#known-limits-of-tls-and-the-token).
+- **A cluster without `ha.clusterToken`** keeps the token the server derives from the cluster name and the root
+  password: choose a strong root password. New clusters get a token of their own.
 - **Editing the credentials Secret does not change the root password.** The members read it only on their first start;
   after that the password is kept with the other users on the data volume. Change it in ArcadeDB first, then put the
-  same value in the Secret: in between, the operator cannot log in and reports `Unauthorized`. The members also derive
-  their shared token from that Secret, so they all have to be restarted on the new value, which is an outage.
+  same value in the Secret: in between, the operator cannot log in and reports `Unauthorized`. A cluster that still has
+  the derived token also derives it from that Secret, so all its members have to be restarted on the new value, which is
+  an outage; a cluster with a token of its own does not.
 - **Users, groups and API tokens** are on each member's data volume (`config/`), so they survive restarts, but no
   backup contains them (see [What is not in a backup](#what-is-not-in-a-backup)).
 - **1 and 2 members** cannot upgrade without downtime (see Upgrading).
