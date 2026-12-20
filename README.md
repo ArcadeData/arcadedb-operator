@@ -196,8 +196,13 @@ that it is deleted from the database pod.
 
 Backups need ArcadeDB **27.1.1** or later. On an older server a backup fails at once with the reason `ServerTooOld`.
 
-> Who may create an `ArcadeDBBackup` in a namespace can copy every database there to any bucket. Give that right only to
-> people who may read all the data.
+> These objects give their author more than they seem to:
+>
+> - Who may create an `ArcadeDBBackup` or an `ArcadeDBBackupSchedule` in a namespace can copy every database there to any
+>   bucket. Give that right only to people who may read all the data.
+> - Who may create an `ArcadeDBRestore` can create databases in every cluster of the namespace, with any content.
+> - The author of any of them can use every Secret and every ServiceAccount of the namespace as the identity for S3,
+>   without the right to read it.
 
 ### Access to the bucket
 
@@ -313,7 +318,8 @@ The status (`-o yaml`) has the result of every database: size, SHA-256, object k
   the archive it is writing, and that one stays on the database pod (see [the limits](#known-limits-of-backup-and-restore)).
 - A backup of a cluster without databases fails with the reason `NoDatabases`.
 
-For an S3-compatible store set `endpoint` (`https://...`), and usually `forcePathStyle: true`.
+For an S3-compatible store set `endpoint` (`https://...`), and usually `forcePathStyle: true`. Set `region` only if the
+store checks it: with an `endpoint` the default is `us-east-1`, unless the environment of the Job names a region.
 
 ### What is in the bucket
 
@@ -496,7 +502,9 @@ database, and starts the upgrade when it has succeeded. Until then:
 - `Upgrading` has the reason `WaitingForBackup`.
 
 If the backup fails, or does not start within `upgradePolicy.stepTimeout`, the upgrade is paused: `Degraded` is True with
-the reason `UpgradePaused`, and no pod restarts. `pauseOnFailure: false` does not change that. There are two ways out:
+the reason `UpgradePaused`, and no pod restarts. `pauseOnFailure: false` does not change that. A backup has started when
+it is `Running`. From then on `stepTimeout` does not count, but a worker pod that has not started within 15 minutes fails
+the backup (see [the limits](#known-limits-of-backup-and-restore)). There are two ways out:
 
 1. **Correct the problem and take another backup:**
 
@@ -600,14 +608,19 @@ Names and credentials:
 
 When something breaks:
 
-- A missing S3 Secret, or one without the right keys, does not fail the run. The run waits until its `timeout`, and its
-  condition says that the pod has not started.
+- A worker pod that has not started 15 minutes after its Job was created ends the run with the reason `WorkerNotStarted`:
+  a Secret that is missing or lacks a key, an image that cannot be pulled, no node for the pod, a quota. The message says
+  what Kubernetes knows, and names the Secrets that the pod needs. Databases that earlier Jobs of the run have finished
+  keep their result; the others are `Failed`. Correct the cause and create the run again. The 15 minutes are fixed. They
+  do not count for a worker that has started, or for a pod whose node is lost.
 - When the connection to the server breaks, for example because the leader restarts, the worker looks for what the server
   did before it tries again. A restore then waits **ten minutes** for the database to appear before it sends the command
   again, so it takes that much longer. It does the same when the server answers that it does not know the outcome. Such a
   restore counts as `Succeeded` only when the server has finished it and a majority of the members has the database. If
   that cannot be confirmed, the restore is `Failed`, although the server may still finish it. The message says so. Look
   for the database before you try again.
+- After such a lost answer, a database of the same name that somebody else creates during the wait counts as the restored
+  one. Create no database under the target name while a restore runs.
 - The death of a leader can use up both attempts of a database, for example when the second one meets a cluster that has not
   settled yet. The backup or restore is then `Failed` or `PartiallyFailed`. The operator does not start it again: create a
   new one when the cluster is `Available`.
@@ -625,6 +638,9 @@ When something breaks:
 - Members added by a scale-up during a run are not known to its worker. If one of them becomes the leader, the databases that
   are left can fail.
 - A scale-down that is stuck holds up backups and upgrades too, and does not set `Degraded`. Look at `Progressing`.
+- An upgrade that is stuck holds up every backup and restore without a limit when `upgradePolicy.pauseOnFailure` is
+  `false`: it never pauses, and only a paused upgrade lets them go. `Degraded` has the reason `UpgradeStepTimedOut` then.
+  Repair the pod, or set `pauseOnFailure: true`.
 - **Uninstall the operator only when no backup or restore is `Pending` or `Running`.** Such an object has a finalizer that
   only the operator removes. Without an operator it cannot be deleted, and neither can its namespace. Install the operator
   again, or remove the finalizer by hand:
@@ -659,7 +675,13 @@ kubectl annotate arcadedbcluster demo arcadedb.com/resume-upgrade=true
 
 `kubectl get arcadedbcluster` shows the phase, the leader and the replicas. `status` also carries `members` (per pod:
 peer id, leader id, version, capabilities, applied index, lag, ready), `observedGeneration`, `initialPeers`,
-`scaleDown` and `upgrade`.
+`scaleDown` and `upgrade`, and:
+
+| Field | Meaning |
+|---|---|
+| `activeRun` | The backup or restore that has the cluster now: its kind, name and uid. Absent when there is none. |
+| `preUpgrade` | The [backup before an upgrade](#backup-before-an-upgrade): the name of the backup, the image the pods keep, the image they get, the phase (`Backup`, `Paused`, `Ready`, `Started`), and why it is paused. Absent when no upgrade uses one. |
+| `lastCompletedImage` | The image that every member ran when the last upgrade, or the creation of the cluster, was complete. |
 
 Phases:
 
@@ -679,7 +701,6 @@ Conditions:
 | `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected` |
 | `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected` |
 | `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected` |
-
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
 
 ## Known limits
