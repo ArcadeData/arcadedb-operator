@@ -3,6 +3,7 @@
 #
 # "admin" belongs to the tests, which create the bucket and look into it. "operator" is what the backup and restore Jobs
 # get: exactly the policy that the README tells users to set up, so the tests prove that it is enough.
+# "no-archive" may write run.json only, so the upload of an archive fails.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -26,12 +27,21 @@ data:
           "name": "operator",
           "credentials": [{"accessKey": "e2e-operator-id", "secretKey": "e2e-operator-fake-secret-value"}],
           "policyNames": ["arcadedb-backups"]
+        },
+        {
+          "name": "no-archive",
+          "credentials": [{"accessKey": "e2e-no-archive-id", "secretKey": "e2e-no-archive-fake-secret-value"}],
+          "policyNames": ["no-archive"]
         }
       ],
       "policies": [
         {
           "name": "arcadedb-backups",
           "content": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:ListBucket\"],\"Resource\":\"arn:aws:s3:::arcadedb-backups\"},{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:AbortMultipartUpload\"],\"Resource\":\"arn:aws:s3:::arcadedb-backups/*\"}]}"
+        },
+        {
+          "name": "no-archive",
+          "content": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::arcadedb-backups/*/run.json\"}]}"
         }
       ]
     }

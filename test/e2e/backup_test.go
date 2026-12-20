@@ -49,7 +49,14 @@ const (
 	reasonPaused   = "Paused"
 	operatorDeploy = "deployment/arcadedb-operator"
 	orders         = "orders" // a database
+	answerLost     = "connection lost before the answer"
 )
+
+// leaderLost is what a restore may fail with when its leader dies: arcade.ErrConnectionLost, arcade.ErrOutcomeUnknown,
+// and the refusal of a server whose leadership has moved.
+var leaderLost = []string{
+	answerLost, "the server does not know the outcome", "Please retry the restore on the current leader",
+}
 
 var (
 	// Two images that both can be backed up: a server has the download endpoint since 27.1.1.
@@ -208,13 +215,14 @@ func TestRebuildFromTheBucketAlone(t *testing.T) {
 }
 
 // TestWrongCredentialsSetBackupFailing: a scheduled backup with a wrong S3 key fails before it makes an archive, and
-// the cluster says so. With the right key the condition goes away.
+// the cluster says so. With the right key the condition goes away. With a key that may not write archives the backup
+// fails after the server has made one, and that one is deleted.
 func TestWrongCredentialsSetBackupFailing(t *testing.T) {
 	s3 := openStore(t)
 	ns := newClusterOf(t, "e2e-credentials", backupImage, 1)
 	waitAvailable(t, ns, 1)
 	createDatabase(t, ns, orders, 10, 100)
-	setS3Secret(t, ns, "e2e-this-is-not-the-secret")
+	setS3Secret(t, ns, s3WrongSecret)
 	setDefaultDestination(t, ns)
 	waitAvailable(t, ns, 1)
 
@@ -234,7 +242,7 @@ func TestWrongCredentialsSetBackupFailing(t *testing.T) {
 			wantPhase(t, &b, v1alpha1.PhaseFailed, "1 of 1 databases failed")
 		}
 	}
-	noSecretShown(t, ns)
+	noSecretShown(t, ns, s3WrongSecret)
 
 	setS3Secret(t, ns, s3OperatorSecret)
 	waitFor(t, runTimeout, "BackupFailing=False", func() (bool, string) {
@@ -242,7 +250,25 @@ func TestWrongCredentialsSetBackupFailing(t *testing.T) {
 		return meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionBackupFailing), describe(c)
 	})
 	suspend(t, schedule)
+
+	setS3Keys(t, ns, s3NoArchiveID, s3NoArchiveSecret)
+	b := createBackup(t, ns, "no-upload", nil)
+	st := wantPhase(t, b, v1alpha1.PhaseFailed, "1 of 1 databases failed")
+	if msg := st.Databases[0].Message; !strings.Contains(msg, "AccessDenied") {
+		t.Errorf("the upload failed with %q", msg)
+	}
+	log := workerLog(t, b)
+	for _, want := range []string{"Wrote run.json", "Uploading the archive", "Deleted the archive from the node"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the log of the worker does not say %q:\n%s", want, log)
+		}
+	}
+	if keys := s3.keys(locationPath(st) + "/"); !slices.Equal(keys, []string{locationPath(st) + "/run.json"}) {
+		t.Errorf("the bucket has %v", keys)
+	}
+	s3.noUnfinishedUploads(locationPath(st))
 	noArchiveLeft(t, ns, 1)
+	noSecretShown(t, ns, s3WrongSecret, s3NoArchiveSecret)
 }
 
 // TestLeaderChangeDuringABackup changes the leader while a backup, and then a restore, is at work on the server, and
@@ -334,6 +360,9 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 			checkRecords(t, ns, podNames(3), map[string]int{db: records})
 			if msg := r.Status.Databases[0].Message; r.Status.Phase == v1alpha1.PhaseFailed {
 				t.Logf("%s failed: %s", r.Name, msg)
+				if !slices.ContainsFunc(leaderLost, func(known string) bool { return strings.Contains(msg, known) }) {
+					t.Errorf("%s failed for a reason that has nothing to do with the leader: %s", r.Name, msg)
+				}
 				for _, pod := range podNames(3) {
 					if slices.Contains(listDatabases(t, ns, pod), target) && !strings.Contains(msg, "may still finish") {
 						t.Errorf("%s has %s, which the status calls not restored: %s", pod, target, msg)
@@ -343,11 +372,7 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 			}
 			wantPhase(t, r, v1alpha1.PhaseSucceeded, "1 databases")
 			checkRecords(t, ns, podNames(3), map[string]int{target: records})
-			log, err := kubectl("-n", ns, "logs", "-l", "arcadedb.com/run-uid="+string(r.UID), "--tail=-1")
-			if err != nil {
-				t.Fatalf("read the log of the worker: %v: %s", err, log)
-			}
-			if strings.Contains(log, "connection lost before the answer") {
+			if strings.Contains(workerLog(t, r), answerLost) {
 				return
 			}
 			t.Logf("%s: the server had answered before it died", r.Name)
@@ -368,7 +393,7 @@ func TestPreUpgradeBackupAndUpgrade(t *testing.T) {
 		spec.Backup = &v1alpha1.BackupDefaults{Destination: destination()}
 		spec.UpgradePolicy.PreUpgradeBackup = true
 	})
-	setS3Secret(t, ns, "e2e-this-is-not-the-secret")
+	setS3Secret(t, ns, s3WrongSecret)
 	waitAvailable(t, ns, 3)
 	createDatabase(t, ns, orders, 100, 100)
 	pods := podIdentities(t, ns)
@@ -402,6 +427,7 @@ func TestPreUpgradeBackupAndUpgrade(t *testing.T) {
 		t.Errorf("taking the broken image back made a backup: there are %d", n)
 	}
 
+	operatorLog := followOperatorLog(t)
 	patchCluster(t, ns, fmt.Sprintf(`{"spec":{"image":%q}}`, backupUpgradeImage))
 	var b *v1alpha1.ArcadeDBBackup
 	waitFor(t, runTimeout, "a running backup", func() (bool, string) {
@@ -412,6 +438,11 @@ func TestPreUpgradeBackupAndUpgrade(t *testing.T) {
 		return false, fmt.Sprintf("%d backups", len(backups))
 	})
 	startOperator := stopOperator(t)
+	log := operatorLog()
+	if !strings.Contains(log, b.Name) || !strings.Contains(log, "Stopping and waiting for") {
+		t.Errorf("the log of the stopped operator is not complete, it has %d bytes", len(log))
+	}
+	noSecretIn(t, "the log of the stopped operator", log, s3WrongSecret)
 	waitFor(t, runTimeout, "the end of the Job of the backup", func() (bool, string) {
 		jobs := jobsOf(t, b)
 		return len(jobs) == 1 && jobs[0].Status.Succeeded == 1, fmt.Sprintf("%d Jobs", len(jobs))
@@ -446,7 +477,17 @@ func TestPreUpgradeBackupAndUpgrade(t *testing.T) {
 	}
 	checkRecords(t, ns, podNames(3), map[string]int{orders: 100})
 	noArchiveLeft(t, ns, 3)
-	noSecretShown(t, ns)
+	noSecretShown(t, ns, s3WrongSecret)
+}
+
+// workerLog returns what the workers of a run have logged.
+func workerLog(t *testing.T, run client.Object) string {
+	t.Helper()
+	log, err := kubectl("-n", run.GetNamespace(), "logs", "-l", "arcadedb.com/run-uid="+string(run.GetUID()), "--tail=-1")
+	if err != nil {
+		t.Fatalf("read the log of the worker: %v: %s", err, log)
+	}
+	return log
 }
 
 // setDefaultDestination sets spec.backup of the cluster to the test bucket.

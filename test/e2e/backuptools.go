@@ -31,6 +31,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -61,6 +62,11 @@ const (
 	s3AdminSecret    = "e2e-admin-fake-secret-value"
 	s3OperatorID     = "e2e-operator-id"
 	s3OperatorSecret = "e2e-operator-fake-secret-value"
+	// The identity that may write run.json and no archive.
+	s3NoArchiveID     = "e2e-no-archive-id"
+	s3NoArchiveSecret = "e2e-no-archive-fake-secret-value"
+	// s3WrongSecret belongs to no identity.
+	s3WrongSecret = "e2e-this-is-not-the-secret"
 	// s3SecretName is the Secret with the keys of the operator, in the namespace of each test.
 	s3SecretName = "s3-credentials"
 	s3Prefix     = "e2e"
@@ -90,13 +96,18 @@ func fetchesLocalURLs(spec *v1alpha1.ArcadeDBClusterSpec) {
 // setS3Secret creates or changes the Secret with the keys of the operator. Only the right secret gives access.
 func setS3Secret(t *testing.T, ns, secret string) {
 	t.Helper()
+	setS3Keys(t, ns, s3OperatorID, secret)
+}
+
+func setS3Keys(t *testing.T, ns, id, secret string) {
+	t.Helper()
 	obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: s3SecretName}}
 	if err := k8s.Delete(context.Background(), obj); client.IgnoreNotFound(err) != nil {
 		t.Fatal(err)
 	}
 	obj = &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: s3SecretName},
-		StringData: map[string]string{"accessKeyId": s3OperatorID, "secretAccessKey": secret},
+		StringData: map[string]string{"accessKeyId": id, "secretAccessKey": secret},
 	}
 	if err := k8s.Create(context.Background(), obj); err != nil {
 		t.Fatal(err)
@@ -485,8 +496,9 @@ func claimReleased(t *testing.T, ns string) {
 var secretPattern = regexp.MustCompile(`X-Amz-(Signature|Credential|Security-Token)=[^<]`)
 
 // noSecretShown checks that no credentials and no presigned URL are in the log of the operator or of a worker, in an
-// Event, in the status of a run, or in anything a run creates.
-func noSecretShown(t *testing.T, ns string) {
+// Event, in the status of a run, or in anything a run creates. used are S3 secrets the test gave to ns, besides the one
+// of the operator.
+func noSecretShown(t *testing.T, ns string, used ...string) {
 	t.Helper()
 	for what, args := range map[string][]string{
 		"the operator log": {"-n", operatorNS, "logs", "deploy/arcadedb-operator", "--tail=-1"},
@@ -499,13 +511,41 @@ func noSecretShown(t *testing.T, ns string) {
 		if err != nil {
 			t.Fatalf("read %s: %v: %s", what, err, out)
 		}
-		for _, secret := range []string{s3OperatorSecret, s3AdminSecret, rootPassword} {
-			if strings.Contains(out, secret) {
-				t.Errorf("%s shows the secret %q", what, secret)
-			}
+		noSecretIn(t, what, out, used...)
+	}
+}
+
+func noSecretIn(t *testing.T, what, text string, used ...string) {
+	t.Helper()
+	for _, secret := range append([]string{s3OperatorSecret, s3AdminSecret, rootPassword}, used...) {
+		if strings.Contains(text, secret) {
+			t.Errorf("%s shows the secret %q", what, secret)
 		}
-		if at := secretPattern.FindStringIndex(out); at != nil {
-			t.Errorf("%s shows a presigned URL: %s", what, out[max(0, at[0]-100):at[1]])
+	}
+	if at := secretPattern.FindStringIndex(text); at != nil {
+		t.Errorf("%s shows a presigned URL: %s", what, text[max(0, at[0]-100):at[1]])
+	}
+}
+
+// followOperatorLog reads the log of the operator pod until the pod ends, which takes the log with it. The returned
+// function waits for that end.
+func followOperatorLog(t *testing.T) (wholeLog func() string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var out bytes.Buffer
+	cmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "-n", operatorNS,
+		"logs", "-f", operatorDeploy, "--tail=-1")
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("follow the operator log: %v", err)
+	}
+	return func() string {
+		t.Helper()
+		defer time.AfterFunc(time.Minute, cancel).Stop()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("follow the operator log: %v: %s", err, out.String()[max(0, out.Len()-500):])
 		}
+		return out.String()
 	}
 }
