@@ -1,0 +1,168 @@
+{
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "db",
+      "app.kubernetes.io/managed-by": "arcadedb-operator",
+      "app.kubernetes.io/name": "arcadedb"
+    }
+  },
+  "spec": {
+    "volumes": [
+      {
+        "name": "credentials",
+        "secret": {
+          "secretName": "creds",
+          "items": [
+            {
+              "key": "rootPassword",
+              "path": "rootPassword"
+            }
+          ]
+        }
+      },
+      {
+        "name": "log",
+        "emptyDir": {}
+      },
+      {
+        "name": "tmp",
+        "emptyDir": {}
+      }
+    ],
+    "containers": [
+      {
+        "name": "arcadedb",
+        "image": "arcadedata/arcadedb:26.12.1",
+        "command": [
+          "bin/server.sh",
+          "-Darcadedb.dumpConfigAtStartup=true",
+          "-Darcadedb.server.name=$(HOSTNAME)",
+          "-Darcadedb.server.httpIncomingPort=2480",
+          "-Darcadedb.server.rootPasswordPath=/etc/arcadedb/secrets/rootPassword",
+          "-Darcadedb.server.configDirectory=/home/arcadedb/data/config",
+          "-Darcadedb.server.databaseDirectory=/home/arcadedb/data/databases",
+          "-Darcadedb.server.backupDirectory=/home/arcadedb/data/backups",
+          "-Darcadedb.server.readinessRequiresHA=true",
+          "-Darcadedb.ha.enabled=true",
+          "-Darcadedb.ha.k8s=true",
+          "-Darcadedb.ha.k8sSuffix=.db-headless.ns.svc.cluster.local",
+          "-Darcadedb.ha.serverList=db-0.db-headless.ns.svc.cluster.local:2434:2480,db-1.db-headless.ns.svc.cluster.local:2434:2480,db-2.db-headless.ns.svc.cluster.local:2434:2480",
+          "-Darcadedb.ha.raftPort=2434",
+          "-Darcadedb.ha.raftStorageDirectory=/home/arcadedb/data/raft",
+          "-Darcadedb.ha.clusterName=db",
+          "-Dfoo=bar",
+          "-Darcadedb.ha.clusterToken=from-extra-args",
+          "-Xmx2g"
+        ],
+        "ports": [
+          {
+            "name": "http",
+            "containerPort": 2480,
+            "protocol": "TCP"
+          },
+          {
+            "name": "rpc",
+            "containerPort": 2434,
+            "protocol": "TCP"
+          }
+        ],
+        "env": [
+          {
+            "name": "HOSTNAME",
+            "valueFrom": {
+              "fieldRef": {
+                "fieldPath": "metadata.name"
+              }
+            }
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "data",
+            "mountPath": "/home/arcadedb/data"
+          },
+          {
+            "name": "credentials",
+            "readOnly": true,
+            "mountPath": "/etc/arcadedb/secrets"
+          },
+          {
+            "name": "log",
+            "mountPath": "/home/arcadedb/log"
+          },
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          }
+        ],
+        "livenessProbe": {
+          "httpGet": {
+            "path": "/api/v1/health",
+            "port": "http"
+          }
+        },
+        "readinessProbe": {
+          "httpGet": {
+            "path": "/api/v1/ready",
+            "port": "http"
+          }
+        },
+        "startupProbe": {
+          "httpGet": {
+            "path": "/api/v1/health",
+            "port": "http"
+          },
+          "periodSeconds": 10,
+          "failureThreshold": 60
+        },
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "terminationGracePeriodSeconds": 60,
+    "securityContext": {
+      "runAsUser": 1000,
+      "runAsGroup": 1000,
+      "runAsNonRoot": true,
+      "fsGroup": 1000,
+      "fsGroupChangePolicy": "OnRootMismatch",
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    },
+    "topologySpreadConstraints": [
+      {
+        "maxSkew": 1,
+        "topologyKey": "topology.kubernetes.io/zone",
+        "whenUnsatisfiable": "ScheduleAnyway",
+        "labelSelector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "db",
+            "app.kubernetes.io/managed-by": "arcadedb-operator",
+            "app.kubernetes.io/name": "arcadedb"
+          }
+        }
+      },
+      {
+        "maxSkew": 1,
+        "topologyKey": "kubernetes.io/hostname",
+        "whenUnsatisfiable": "ScheduleAnyway",
+        "labelSelector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "db",
+            "app.kubernetes.io/managed-by": "arcadedb-operator",
+            "app.kubernetes.io/name": "arcadedb"
+          }
+        }
+      }
+    ]
+  }
+}

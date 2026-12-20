@@ -250,7 +250,7 @@ func main() {
 		Arcade: func(user, password string) arcade.ArcadeClient {
 			return arcade.NewDriversClient(user, password, nil)
 		},
-		Endpoint: resources.PodEndpoint,
+		Endpoint: memberEndpoint,
 		Now:      time.Now,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbcluster")
@@ -264,7 +264,7 @@ func main() {
 		Arcade: func(user, password string) arcade.BackupClient {
 			return arcade.NewDriversClient(user, password, nil)
 		},
-		Endpoint:    resources.PodEndpoint,
+		Endpoint:    memberEndpoint,
 		Now:         time.Now,
 		WorkerImage: image,
 	}
@@ -302,4 +302,9 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// memberEndpoint is the base URL of a member. All of them serve plain HTTP.
+func memberEndpoint(c *arcadedbv1alpha1.ArcadeDBCluster, ordinal int32) string {
+	return resources.PodEndpoint(c, ordinal, false)
 }

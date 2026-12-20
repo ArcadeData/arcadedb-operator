@@ -30,6 +30,8 @@ const (
 	RootPasswordKey = "rootPassword"
 	// HTTPPort is the ArcadeDB HTTP port.
 	HTTPPort int32 = 2480
+	// HTTPSPort is the ArcadeDB HTTPS port.
+	HTTPSPort int32 = 2490
 	// RaftPort is the ArcadeDB Raft (rpc) port.
 	RaftPort int32 = 2434
 )
@@ -52,7 +54,18 @@ func Labels(c *v1alpha1.ArcadeDBCluster) map[string]string {
 // HeadlessName is the name of the headless Service.
 func HeadlessName(c *v1alpha1.ArcadeDBCluster) string { return c.Name + "-headless" }
 
-// PodEndpoint is the HTTP base URL of the pod with the given ordinal.
-func PodEndpoint(c *v1alpha1.ArcadeDBCluster, ordinal int32) string {
-	return fmt.Sprintf("http://%s-%d.%s.%s.svc:%d", c.Name, ordinal, HeadlessName(c), c.Namespace, HTTPPort)
+// PodNames are the DNS names the pod with the given ordinal is reached by: the operator uses the first one, the members
+// the second.
+func PodNames(c *v1alpha1.ArcadeDBCluster, ordinal int32) []string {
+	name := fmt.Sprintf("%s-%d.%s.%s.svc", c.Name, ordinal, HeadlessName(c), c.Namespace)
+	return []string{name, name + ".cluster.local"}
+}
+
+// PodEndpoint is the HTTP or HTTPS base URL of the pod with the given ordinal.
+func PodEndpoint(c *v1alpha1.ArcadeDBCluster, ordinal int32, https bool) string {
+	scheme, port := "http", HTTPPort
+	if https {
+		scheme, port = "https", HTTPSPort
+	}
+	return fmt.Sprintf("%s://%s:%d", scheme, PodNames(c, ordinal)[0], port)
 }

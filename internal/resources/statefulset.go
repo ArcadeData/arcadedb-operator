@@ -18,6 +18,7 @@ package resources
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -61,7 +62,7 @@ func serverList(c *v1alpha1.ArcadeDBCluster) string {
 	return strings.Join(hosts, ",")
 }
 
-func serverArgs(c *v1alpha1.ArcadeDBCluster) []string {
+func serverArgs(c *v1alpha1.ArcadeDBCluster, s Settings) []string {
 	backups := dataDir + "/backups"
 	if c.Spec.Storage.BackupsSize != nil {
 		backups = backupsDir
@@ -90,9 +91,7 @@ func serverArgs(c *v1alpha1.ArcadeDBCluster) []string {
 		"-Darcadedb.ha.raftStorageDirectory=" + dataDir + "/raft",
 		"-Darcadedb.ha.clusterName=" + clusterName,
 	}
-	args := make([]string, 0, len(base)+len(c.Spec.HA.ExtraArgs))
-	args = append(args, base...)
-	return append(args, c.Spec.HA.ExtraArgs...)
+	return slices.Concat(base, s.args(), s.extraArgs(c.Spec.HA.ExtraArgs))
 }
 
 func spread(key string, c *v1alpha1.ArcadeDBCluster) corev1.TopologySpreadConstraint {
@@ -124,7 +123,7 @@ func claim(name string, size resource.Quantity, class *string) corev1.Persistent
 
 // StatefulSet renders the cluster's StatefulSet. UpdateStrategy is OnDelete so
 // the operator alone decides the order pods restart in.
-func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
+func StatefulSet(c *v1alpha1.ArcadeDBCluster, s Settings) *appsv1.StatefulSet {
 	// The root filesystem is read-only: everything the server writes outside the
 	// data volume goes to an emptyDir, as it went to the container layer before.
 	mounts := []corev1.VolumeMount{
@@ -147,7 +146,7 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 	replicas := c.Spec.Replicas
 	// The server hands off leadership on shutdown, which needs time.
 	grace := int64(60)
-	return &appsv1.StatefulSet{
+	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: c.Name, Namespace: c.Namespace, Labels: Labels(c)},
 		Spec: appsv1.StatefulSetSpec{
 			Replicas:            &replicas,
@@ -170,9 +169,9 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 					Containers: []corev1.Container{{
 						Name:    ContainerName,
 						Image:   c.EffectiveImage(),
-						Command: serverArgs(c),
+						Command: serverArgs(c, s),
 						Ports: []corev1.ContainerPort{
-							{Name: "http", ContainerPort: HTTPPort, Protocol: corev1.ProtocolTCP},
+							{Name: httpPortName, ContainerPort: HTTPPort, Protocol: corev1.ProtocolTCP},
 							{Name: "rpc", ContainerPort: RaftPort, Protocol: corev1.ProtocolTCP},
 						},
 						Env: []corev1.EnvVar{{
@@ -206,6 +205,8 @@ func StatefulSet(c *v1alpha1.ArcadeDBCluster) *appsv1.StatefulSet {
 			VolumeClaimTemplates: claims,
 		},
 	}
+	s.addTo(&sts.Spec.Template.Spec)
+	return sts
 }
 
 // whenDeleted maps pvcRetention to what the StatefulSet does with the volumes when the cluster is deleted.
@@ -247,5 +248,5 @@ func emptyDir(name string) corev1.Volume {
 }
 
 func httpProbe(path string) *corev1.Probe {
-	return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromString("http")}}}
+	return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromString(httpPortName)}}}
 }

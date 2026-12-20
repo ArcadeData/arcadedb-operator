@@ -459,13 +459,14 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 // applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet. With keepImage the pod
 // template stays as it is, or has that image when somebody deleted the StatefulSet.
 func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster, keepImage string) (*appsv1.StatefulSet, error) {
-	for _, want := range []*corev1.Service{resources.HeadlessService(c), resources.ClientService(c)} {
+	settings := resources.Settings{TokenArgs: resources.TokenArgs(c.Spec.HA.ExtraArgs)}
+	for _, want := range []*corev1.Service{resources.HeadlessService(c, settings), resources.ClientService(c, settings)} {
 		if err := r.applyService(ctx, c, want); err != nil {
 			return nil, err
 		}
 	}
 
-	desired := resources.StatefulSet(c)
+	desired := resources.StatefulSet(c, settings)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
 	// Read uncached: the scale state machine decides on this replica count.
 	op, err := controllerutil.CreateOrUpdate(ctx, readThrough{Client: r.Client, reader: r.reader()}, sts, func() error {
