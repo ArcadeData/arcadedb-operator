@@ -35,6 +35,7 @@ type CA struct {
 	t             testing.TB
 	cert          *x509.Certificate
 	key           crypto.Signer
+	parent        *CA // nil for a root
 	intermediates []byte
 }
 
@@ -45,6 +46,10 @@ type Options struct {
 	NotBefore, NotAfter time.Time
 	// Server auth and client auth by default.
 	Usages []x509.ExtKeyUsage
+	// Digital signature by default. Zero leaves the extension out.
+	KeyUsage *x509.KeyUsage
+	// Replace the ones that the other options make.
+	Extensions []pkix.Extension
 	// A new ECDSA P-256 key by default.
 	Key crypto.Signer
 }
@@ -62,18 +67,25 @@ func NewCA(t testing.TB, name string) *CA {
 	return newRoot(t, name, newKey(t), now.Add(-time.Hour), now.AddDate(10, 0, 0))
 }
 
-// Renew makes a root CA with the same name and key, and another validity.
+// Renew makes a CA with the same name, key and issuer, and another validity.
 func (c *CA) Renew(notBefore, notAfter time.Time) *CA {
 	c.t.Helper()
+	if c.parent != nil {
+		return c.parent.newIntermediate(c.cert.Subject.CommonName, c.key, notBefore, notAfter)
+	}
 	return newRoot(c.t, c.cert.Subject.CommonName, c.key, notBefore, notAfter)
 }
 
 // Intermediate makes a CA signed by this one.
 func (c *CA) Intermediate(name string) *CA {
 	c.t.Helper()
-	key := newKey(c.t)
-	cert := sign(c.t, caTemplate(name, c.cert.NotBefore, c.cert.NotAfter), c.cert, key.Public(), c.key)
-	return &CA{t: c.t, cert: cert, key: key, intermediates: append(certPEM(cert), c.intermediates...)}
+	return c.newIntermediate(name, newKey(c.t), c.cert.NotBefore, c.cert.NotAfter)
+}
+
+func (c *CA) newIntermediate(name string, key crypto.Signer, notBefore, notAfter time.Time) *CA {
+	c.t.Helper()
+	cert := sign(c.t, caTemplate(name, notBefore, notAfter), c.cert, key.Public(), c.key)
+	return &CA{t: c.t, cert: cert, key: key, parent: c, intermediates: append(certPEM(cert), c.intermediates...)}
 }
 
 // PEM is the certificate of the CA.
@@ -93,16 +105,21 @@ func (c *CA) Issue(o Options) Pair {
 	if o.Usages == nil {
 		o.Usages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
 	}
+	keyUsage := x509.KeyUsageDigitalSignature
+	if o.KeyUsage != nil {
+		keyUsage = *o.KeyUsage
+	}
 	if o.Key == nil {
 		o.Key = newKey(c.t)
 	}
 	cert := sign(c.t, &x509.Certificate{
-		Subject:     pkix.Name{CommonName: "arcadedb"},
-		DNSNames:    o.DNSNames,
-		NotBefore:   o.NotBefore,
-		NotAfter:    o.NotAfter,
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: o.Usages,
+		Subject:         pkix.Name{CommonName: "arcadedb"},
+		DNSNames:        o.DNSNames,
+		NotBefore:       o.NotBefore,
+		NotAfter:        o.NotAfter,
+		KeyUsage:        keyUsage,
+		ExtKeyUsage:     o.Usages,
+		ExtraExtensions: o.Extensions,
 	}, c.cert, o.Key.Public(), c.key)
 	der, err := x509.MarshalPKCS8PrivateKey(o.Key)
 	if err != nil {

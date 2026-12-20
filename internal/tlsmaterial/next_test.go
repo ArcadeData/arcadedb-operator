@@ -17,6 +17,8 @@ limitations under the License.
 package tlsmaterial
 
 import (
+	"crypto/x509"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,7 +30,9 @@ func TestNext(t *testing.T) {
 	a1, a2 := a.Issue(tlstest.Options{}), a.Issue(tlstest.Options{})
 	b1, b2 := b.Issue(tlstest.Options{}), b.Issue(tlstest.Options{})
 	// Through an intermediate, which the members send along.
-	i1 := a.Intermediate("intermediate").Issue(tlstest.Options{})
+	intermediate := a.Intermediate("intermediate")
+	i1 := intermediate.Issue(tlstest.Options{})
+	i1Renewed := withRenewedIntermediate(t, i1, intermediate)
 	// Expired, and A renewed with the same key only after that.
 	expired := a.Issue(tlstest.Options{NotBefore: now.Add(-48 * time.Hour), NotAfter: now.Add(-24 * time.Hour)})
 	renewedA := a.Renew(now.Add(-time.Hour), now.AddDate(10, 0, 0))
@@ -53,6 +57,7 @@ func TestNext(t *testing.T) {
 		"CA added to the bundle":       {inUse: side{a1, cas{a}}, source: side{a1, cas{a, b}}, want: side{a1, cas{a, b}}},
 		"renewal via an intermediate":  {inUse: side{a1, cas{a}}, source: side{i1, cas{a}}, want: side{i1, cas{a}}},
 		"renewal from an intermediate": {inUse: side{i1, cas{a}}, source: side{a1, cas{a}}, want: side{a1, cas{a}}},
+		"renewed intermediate only":    {inUse: side{i1, cas{a}}, source: side{i1Renewed, cas{a}}, want: side{i1Renewed, cas{a}}},
 		"renewal after expiry":         {inUse: side{expired, cas{a}}, source: side{a2, cas{a}}, want: side{a2, cas{a}}},
 		"renewal after expiry, CA renewed too": {
 			inUse: side{expired, cas{a}}, source: side{a2, cas{renewedA}}, want: side{a2, cas{renewedA}}},
@@ -82,9 +87,15 @@ func TestNext(t *testing.T) {
 // However often the source changes, the rolls come to an end.
 func TestNextEnds(t *testing.T) {
 	a, b, c := tlstest.NewCA(t, "a"), tlstest.NewCA(t, "b"), tlstest.NewCA(t, "c")
+	intermediate := a.Intermediate("intermediate")
+	leaf := intermediate.Issue(tlstest.Options{})
 	inUse := material(t, a.Issue(tlstest.Options{}), a)
-	for _, ca := range []*tlstest.CA{b, c, a} {
-		source := material(t, ca.Issue(tlstest.Options{}), ca)
+	for _, source := range []*Material{
+		material(t, b.Issue(tlstest.Options{}), b),
+		material(t, c.Issue(tlstest.Options{}), c),
+		material(t, leaf, a),
+		material(t, withRenewedIntermediate(t, leaf, intermediate), a),
+	} {
 		rolls := 0
 		for {
 			next, done := Next(inUse, source, now)
@@ -96,8 +107,15 @@ func TestNextEnds(t *testing.T) {
 			}
 			inUse = next
 		}
-		if !inUse.Chain[0].Equal(source.Chain[0]) {
-			t.Error("the rolls ended without the new leaf")
+		if !slices.EqualFunc(inUse.Chain, source.Chain, (*x509.Certificate).Equal) {
+			t.Error("the rolls ended without the new chain")
 		}
 	}
+}
+
+// withRenewedIntermediate is the same leaf with a renewed certificate of its intermediate.
+func withRenewedIntermediate(t *testing.T, p tlstest.Pair, intermediate *tlstest.CA) tlstest.Pair {
+	t.Helper()
+	renewed := intermediate.Renew(now.Add(-time.Minute), now.AddDate(5, 0, 0))
+	return tlstest.Pair{CertPEM: append(firstCertificate(t, p.CertPEM), renewed.PEM()...), KeyPEM: p.KeyPEM}
 }

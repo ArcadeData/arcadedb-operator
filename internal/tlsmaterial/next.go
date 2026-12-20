@@ -28,7 +28,9 @@ import (
 // A new CA takes two rolls: first every member trusts both CAs, then every member gets the new
 // certificate. The old CA stays until the next renewal.
 func Next(inUse, source *Material, now time.Time) (next *Material, done bool) {
-	if inUse.Chain[0].Equal(source.Chain[0]) && len(union(inUse.CAs, source.CAs)) == len(inUse.CAs) {
+	// The whole chain: the members also send the intermediates, which can be renewed without the leaf.
+	if slices.EqualFunc(inUse.Chain, source.Chain, (*x509.Certificate).Equal) &&
+		len(union(inUse.CAs, source.CAs)) == len(inUse.CAs) {
 		return nil, true
 	}
 	sourceTrusted := source.trustedBy(inUse.CAs, now, x509.ExtKeyUsageAny)

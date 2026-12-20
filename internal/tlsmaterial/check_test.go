@@ -17,9 +17,16 @@ limitations under the License.
 package tlsmaterial
 
 import (
+	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"strings"
 	"testing"
@@ -77,18 +84,95 @@ func TestCheck(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := material(t, tc.pair, tc.ca).Check(Requirements{Now: now, Replication: !tc.noReplication, Names: names})
-			switch {
-			case tc.want == "" && err != nil:
-				t.Errorf("refused: %v", err)
-			case tc.want != "" && err == nil:
-				t.Error("accepted")
-			case tc.want != "" && !strings.Contains(err.Error(), tc.want):
-				t.Errorf("%q does not contain %q", err, tc.want)
-			}
+			assertCheck(t, err, tc.want)
 			if err != nil {
 				assertNoKey(t, err.Error(), tc.pair.KeyPEM)
 			}
 		})
+	}
+}
+
+// The server puts tls.crt in a Java key store, which takes a leaf and then each issuer, nothing else.
+func TestCheckOrderOfChain(t *testing.T) {
+	root := tlstest.NewCA(t, "root")
+	intermediate := root.Intermediate("intermediate")
+	pair := intermediate.Issue(tlstest.Options{})
+	leaf := firstCertificate(t, pair.CertPEM)
+	rootLeaf := firstCertificate(t, root.Issue(tlstest.Options{Key: material(t, pair, root).Key}).CertPEM)
+	unrelated := tlstest.NewCA(t, "unrelated").PEM()
+
+	const refused = "each followed by its issuer"
+	for name, tc := range map[string]struct {
+		chain [][]byte
+		want  string
+	}{
+		"leaf, intermediate":               {chain: [][]byte{leaf, intermediate.PEM()}},
+		"leaf, intermediate, root":         {chain: [][]byte{leaf, intermediate.PEM(), root.PEM()}},
+		"leaf, root":                       {chain: [][]byte{rootLeaf, root.PEM()}},
+		"leaf, root, intermediate":         {chain: [][]byte{leaf, root.PEM(), intermediate.PEM()}, want: refused},
+		"leaf, intermediate, unrelated CA": {chain: [][]byte{leaf, intermediate.PEM(), unrelated}, want: refused},
+		"leaf, leaf, intermediate":         {chain: [][]byte{leaf, leaf, intermediate.PEM()}, want: refused},
+		"root twice":                       {chain: [][]byte{leaf, intermediate.PEM(), root.PEM(), root.PEM()}, want: refused},
+		"root instead of the intermediate": {chain: [][]byte{leaf, root.PEM()}, want: "add the intermediate certificates"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := tlstest.Pair{CertPEM: bytes.Join(tc.chain, nil), KeyPEM: pair.KeyPEM}
+			assertCheck(t, material(t, p, root).Check(Requirements{Now: now, Replication: true}), tc.want)
+		})
+	}
+}
+
+func TestCheckKeyKinds(t *testing.T) {
+	ca := tlstest.NewCA(t, "a")
+	ec := func(curve elliptic.Curve) crypto.Signer {
+		key, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	none, encipherment := x509.KeyUsage(0), x509.KeyUsageKeyEncipherment
+	both := x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
+	// An extension that allows nothing, which x509 reads like a missing one.
+	empty := []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 15}, Critical: true, Value: []byte{3, 1, 0}}}
+
+	const curves, signature = "P-256 or P-384", "digital signature"
+	for name, tc := range map[string]struct {
+		options                tlstest.Options
+		replication, httpsOnly string // a fragment of the message, empty when accepted
+	}{
+		"RSA":                           {options: tlstest.Options{Key: rsaKey}},
+		"P-256":                         {options: tlstest.Options{Key: ec(elliptic.P256())}},
+		"P-384":                         {options: tlstest.Options{Key: ec(elliptic.P384())}},
+		"P-521":                         {options: tlstest.Options{Key: ec(elliptic.P521())}, replication: curves},
+		"P-224":                         {options: tlstest.Options{Key: ec(elliptic.P224())}, replication: curves, httpsOnly: curves},
+		"no key usage":                  {options: tlstest.Options{KeyUsage: &none}},
+		"signature and encipherment":    {options: tlstest.Options{KeyUsage: &both}},
+		"key usage without a signature": {options: tlstest.Options{KeyUsage: &encipherment}, replication: signature, httpsOnly: signature},
+		"key usage that allows nothing": {options: tlstest.Options{Extensions: empty}, replication: signature, httpsOnly: signature},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := material(t, ca.Issue(tc.options), ca)
+			assertCheck(t, m.Check(Requirements{Now: now, Replication: true}), tc.replication)
+			assertCheck(t, m.Check(Requirements{Now: now}), tc.httpsOnly)
+		})
+	}
+}
+
+// assertCheck expects an error with the fragment, or none when it is empty.
+func assertCheck(t *testing.T, err error, want string) {
+	t.Helper()
+	switch {
+	case want == "" && err != nil:
+		t.Errorf("refused: %v", err)
+	case want != "" && err == nil:
+		t.Errorf("accepted, want %q", want)
+	case want != "" && !strings.Contains(err.Error(), want):
+		t.Errorf("%q does not contain %q", err, want)
 	}
 }
 

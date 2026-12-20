@@ -17,15 +17,22 @@ limitations under the License.
 package tlsmaterial
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
+
+var keyUsageOID = asn1.ObjectIdentifier{2, 5, 29, 15}
 
 // Requirements of a cluster on its certificate.
 type Requirements struct {
@@ -39,6 +46,9 @@ type Requirements struct {
 // Check returns nil when the members can use the material. The error is for the user.
 func (m *Material) Check(r Requirements) error {
 	if err := m.checkKey(); err != nil {
+		return err
+	}
+	if err := m.checkKeyUse(r.Replication); err != nil {
 		return err
 	}
 	leaf := m.Chain[0]
@@ -76,6 +86,28 @@ func (m *Material) checkKey() error {
 	return nil
 }
 
+// checkKeyUse refuses the keys that Java takes and then cannot do TLS with.
+func (m *Material) checkKeyUse(replication bool) error {
+	if key, ok := m.Key.(*ecdsa.PrivateKey); ok {
+		switch key.Curve {
+		case elliptic.P256(), elliptic.P384():
+		case elliptic.P521():
+			if replication {
+				return errors.New("replication cannot use an ECDSA P-521 key: use P-256 or P-384, or RSA")
+			}
+		default:
+			return fmt.Errorf("the server cannot use an ECDSA %s key: use P-256 or P-384, or RSA", key.Curve.Params().Name)
+		}
+	}
+	// Without the extension every usage is allowed. KeyUsage alone does not tell that from an empty extension.
+	leaf := m.Chain[0]
+	restricted := slices.ContainsFunc(leaf.Extensions, func(e pkix.Extension) bool { return e.Id.Equal(keyUsageOID) })
+	if restricted && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return errors.New("the certificate in tls.crt must allow the key usage digital signature")
+	}
+	return nil
+}
+
 func (m *Material) checkChain(r Requirements) error {
 	if !m.trustedBy(m.CAs, r.Now, x509.ExtKeyUsageAny) {
 		if m.trustedByIgnoringTime(m.CAs) {
@@ -84,6 +116,10 @@ func (m *Material) checkChain(r Requirements) error {
 		return errors.New("the certificate in tls.crt does not chain to ca.crt: " +
 			"add the intermediate certificates to tls.crt, or its CA to ca.crt")
 	}
+	if !inOrder(m.Chain) {
+		return errors.New("tls.crt must hold the server certificate first, then the intermediates, " +
+			"each followed by its issuer, and nothing else")
+	}
 	if !m.trustedBy(m.CAs, r.Now, x509.ExtKeyUsageServerAuth) {
 		return errors.New("the certificate in tls.crt must allow the usage server auth")
 	}
@@ -91,6 +127,19 @@ func (m *Material) checkChain(r Requirements) error {
 		return errors.New("the certificate in tls.crt must allow the usage client auth, which replication needs")
 	}
 	return nil
+}
+
+// inOrder tells whether each certificate is issued by the next one, with none repeated. Verify takes them
+// in any order and ignores extra ones, but the Java key store of the Raft TLS refuses such a chain.
+func inOrder(chain []*x509.Certificate) bool {
+	for i, issuer := range chain[1:] {
+		cert := chain[i]
+		if slices.ContainsFunc(chain[:i+1], issuer.Equal) ||
+			!bytes.Equal(cert.RawIssuer, issuer.RawSubject) || cert.CheckSignatureFrom(issuer) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // Covers tells whether the certificate is valid for a DNS name, listed or by a wildcard.
