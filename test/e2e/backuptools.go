@@ -311,6 +311,15 @@ func createDatabase(t *testing.T, ns, db string, records, payload int) {
 	}
 }
 
+func dropDatabase(t *testing.T, ns, db string) {
+	t.Helper()
+	pf := startPortForward(t, ns, "pod/"+getCluster(t, ns).Status.Leader)
+	defer pf.stop()
+	if err := request(pf.url(), "/api/v1/server", map[string]any{commandKey: "drop database " + db}, nil); err != nil {
+		t.Fatalf("drop database %q: %v", db, err)
+	}
+}
+
 // checkRecords checks on every pod that each database has the given number of records. A member may still be catching
 // up, so each gets a while.
 func checkRecords(t *testing.T, ns string, pods []string, want map[string]int) {

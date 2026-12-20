@@ -346,7 +346,8 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 		// What the status says must be true, whatever the server did at that moment. The server can have answered before
 		// it died, and a restore may fail when the second command meets a cluster that has not settled. So this goes on
 		// until a restore has lost its answer, which the log of the worker says, and has succeeded.
-		for try := range 4 {
+		// About every second server had answered, which costs half a minute.
+		for try := range 8 {
 			target := fmt.Sprintf("copy%d", try)
 			r := restoreAndKill(t, ns, db, target)
 			// The worker looks ten minutes for what the lost command did before it sends another one.
@@ -376,6 +377,7 @@ func TestLeaderChangeDuringABackup(t *testing.T) {
 				return
 			}
 			t.Logf("%s: the server had answered before it died", r.Name)
+			dropDatabase(t, ns, target) // it has 200 MiB on every member
 		}
 		t.Error("no restore lost its answer")
 	})
