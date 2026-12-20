@@ -43,6 +43,7 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/security"
 	"github.com/ArcadeData/arcadedb-operator/internal/status"
 )
 
@@ -196,12 +197,8 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	// stored: the schedules are no reason to stop looking after the members.
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
 
-	// Scale and upgrade may mark the cluster Degraded again for a reason of their own.
-	scaleDone, err := r.reconcileScale(ctx, c, sts, cl)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	upgradeDone, resumed, err := r.upgradeBehindGate(ctx, c, sts, cl, gate)
+	// Scale and upgrade may mark the cluster Degraded again for a reason of their own. A full restart takes their place.
+	scaleDone, upgradeDone, resumed, err := r.restartScaleOrUpgrade(ctx, c, sts, cl, gate)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -222,7 +219,11 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	}
 	// One-shot annotations are consumed only once the status that used them is stored.
-	if consumed := consumedAnnotations(orig, c, resumed); len(consumed) > 0 {
+	consumed := consumedAnnotations(orig, c, resumed)
+	if sec.dropAllowance {
+		consumed = append(consumed, security.AnnotationAllowFullRestart)
+	}
+	if len(consumed) > 0 {
 		if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -234,6 +235,20 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	after := r.nextLook(c, problem, scaleDone && upgradeDone, lookAgain)
 	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
 	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise.
+func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet,
+	cl arcade.ArcadeClient, gate upgradeGate) (scaleDone, upgradeDone, resumed bool, err error) {
+	if c.Status.FullRestart != nil {
+		done, err := r.reconcileFullRestart(ctx, c, sts)
+		return done, true, false, err
+	}
+	if scaleDone, err = r.reconcileScale(ctx, c, sts, cl); err != nil {
+		return false, false, false, err
+	}
+	upgradeDone, resumed, err = r.upgradeBehindGate(ctx, c, sts, cl, gate)
+	return scaleDone, upgradeDone, resumed, err
 }
 
 // initialPeersFollow reports whether the initial peers are to be set to the replicas of the spec: when they are not known, and
@@ -309,7 +324,11 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	if err != nil || !sec.ready {
 		return nil, gate, sec, stored, err
 	}
-	sts, err = r.applyOwned(ctx, c, live, sec, gate.image)
+	keep := gate.image
+	if sec.keepTemplate {
+		keep = templateImage(live)
+	}
+	sts, err = r.applyOwned(ctx, c, live, sec, keep)
 	return sts, gate, sec, stored, err
 }
 

@@ -75,7 +75,7 @@ func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBClu
 }
 
 // runBlocked returns why ref may not hold the claim on the cluster now, or "": another run holds it, pods are being
-// removed or upgraded, or such a change waits for the run before this one and goes first, so that a queue of runs cannot
+// removed, upgraded or restarted all at once, or such a change waits for the run before this one and goes first, so that a queue of runs cannot
 // hold it up. A paused upgrade restarts nothing, so it does not block. The backup before an upgrade goes ahead of both the
 // upgrade and every other run. This is the only place that decides it.
 func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {
@@ -86,11 +86,15 @@ func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg s
 		return reasonWaitingForScaleDown, "waiting for the scale-down of the cluster to finish"
 	case c.Status.Upgrade != nil && !paused(c):
 		return reasonWaitingForUpgrade, "waiting for the upgrade of the cluster to finish"
+	case restartRuns(c):
+		return reasonWaitingForFullRestart, "waiting for the full restart of the cluster to finish"
 	case c.Status.ActiveRun != nil:
 		// ref holds the claim already: what waits, waits for it.
 		return "", ""
 	case waitsForRun(c, v1alpha1.ConditionProgressing):
 		return reasonWaitingForScaleDown, "the scale-down of the cluster goes first"
+	case waitsForRun(c, v1alpha1.ConditionTLSReady):
+		return reasonWaitingForFullRestart, "the full restart of the cluster goes first"
 	case isPreUpgradeBackup(c, ref):
 		// The upgrade waits for this one.
 		return "", ""

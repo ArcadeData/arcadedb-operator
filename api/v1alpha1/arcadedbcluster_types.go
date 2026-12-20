@@ -53,9 +53,10 @@ const (
 
 // Steps of status.fullRestart.
 const (
-	// FullRestartStopping: every member is being stopped, the StatefulSet is scaled to zero.
+	// FullRestartStopping: the members that do not run the new template are about to be stopped, all at once. The
+	// StatefulSet keeps its replicas: members that still stop while others start cannot form a second majority.
 	FullRestartStopping = "Stopping"
-	// FullRestartStarting: the StatefulSet is scaled back up and runs on the new settings.
+	// FullRestartStarting: every member was stopped, and they start on the new template.
 	FullRestartStarting = "Starting"
 )
 
@@ -335,11 +336,17 @@ type FullRestartState struct {
 	// +kubebuilder:validation:Enum=Stopping;Starting
 	Step string `json:"step"`
 
+	// revision is the pod template revision the members start on. It is recorded before a member is stopped, and the
+	// pod template stays as it is from then on, until the restart has succeeded or another one replaces it.
+	// +optional
+	Revision string `json:"revision,omitempty"`
+
 	// startedAt is when the current step started.
 	// +optional
 	StartedAt metav1.Time `json:"startedAt,omitzero"`
 
-	// failed is true when the restart did not succeed and is being undone.
+	// failed is true when the members were not back within upgradePolicy.stepTimeout. Members that come back later still
+	// complete the restart; until then any change of the spec, with the annotation, starts another one.
 	// +optional
 	Failed bool `json:"failed,omitempty"`
 }

@@ -894,12 +894,13 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.get().Status.TLS.HTTPS).To(BeTrue())
 			Expect(e.get().Status.TLS.Replication).To(BeFalse())
 
-			By("without a full restart nothing stops, also with the annotation")
+			By("the replication follows by a full restart, once allowed")
 			e.writes = nil
 			e.annotate(allowFullRestart)
 			e.settle()
-			e.expectTLSReady("RestartRequired", "full restart")
-			Expect(e.deletes()).To(BeEmpty())
+			e.expectTLSReady("AsExpected", "in use")
+			Expect(e.deletes()).To(ConsistOf("X-0", "X-1", "X-2"))
+			Expect(e.get().Status.TLS.Replication).To(BeTrue())
 		})
 
 		It("goes on after a stop between any two writes", func() {
@@ -1074,13 +1075,13 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.get().Annotations).NotTo(HaveKey(allowDisruptive))
 		})
 
-		It("changes nothing on one member yet, and says so", func() {
+		It("restarts one member once, with everything, without the annotation", func() {
 			e.running(1)
 			e.edit(e.withTLS)
 			e.settle()
-			e.expectTLSReady("RestartRequired", "full restart")
-			Expect(e.deletes()).To(BeEmpty())
-			Expect(e.templates).To(Equal([]string{""}))
+			e.expectTLSReady("AsExpected", "in use")
+			Expect(e.deletes()).To(Equal([]string{"X-0"}))
+			Expect(e.templates).To(Equal([]string{"", e.get().Status.TLS.SecretName}))
 		})
 
 		It("makes no request about TLS without it, and keeps the template", func() {

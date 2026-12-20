@@ -1,0 +1,345 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial/tlstest"
+)
+
+var _ = Describe("Full restart", func() {
+	var e *tlsEnv
+	BeforeEach(func() { e = newTLSEnv() })
+
+	// step is one tick, and the writes of its reconcile.
+	step := func() []string {
+		GinkgoHelper()
+		before := len(e.writes)
+		e.tick()
+		return e.writes[before:]
+	}
+	withReplicationAllowed := func(c *v1alpha1.ArcadeDBCluster) {
+		e.withTLS(c)
+		c.Annotations[allowFullRestart] = annotationOn
+	}
+	expectPodsServe := func(https, replication bool) {
+		GinkgoHelper()
+		Expect(e.pods()).NotTo(BeEmpty())
+		for name, p := range e.pods() {
+			h, r := servesTLS(p.Spec)
+			Expect([]bool{h, r}).To(Equal([]bool{https, replication}), name)
+		}
+	}
+	setDown := func(down bool, members int) {
+		for i := range members {
+			e.down[i] = down
+		}
+	}
+	// failRestart starts a full restart that turns the replication on and lets it fail: no member comes back in time.
+	failRestart := func() {
+		GinkgoHelper()
+		e.running(3, e.withHTTPSOnly)
+		e.edit(withReplicationAllowed)
+		setDown(true, 3)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+	}
+
+	It("turns the replication on: the status, then the template, then every member at once, then done once all are back", func() {
+		e.running(3, e.withHTTPSOnly)
+		e.edit(withReplicationAllowed)
+
+		writes := step()
+		Expect(writes).To(ContainElements("status X", "update StatefulSet X"))
+		Expect(slices.Index(writes, "status X")).To(BeNumerically("<", slices.Index(writes, "update StatefulSet X")), "%v", writes)
+		Expect(e.deletes()).To(BeEmpty())
+		f := e.get().Status.FullRestart
+		Expect(f).NotTo(BeNil())
+		Expect(f.Kind).To(Equal("Replication"))
+		Expect(f.Step).To(Equal("Stopping"))
+		Expect(f.PreviousTLS.Replication).To(BeFalse())
+		Expect(e.get().Status.TLS.Replication).To(BeTrue())
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart), "gone once the start is stored")
+		_, replication := servesTLS(e.sts().Spec.Template.Spec)
+		Expect(replication).To(BeTrue())
+
+		var stops []string
+		e.while(func() bool { return len(stops) == 0 }, func() {
+			for _, w := range step() {
+				if strings.HasPrefix(w, "delete Pod ") {
+					stops = append(stops, w)
+				}
+			}
+		})
+		Expect(stops).To(ConsistOf("delete Pod X-0", "delete Pod X-1", "delete Pod X-2"), "in one reconcile")
+		Expect(e.get().Status.FullRestart.Step).To(Equal("Starting"))
+		Expect(e.condition("Upgrading").Reason).To(Equal("FullRestart"))
+
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		expectPodsServe(true, true)
+		e.expectAvailable()
+		e.expectTLSReady("AsExpected", "in use")
+		Expect(e.condition("Upgrading").Status).To(Equal(metav1.ConditionFalse))
+		Expect(e.events()).To(And(ContainSubstring("Normal FullRestartStarted"), ContainSubstring("Normal FullRestartComplete")))
+	})
+
+	It("waits for the annotation with the settings in use, also for a pod that restarts by itself", func() {
+		e.running(3, e.withHTTPSOnly)
+		e.edit(e.withTLS)
+		e.settle()
+		e.expectTLSReady("RestartRequired", allowFullRestart)
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.get().Status.FullRestart).To(BeNil())
+
+		Expect(k8sClient.Delete(ctx, e.pods()[e.pod(1)])).To(Succeed())
+		e.settle()
+		expectPodsServe(true, false)
+		Expect(e.deletes()).To(BeEmpty())
+	})
+
+	It("waits for a running backup, then holds back the runs queued behind it, also while it restarts", func() {
+		e.running(3, e.withHTTPSOnly)
+		b := &v1alpha1.ArcadeDBBackup{ObjectMeta: metav1.ObjectMeta{Name: e.name + "-b", Namespace: testNamespace},
+			Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+		b.Status.Phase = v1alpha1.PhaseRunning
+		Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
+		c := e.get()
+		c.Status.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+
+		e.edit(withReplicationAllowed)
+		e.settle()
+		e.expectTLSReady("WaitingForRun", b.Name)
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Annotations).To(HaveKey(allowFullRestart), "it waits for the run")
+
+		c = e.get()
+		c.Status.ActiveRun = nil
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		queued := v1alpha1.RunRef{Kind: kindBackup, Name: "queued", UID: "q"}
+		reason, msg := runBlocked(e.get(), queued)
+		Expect(reason).To(Equal("WaitingForFullRestart"))
+		Expect(msg).To(ContainSubstring("goes first"))
+
+		e.tick()
+		Expect(e.get().Status.FullRestart).NotTo(BeNil())
+		reason, msg = runBlocked(e.get(), queued)
+		Expect(reason).To(Equal("WaitingForFullRestart"))
+		Expect(msg).To(ContainSubstring("to finish"))
+
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		reason, _ = runBlocked(e.get(), queued)
+		Expect(reason).To(BeEmpty())
+	})
+
+	It("goes on after a stop between any two writes, without stopping a member that runs the new template", func() {
+		e.running(3, e.withHTTPSOnly)
+		e.stopAfterWrite = true
+		e.edit(withReplicationAllowed)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(ConsistOf("X-0", "X-1", "X-2"))
+		expectPodsServe(true, true)
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		e.expectAvailable()
+	})
+
+	It("fails when the members are not back within the step timeout, and completes when they come back later", func() {
+		failRestart()
+		deg := e.condition("Degraded")
+		Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+		Expect(deg.Reason).To(Equal("FullRestartFailed"))
+		Expect(deg.Message).To(ContainSubstring(allowFullRestart))
+		Expect(e.events()).To(ContainSubstring("Warning FullRestartFailed"))
+
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+		expectPodsServe(true, true)
+		Expect(e.deletes()).To(HaveLen(3))
+	})
+
+	It("restores the settings of before by another full restart after a failure, though the cluster is not Available", func() {
+		failRestart()
+		template := e.sts().Spec.Template
+
+		By("without the annotation the template stays")
+		e.edit(e.withHTTPSOnly)
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.sts().Spec.Template).To(Equal(template))
+		e.expectTLSReady("RestartRequired", allowFullRestart)
+		Expect(e.condition("Available").Status).NotTo(Equal(metav1.ConditionTrue))
+
+		By("with it")
+		e.annotate(allowFullRestart)
+		e.tick()
+		f := e.get().Status.FullRestart
+		Expect(f).NotTo(BeNil())
+		Expect(f.Failed).To(BeFalse())
+		Expect(f.Kind).To(Equal("Replication"))
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsServe(true, false)
+		Expect(e.get().Status.TLS.Replication).To(BeFalse())
+		e.expectAvailable()
+	})
+
+	It("does not wait for a scale-down of the same edit after a failure: the scale-down follows the restart", func() {
+		failRestart()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			e.withHTTPSOnly(c)
+			c.Spec.Replicas = 2
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		Expect(e.get().Status.ScaleDown).To(BeNil())
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+		expectPodsServe(true, false)
+	})
+
+	It("takes another image as the fix after a failure, with the annotation only", func() {
+		failRestart()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+		for range 3 {
+			e.tick()
+		}
+		Expect(templateImage(e.sts())).To(Equal(testImage))
+		e.expectTLSReady("RestartRequired", allowFullRestart)
+
+		e.annotate(allowFullRestart)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		Expect(templateImage(e.sts())).To(Equal(otherImage))
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.LastCompletedImage).To(Equal(otherImage))
+		expectPodsServe(true, true)
+		for _, p := range e.pods() {
+			Expect(p.Spec.Containers[0].Image).To(Equal(otherImage))
+		}
+	})
+
+	It("restarts one member for every change without the annotation, the undo of a failure too", func() {
+		e.running(1)
+		e.edit(e.withTLS)
+		e.settle()
+		Expect(e.deletes()).To(Equal([]string{"X-0"}))
+		expectPodsServe(true, true)
+		Expect(e.get().Status.FullRestart).To(BeNil())
+
+		By("a change that fails")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.TLS = nil })
+		setDown(true, 1)
+		e.while(func() bool { return len(e.deletes()) < 2 }, e.tick)
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+
+		By("and its undo")
+		e.edit(e.withTLS)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		setDown(false, 1)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsServe(true, true)
+		Expect(e.events()).NotTo(ContainSubstring("RestartRequired"))
+	})
+
+	It("replaces an expired certificate of unreachable members with the annotation", func() {
+		e.running(3, e.withTLS)
+		expiry := e.get().Status.TLS.NotAfter.Time
+		e.now = expiry.Add(time.Hour)
+		next := e.issue(e.ca, 3, func(o *tlstest.Options) { o.NotAfter = expiry.Add(90 * 24 * time.Hour) })
+		e.setSource(next)
+		e.fake.Lock()
+		for i := range 3 {
+			e.fake.Errors[e.pod(i)] = errors.New("certificate has expired")
+		}
+		e.fake.Unlock()
+		e.settle()
+		e.expectTLSReady("RestartRequired", "expired")
+		Expect(e.condition("Available").Status).NotTo(Equal(metav1.ConditionTrue))
+		Expect(e.deletes()).To(BeEmpty())
+
+		e.annotate(allowFullRestart)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		Expect(e.get().Status.FullRestart.Kind).To(Equal("Expired"))
+		e.fake.Lock()
+		clear(e.fake.Errors)
+		e.fake.Unlock()
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.TLS.SecretName).To(Equal(copyName(e, next)))
+		for _, p := range e.pods() {
+			Expect(mounted(p.Spec)).To(Equal(copyName(e, next)))
+		}
+		e.expectAvailable()
+		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("removes the annotation when nothing waits for it, and counts it when it comes with the change", func() {
+		e.running(3)
+		e.annotate(allowFullRestart)
+		e.tick()
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		Expect(e.deletes()).To(BeEmpty())
+
+		By("in the same edit as the change: one full restart does everything")
+		e.edit(withReplicationAllowed)
+		e.settle()
+		Expect(e.deletes()).To(HaveLen(3))
+		Expect(e.templates).To(HaveLen(2))
+		Expect(e.events()).NotTo(ContainSubstring("SecurityRollStarted"))
+		expectPodsServe(true, true)
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+
+		By("also with TLS in use")
+		e.annotate(allowFullRestart)
+		e.tick()
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		Expect(e.deletes()).To(HaveLen(3))
+	})
+})

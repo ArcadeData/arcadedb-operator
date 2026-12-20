@@ -511,8 +511,9 @@ spec:
                   members at once until it has succeeded or was undone.
                 properties:
                   failed:
-                    description: failed is true when the restart did not succeed and
-                      is being undone.
+                    description: |-
+                      failed is true when the members were not back within upgradePolicy.stepTimeout. Members that come back later still
+                      complete the restart; until then any change of the spec, with the annotation, starts another one.
                     type: boolean
                   kind:
                     description: kind says which change the restart applies.
@@ -611,6 +612,11 @@ spec:
                         - ExtraArgs
                         type: string
                     type: object
+                  revision:
+                    description: |-
+                      revision is the pod template revision the members start on. It is recorded before a member is stopped, and the
+                      pod template stays as it is from then on, until the restart has succeeded or another one replaces it.
+                    type: string
                   startedAt:
                     description: startedAt is when the current step started.
                     format: date-time

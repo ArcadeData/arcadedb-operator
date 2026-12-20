@@ -37,8 +37,12 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial"
 )
 
-// reasonRestartRequired: a change of TLS waits for somebody to allow the restart it needs.
-const reasonRestartRequired = "RestartRequired"
+const (
+	// reasonRestartRequired: a change of TLS waits for somebody to allow the restart it needs.
+	reasonRestartRequired = "RestartRequired"
+	// waitsForImage: an image change goes first, as its own upgrade.
+	waitsForImage = "the upgrade of the image"
+)
 
 // securityOutcome is what the rest of a reconcile needs to know about TLS and the token.
 type securityOutcome struct {
@@ -52,6 +56,10 @@ type securityOutcome struct {
 	expiry time.Time
 	// stored is the status as it was written, nil when it was not.
 	stored *v1alpha1.ArcadeDBClusterStatus
+	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision.
+	keepTemplate bool
+	// dropAllowance removes the annotation that allows a full restart, once the status is stored: nothing waits for it.
+	dropAllowance bool
 }
 
 // securityState is what one reconcile decides on.
@@ -83,6 +91,17 @@ func (s *securityState) replicas() int32 {
 func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, gate upgradeGate) (
 	securityOutcome, error,
 ) {
+	out, err := r.decideSecurity(ctx, c, live, gate)
+	if f := c.Status.FullRestart; f != nil && f.Revision != "" && live != nil {
+		// Every member starts on the revision of the restart, also one that restarts by itself.
+		out.keepTemplate = true
+	}
+	return out, err
+}
+
+func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, gate upgradeGate) (
+	securityOutcome, error,
+) {
 	s := &securityState{live: live, known: map[string]*tlsmaterial.Material{}}
 	var err error
 	if c.Spec.TLS != nil || c.Status.TLS != nil {
@@ -94,7 +113,7 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	s.inUse = resources.InUse(c, live)
 	isNew := live == nil && len(c.Status.Members) == 0
 	if c.Spec.TLS == nil && (c.Status.TLS == nil || isNew) {
-		return r.withoutTLS(ctx, c, s)
+		return r.withoutTLS(ctx, c, s, gate)
 	}
 
 	if err := r.readSource(ctx, c, s); err != nil {
@@ -112,11 +131,31 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		c.Status.TLS.Source = *c.Spec.TLS.DeepCopy()
 	}
 
+	if restartRuns(c) {
+		// The members are on their way to the settings in use. Nothing else starts before they are back.
+		r.reportTLS(c, s, security.Step{}, "")
+		return securityOutcome{settings: s.inUse, ready: true, expiry: s.expiry(c), dropAllowance: allowanceSet(c)}, nil
+	}
+
 	in := r.planInput(c, s)
-	step := security.Plan(in)
+	step, moves, err := r.afterFailedRestart(ctx, c, s, security.Plan(in), in.Allowed || in.Members == 1)
+	if err != nil {
+		return securityOutcome{}, err
+	}
 	out := securityOutcome{settings: s.inUse, ready: true}
 	waits := ""
-	if step.Mode == security.Roll {
+	switch step.Mode {
+	case security.FullRestart:
+		started, err := r.fullRestart(ctx, c, s, gate, step, in.Expired || in.Failed)
+		switch {
+		case isCopyError(err):
+			r.setTLSReady(c, reasonCertificateInvalid, err.Error())
+		case err != nil:
+			return securityOutcome{}, err
+		case started:
+			out.settings, out.stored = resources.InUse(c, live), c.Status.DeepCopy()
+		}
+	case security.Roll:
 		allowed := false
 		if waits, allowed, err = r.stepWaits(ctx, c, s, gate, step); err != nil {
 			return securityOutcome{}, err
@@ -137,17 +176,31 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		default:
 			r.reportTLS(c, s, step, waits)
 		}
-	} else {
+	default:
 		r.reportTLS(c, s, step, "")
 	}
 	out.hold, out.expiry = holdsImage(c, live), s.expiry(c)
+	out.dropAllowance = allowanceSet(c) && !r.allowanceWaited(c, s, in, moves)
 	return out, nil
 }
 
 // withoutTLS is a cluster that neither has TLS nor wants it. Only one that never started can still have it in the status.
-func (r *ArcadeDBClusterReconciler) withoutTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (securityOutcome, error) {
+func (r *ArcadeDBClusterReconciler) withoutTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate) (securityOutcome, error) {
 	out := securityOutcome{settings: s.inUse, hold: holdsImage(c, s.live), ready: true}
 	meta.RemoveStatusCondition(&c.Status.Conditions, v1alpha1.ConditionTLSReady)
+	if f := c.Status.FullRestart; f != nil {
+		// A restart that turned TLS off, or one of the token.
+		started, moves, err := r.restartWithoutTLS(ctx, c, s, gate)
+		if err != nil {
+			return out, err
+		}
+		if started {
+			out.stored = c.Status.DeepCopy()
+		}
+		out.dropAllowance = allowanceSet(c) && !restartWaitsForAllowance(c, moves)
+		return out, nil
+	}
+	out.dropAllowance = allowanceSet(c)
 	if c.Status.TLS == nil {
 		return out, nil
 	}
@@ -309,7 +362,7 @@ func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.A
 	roll := c.Status.SecurityRoll
 	switch {
 	case gate.closed():
-		return "the upgrade of the image", true, nil
+		return waitsForImage, true, nil
 	case c.Status.FullRestart != nil:
 		return "the full restart", true, nil
 	case c.Status.ScaleDown != nil, c.Status.Upgrade == nil && scaleDownAccepted(c, s.replicas()):
@@ -323,7 +376,7 @@ func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.A
 	case roll != nil && (!halted || !mayReplace(roll.Kind, step.Kind)):
 		return "the rolling restart for " + changeName(roll.Kind), true, nil
 	case imagePending(c, s):
-		return "the upgrade of the image", true, nil
+		return waitsForImage, true, nil
 	case c.Status.Upgrade != nil && !halted:
 		return "the rolling restart that is in progress", true, nil
 	case s.replicas() != 2:
@@ -389,8 +442,7 @@ func reportHeldImage(c *v1alpha1.ArcadeDBCluster) {
 	}
 }
 
-// runsCurrentTemplate reports whether every member runs the template that the spec gives with the settings in use. Only the
-// API server knows its defaults, so it is asked what an update would change.
+// runsCurrentTemplate reports whether every member runs the template that the spec gives with the settings in use.
 func (r *ArcadeDBClusterReconciler) runsCurrentTemplate(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (bool, error) {
 	if s.live.Status.ObservedGeneration < s.live.Generation || len(s.pods) < int(s.replicas()) {
 		return false, nil
@@ -400,41 +452,30 @@ func (r *ArcadeDBClusterReconciler) runsCurrentTemplate(ctx context.Context, c *
 			return false, nil
 		}
 	}
+	moves, err := r.templateMoves(ctx, c, s)
+	return !moves, err
+}
+
+// templateMoves reports whether the spec, with the settings in use, gives another pod template than the live one. Only the
+// API server knows its defaults, so it is asked what an update would change.
+func (r *ArcadeDBClusterReconciler) templateMoves(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (bool, error) {
 	would := s.live.DeepCopy()
 	would.Spec.Template = resources.StatefulSet(c, s.inUse).Spec.Template
 	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
 		return false, fmt.Errorf("compare the pod template: %w", err)
 	}
-	return apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
+	return !apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
 }
 
 // startRoll writes the copy, and then the settings of the step with the roll in one write of the status. rest is what is
 // left to do after it.
 func (r *ArcadeDBClusterReconciler) startRoll(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, step, rest security.Step) error {
-	st := c.Status.TLS.DeepCopy()
-	if st == nil {
-		st = &v1alpha1.TLSStatus{}
+	to, err := r.recordSettings(ctx, c, s, step.Settings)
+	if err != nil {
+		return err
 	}
-	old, to := st.SecretName, s.known[step.Settings.TLSSecret]
-	if step.Settings.TLSSecret != "" {
-		if to == nil {
-			return fmt.Errorf("the certificate copy %q is not known", step.Settings.TLSSecret)
-		}
-		if err := r.ensureCopy(ctx, c, to); err != nil {
-			return err
-		}
-		st.SecretName, st.NotAfter = step.Settings.TLSSecret, notAfter(to)
-		if c.Spec.TLS != nil {
-			st.Source = *c.Spec.TLS.DeepCopy()
-		}
-	}
-	// With HTTPS off the copy stays in the status: it verifies the members that still have it on.
-	st.HTTPS, st.Replication = step.Settings.HTTPS, step.Settings.Replication
-	retire(c, old, st.SecretName)
-	c.Status.TLS = st
 	// The revision is that of the template that follows.
 	c.Status.SecurityRoll = &v1alpha1.SecurityRoll{Kind: step.Kind}
-	s.inUse = step.Settings
 	r.reportTLS(c, s, rest, "")
 	if err := r.storeSecurity(ctx, c); err != nil {
 		return err
@@ -444,6 +485,36 @@ func (r *ArcadeDBClusterReconciler) startRoll(ctx context.Context, c *v1alpha1.A
 		r.warnAboutServiceName(c, to)
 	}
 	return nil
+}
+
+// recordSettings writes the copy the settings name and puts them into the status, which the caller stores. to is the
+// material of the copy, nil without one.
+func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, settings resources.Settings) (
+	to *tlsmaterial.Material, err error,
+) {
+	st := c.Status.TLS.DeepCopy()
+	if st == nil {
+		st = &v1alpha1.TLSStatus{}
+	}
+	old := st.SecretName
+	if settings.TLSSecret != "" {
+		if to = s.known[settings.TLSSecret]; to == nil {
+			return nil, fmt.Errorf("the certificate copy %q is not known", settings.TLSSecret)
+		}
+		if err := r.ensureCopy(ctx, c, to); err != nil {
+			return nil, err
+		}
+		st.SecretName, st.NotAfter = settings.TLSSecret, notAfter(to)
+		if c.Spec.TLS != nil {
+			st.Source = *c.Spec.TLS.DeepCopy()
+		}
+	}
+	// With HTTPS off the copy stays in the status: it verifies the members that still have it on.
+	st.HTTPS, st.Replication = settings.HTTPS, settings.Replication
+	retire(c, old, st.SecretName)
+	c.Status.TLS = st
+	s.inUse = settings
+	return to, nil
 }
 
 // storeSecurity writes the status. A conflict reaches the caller as one.
@@ -504,6 +575,8 @@ func (r *ArcadeDBClusterReconciler) reportTLS(c *v1alpha1.ArcadeDBCluster, s *se
 		r.setTLSReady(c, reasonRestartRequired, msg)
 	case waits != "":
 		r.setTLSReady(c, reasonAsExpected, changeName(step.Kind)+" waits for "+waits)
+	case restartRuns(c):
+		r.setTLSReady(c, reasonAsExpected, "a full restart is under way for "+changeName(c.Status.FullRestart.Kind))
 	case c.Status.SecurityRoll != nil:
 		r.setTLSReady(c, reasonAsExpected, "a rolling restart is under way for "+changeName(c.Status.SecurityRoll.Kind))
 	default:
@@ -577,6 +650,8 @@ func changeName(kind string) string {
 		return "a change of the encryption of the replication"
 	case security.KindExpired:
 		return "replacing the expired certificate"
+	case kindTemplate:
+		return "a change of the pod template"
 	}
 	return "a change of TLS or the token"
 }
