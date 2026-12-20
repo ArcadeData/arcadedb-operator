@@ -336,6 +336,9 @@ func resultOf(b *v1alpha1.ArcadeDBBackup, due time.Time) *v1alpha1.ScheduledRunR
 	if cond := meta.FindStatusCondition(st.Conditions, v1alpha1.ConditionSucceeded); cond != nil {
 		res.Reason = cond.Reason
 	}
+	if cond := stoppedFor(&st.RunStatus); cond != nil {
+		res.Message = bounded(cond.Message, quotedBackupMessage)
+	}
 	if st.StartTime != nil && st.EndTime != nil {
 		res.DurationSeconds = max(0, int64(st.EndTime.Sub(st.StartTime.Time).Seconds()))
 	}

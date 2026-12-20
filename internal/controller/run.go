@@ -49,6 +49,10 @@ const (
 	requeueJob      = 10 * time.Second
 	requeueStopping = 5 * time.Second
 
+	// workerStartLimit is how long after the creation of a Job its worker has to start. What keeps it from starting, such
+	// as a wrong name of a Secret, may never end by itself, and the run holds the cluster meanwhile.
+	workerStartLimit = 15 * time.Minute
+
 	// Why a run waits. WaitingForScaleDown is shared with the upgrade.
 	reasonWaitingForRun     = "WaitingForRun"
 	reasonWaitingForUpgrade = "WaitingForUpgrade"
@@ -71,6 +75,8 @@ const (
 	// How the restore of a whole backup ended when a Job did not say which databases it worked on.
 	reasonNoReport = "NoReport"
 	reasonRefused  = "Refused"
+	// No worker of the run started within workerStartLimit.
+	reasonWorkerNotStarted = "WorkerNotStarted"
 
 	reasonStarted = "Started"
 
@@ -362,6 +368,10 @@ func (r *RunReconciler) advance(ctx context.Context, run Run, c *v1alpha1.Arcade
 			if stop := deadline.Add(resources.StopMargin); r.Now().After(stop) {
 				return r.giveUp(ctx, run, reasonTimedOut, timedOut(run)+": "+doing+run.MayBeLeft())
 			}
+			if r.Now().After(job.CreationTimestamp.Add(workerStartLimit)) && neverStarted(job, pods) {
+				// The next Jobs of the run need the same image, Secrets and nodes: each would hold the cluster as long again.
+				return r.giveUp(ctx, run, reasonWorkerNotStarted, notStarted(run, job, pods))
+			}
 			if p := livePod(pods); p != nil && p.DeletionTimestamp != nil {
 				doing += forceDelete
 			}
@@ -402,7 +412,7 @@ func stoppedFor(st *v1alpha1.RunStatus) *metav1.Condition {
 		return nil
 	}
 	switch cond.Reason {
-	case reasonTimedOut, reasonClusterNotFound, reasonClaimLost, reasonNoReport, reasonRefused:
+	case reasonTimedOut, reasonClusterNotFound, reasonClaimLost, reasonNoReport, reasonRefused, reasonWorkerNotStarted:
 		return cond
 	}
 	return nil

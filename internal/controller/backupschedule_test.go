@@ -678,6 +678,23 @@ var _ = Describe("ArcadeDBBackupSchedule", func() {
 			Expect(failing()).To(BeNil())
 		})
 
+		It("says why no worker of a backup started", func() {
+			create(name, nil)
+			bothAt(at(10, 30))
+			runAt(at(11, 0))
+			now = at(11, 16)
+			finish(at(11, 0), v1alpha1.PhaseFailed, "a", "b")
+			b := &v1alpha1.ArcadeDBBackup{}
+			Expect(k8sClient.Get(bg, nsName(due(at(11, 0))), b)).To(Succeed())
+			meta.SetStatusCondition(&b.Status.Conditions, metav1.Condition{Type: v1alpha1.ConditionSucceeded, Status: metav1.ConditionFalse,
+				Reason: "WorkerNotStarted", Message: "a Secret it mounts may be missing: s3-typo" + strings.Repeat("x", 2000)})
+			Expect(k8sClient.Status().Update(bg, b)).To(Succeed())
+			bothAt(at(11, 17))
+			msg := expectFailing(metav1.ConditionTrue)
+			Expect(msg).To(And(ContainSubstring("(WorkerNotStarted: a Secret it mounts may be missing: s3-typo"), HaveSuffix("failed databases: 2 (a, b)")))
+			Expect(len(msg)).To(BeNumerically("<", 1000))
+		})
+
 		It("is True when two due times passed without a success, and looks again at that moment", func() {
 			create(name, nil)
 			bothAt(at(10, 30))

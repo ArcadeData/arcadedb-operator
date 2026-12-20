@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -37,6 +38,9 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/worker"
 )
+
+// containerCreating is the reason a container waits with until its volumes are mounted: it says nothing about a problem.
+const containerCreating = "ContainerCreating"
 
 func jobMessage(st *v1alpha1.RunStatus, name string, index int) string {
 	total := int(st.ExpectedDatabases)
@@ -388,10 +392,70 @@ func podProblem(pods []corev1.Pod) string {
 			return fmt.Sprintf("pod %s is not scheduled: %s", p.Name, joinNonEmpty(cond.Reason, cond.Message))
 		}
 	}
-	if w := state.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" {
+	if w := state.Waiting; w != nil && w.Reason != "" && w.Reason != containerCreating {
 		return fmt.Sprintf("pod %s cannot start: %s", p.Name, joinNonEmpty(w.Reason, w.Message))
 	}
-	return fmt.Sprintf("pod %s has not started; a missing Secret or key keeps it from starting", p.Name)
+	// Which one is missing is in the Events of the pod only, which the operator does not read.
+	return fmt.Sprintf("pod %s has not started; one of its Secrets, or a key in it, may be missing: %s", p.Name, strings.Join(secretsOf(p), ", "))
+}
+
+// secretsOf returns the names of the Secrets without which the pod cannot start.
+func secretsOf(p *corev1.Pod) []string {
+	var names []string
+	for _, v := range p.Spec.Volumes {
+		if v.Secret != nil {
+			names = append(names, v.Secret.SecretName)
+		}
+		if v.Projected == nil {
+			continue
+		}
+		for _, src := range v.Projected.Sources {
+			if s := src.Secret; s != nil && (s.Optional == nil || !*s.Optional) {
+				names = append(names, s.Name)
+			}
+		}
+	}
+	return names
+}
+
+// neverStarted reports whether it is certain that no worker of an unfinished Job has ever started. A pod that is being
+// deleted, or whose node never reported it, may be on a lost node and working.
+func neverStarted(job *batchv1.Job, pods []corev1.Pod) bool {
+	if len(pods) == 0 {
+		// A pod that was there and is gone may have worked. The Job ends by itself when its controller notices.
+		st := job.Status
+		ended := st.UncountedTerminatedPods
+		return st.Active == 0 && st.Failed == 0 && st.Succeeded == 0 && (ended == nil || len(ended.Failed)+len(ended.Succeeded) == 0)
+	}
+	return !slices.ContainsFunc(pods, func(p corev1.Pod) bool { return !waitsToStart(&p) })
+}
+
+// waitsToStart reports whether the pod is known not to have started its worker: it has no node, or its node says so.
+func waitsToStart(p *corev1.Pod) bool {
+	if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodPending {
+		return false
+	}
+	if p.Spec.NodeName == "" {
+		return true
+	}
+	i := slices.IndexFunc(p.Status.ContainerStatuses, func(cs corev1.ContainerStatus) bool { return cs.Name == resources.WorkerContainerName })
+	if i < 0 {
+		return false
+	}
+	cs := p.Status.ContainerStatuses[i]
+	return cs.State.Waiting != nil && cs.LastTerminationState.Terminated == nil && cs.RestartCount == 0
+}
+
+// notStarted says why the worker of a Job did not start. It can still have started since its pod was read, or on a node
+// that was lost just before: until it is told to stop it works then, and its results do not count.
+func notStarted(run Run, job *batchv1.Job, pods []corev1.Pod) string {
+	doing := podProblem(pods)
+	if len(pods) == 0 {
+		doing += fmt.Sprintf("; a quota, an admission rule or a missing ServiceAccount %s can be why, see the Events of the Job",
+			cmp.Or(job.Spec.Template.Spec.ServiceAccountName, "default"))
+	}
+	return fmt.Sprintf("the worker of Job %s did not start within %s: %s; if it started after all, %s",
+		job.Name, workerStartLimit, doing, strings.TrimPrefix(run.MayBeLeft(), "; "))
 }
 
 // stopJobs deletes the Jobs of the run that can still do something. waiting names what has not stopped yet, and is empty

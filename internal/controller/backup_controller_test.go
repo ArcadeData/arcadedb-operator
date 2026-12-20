@@ -848,6 +848,204 @@ var _ = Describe("ArcadeDBBackup", func() {
 		Expect(getCluster().Status.ActiveRun).To(BeNil())
 	})
 
+	Describe("a worker that does not start", func() {
+		creating := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: containerCreating}}
+		// The Job gets its creation time from the API server, so the clock has to be near it.
+		BeforeEach(func() { now = time.Now().Truncate(time.Second) })
+		// tooLate moves the clock just past the time the worker of the Job has to start.
+		tooLate := func(j batchv1.Job) { now = j.CreationTimestamp.Add(15*time.Minute + time.Second) }
+		// begin starts a backup and returns it with its first Job.
+		begin := func(databases ...string) (string, batchv1.Job) {
+			GinkgoHelper()
+			startCluster(databases...)
+			b := createBackup("stuck", nil)
+			reconcileBackup(b)
+			return b, jobsOf(b)[0]
+		}
+
+		It("ends the run after 15 minutes, names the Secrets, and releases the claim once the pod is gone", func() {
+			b, j := begin(numbered(12)...)
+			p := startPod(j, creating)
+			now = j.CreationTimestamp.Add(15 * time.Minute)
+			reconcileBackup(b)
+			Expect(jobsOf(b)[0].DeletionTimestamp).To(BeNil())
+			Expect(succeeded(b).Message).To(And(ContainSubstring("s3-creds"), ContainSubstring(name+"-root")))
+
+			tooLate(j)
+			reconcileBackup(b)
+			Expect(jobsOf(b)[0].DeletionTimestamp).NotTo(BeNil())
+			Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+			Expect(getCluster().Status.ActiveRun).NotTo(BeNil(), "the pod is still there")
+
+			By("the operator restarts in between")
+			br = newBackupReconciler()
+			removeJob(j)
+			reconcileBackup(b)
+			Expect(getCluster().Status.ActiveRun).NotTo(BeNil(), "the pod is still there")
+			removePod(p)
+			br = newBackupReconciler()
+			events()
+			reconcileBackup(b)
+
+			got := getBackup(b)
+			Expect(got.Status.Phase).To(Equal(v1alpha1.PhaseFailed))
+			Expect(got.Status.Databases).To(HaveLen(12))
+			for _, res := range got.Status.Databases {
+				Expect(res.Result).To(Equal(v1alpha1.ResultFailed), "the next Job could not start either")
+				Expect(res.Message).To(ContainSubstring("s3-creds"))
+			}
+			Expect(succeeded(b).Reason).To(Equal("WorkerNotStarted"))
+			Expect(succeeded(b).Message).To(And(ContainSubstring("within 15m0s"), ContainSubstring("s3-creds")))
+			Expect(succeeded(b).Message).NotTo(ContainSubstring("waiting for"))
+			Expect(events()).To(And(ContainSubstring("Warning Failed WorkerNotStarted"), ContainSubstring("s3-creds")))
+			Expect(jobsOf(b)).To(BeEmpty(), "no second Job was created")
+			Expect(getCluster().Status.ActiveRun).To(BeNil())
+		})
+
+		DescribeTable("gives the reason Kubernetes has",
+			func(pod func(j batchv1.Job), parts ...string) {
+				b, j := begin("a")
+				pod(j)
+				tooLate(j)
+				reconcileBackup(b)
+				Expect(jobsOf(b)[0].DeletionTimestamp).NotTo(BeNil())
+				Expect(succeeded(b).Reason).To(Equal("WorkerNotStarted"))
+				for _, part := range parts {
+					Expect(succeeded(b).Message).To(ContainSubstring(part))
+				}
+			},
+			Entry("an image that cannot be pulled", func(j batchv1.Job) {
+				startPod(j, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "no pull secret"}})
+			}, "ImagePullBackOff", "no pull secret"),
+			Entry("no node for the pod", func(j batchv1.Job) {
+				p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: j.Name + "-pod", Namespace: testNamespace, Labels: j.Spec.Template.Labels},
+					Spec: j.Spec.Template.Spec}
+				Expect(k8sClient.Create(bg, p)).To(Succeed())
+				p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+					Reason: "Unschedulable", Message: "3 nodes had untolerated taints"}}
+				Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+			}, "Unschedulable", "untolerated taints"),
+			Entry("no pod at all", func(j batchv1.Job) {
+				// What the Job controller writes when it sees a Job, before it creates a pod.
+				at := metav1.NewTime(now)
+				j.Status.StartTime, j.Status.UncountedTerminatedPods = &at, &batchv1.UncountedTerminatedPods{}
+				Expect(k8sClient.Status().Update(bg, &j)).To(Succeed())
+			}, "no pod", "quota", "ServiceAccount default"),
+		)
+
+		DescribeTable("leaves alone a worker that has started, or that nobody can see",
+			func(change func(p *corev1.Pod)) {
+				b, j := begin("a")
+				p := startPod(j, creating)
+				change(p)
+				Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+				for _, after := range []time.Duration{15*time.Minute + time.Second, 11 * time.Hour} {
+					now = j.CreationTimestamp.Add(after)
+					reconcileBackup(b)
+					Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+					Expect(succeeded(b).Reason).To(Equal("JobRunning"))
+					Expect(getBackup(b).Status.Databases[0].Result).To(BeEmpty())
+				}
+				Expect(jobsOf(b)[0].DeletionTimestamp).To(BeNil())
+			},
+			Entry("it runs", func(p *corev1.Pod) {
+				p.Status.Phase, p.Status.ContainerStatuses[0].State = corev1.PodRunning, running
+			}),
+			Entry("it waits to run again", func(p *corev1.Pod) { p.Status.ContainerStatuses[0].RestartCount = 1 }),
+			Entry("it ended before", func(p *corev1.Pod) {
+				p.Status.ContainerStatuses[0].LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}
+			}),
+			Entry("its node never reported it", func(p *corev1.Pod) { p.Status.ContainerStatuses = nil }),
+			Entry("its state is unknown", func(p *corev1.Pod) { p.Status.Phase = corev1.PodUnknown }),
+			Entry("its node is lost and it is evicted", func(p *corev1.Pod) {
+				Expect(k8sClient.Delete(bg, p)).To(Succeed())
+				Expect(k8sClient.Get(bg, client.ObjectKeyFromObject(p), p)).To(Succeed())
+			}),
+		)
+
+		It("does not take a Job whose pod vanished for one that never had any", func() {
+			b, j := begin("a")
+			at := metav1.NewTime(now)
+			j.Status.StartTime, j.Status.Active = &at, 1
+			Expect(k8sClient.Status().Update(bg, &j)).To(Succeed())
+			tooLate(j)
+			reconcileBackup(b)
+			Expect(jobsOf(b)[0].DeletionTimestamp).To(BeNil())
+			Expect(succeeded(b).Reason).To(Equal("JobRunning"))
+		})
+
+		It("takes the report of a worker that ended, however late it is read", func() {
+			b, j := begin("a")
+			complete(j)
+			tooLate(j)
+			reconcileBackup(b)
+			Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		})
+
+		It("keeps what earlier Jobs stored, and gives each Job its own 15 minutes", func() {
+			b, first := begin(numbered(25)...)
+			startPod(first, running)
+			now = now.Add(time.Hour)
+			reconcileBackup(b)
+			Expect(getBackup(b).Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+			p := &corev1.Pod{}
+			Expect(k8sClient.Get(bg, nsName(first.Name+"-pod"), p)).To(Succeed())
+			setPodState(p, ended(reportFor(assigned(first), 25).Encode()))
+			reconcileBackup(b)
+			Expect(jobsOf(b)).To(HaveLen(2))
+			second := jobsOf(b)[1]
+
+			stuck := startPod(second, creating)
+			tooLate(second)
+			reconcileBackup(b)
+			Expect(jobsOf(b)).To(HaveLen(2), "no third Job")
+			removePod(stuck)
+			// Without a Job controller the first one never got the condition that it is complete, so it is stopped too.
+			for _, j := range jobsOf(b) {
+				removeJob(j)
+			}
+			reconcileBackup(b)
+			got := getBackup(b)
+			Expect(got.Status.Phase).To(Equal(v1alpha1.PhasePartiallyFailed))
+			for i, res := range got.Status.Databases {
+				if i < 10 {
+					Expect(res.Result).To(Equal(v1alpha1.ResultSucceeded), res.Name)
+				} else {
+					Expect(res.Result).To(Equal(v1alpha1.ResultFailed), res.Name)
+				}
+			}
+			Expect(succeeded(b).Reason).To(Equal("WorkerNotStarted"))
+			Expect(succeeded(b).Message).To(ContainSubstring("15 of 25 databases failed"))
+			Expect(getCluster().Status.ActiveRun).To(BeNil())
+		})
+
+		It("reports nothing as stored when the worker starts at the moment it is given up", func() {
+			b, j := begin("a")
+			p := startPod(j, creating)
+			tooLate(j)
+			br.Client = interceptor.NewClient(k8sClientWithWatch(), interceptor.Funcs{
+				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					setPodState(p, running)
+					return cl.Delete(ctx, obj, opts...)
+				},
+			})
+			reconcileBackup(b)
+			Expect(getCluster().Status.ActiveRun).NotTo(BeNil(), "the worker still cleans up")
+			removeJob(jobsOf(b)[0])
+			reconcileBackup(b)
+			Expect(getCluster().Status.ActiveRun).NotTo(BeNil(), "the worker still cleans up")
+
+			By("it was done before it was told to stop")
+			setPodState(p, ended(reportFor([]string{"a"}, 1).Encode()))
+			reconcileBackup(b)
+			got := getBackup(b)
+			Expect(got.Status.Phase).To(Equal(v1alpha1.PhaseFailed))
+			Expect(got.Status.Databases[0].Key).To(BeEmpty())
+			Expect(succeeded(b).Message).To(ContainSubstring("if it started after all, an archive of this run may be left"))
+			Expect(getCluster().Status.ActiveRun).To(BeNil())
+		})
+	})
+
 	hourly := func(b *v1alpha1.ArcadeDBBackup) { b.Spec.Timeout = metav1.Duration{Duration: time.Hour} }
 	// waitsFor expects the claim to be held, and the condition to name the pod, its node and the way out.
 	waitsFor := func(b string, p *corev1.Pod) {
@@ -1070,7 +1268,7 @@ var _ = Describe("ArcadeDBBackup", func() {
 		startCluster("a")
 		b := createBackup("why", nil)
 		reconcileBackup(b)
-		startPod(jobsOf(b)[0], corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}})
+		startPod(jobsOf(b)[0], corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: containerCreating}})
 		reconcileBackup(b)
 		Expect(succeeded(b).Reason).To(Equal("JobRunning"))
 		Expect(succeeded(b).Message).To(ContainSubstring("Secret"))

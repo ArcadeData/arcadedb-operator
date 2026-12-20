@@ -109,6 +109,10 @@ type ScheduledRunResult struct {
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
+	// message explains the reason when the backup ended for another one than the results of its databases.
+	// +optional
+	Message string `json:"message,omitempty"`
+
 	// durationSeconds is the time from the start of the backup to its end; 0 when it never started.
 	// +optional
 	DurationSeconds int64 `json:"durationSeconds,omitempty"`

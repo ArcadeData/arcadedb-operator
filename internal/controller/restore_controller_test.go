@@ -492,6 +492,35 @@ var _ = Describe("ArcadeDBRestore", func() {
 		Expect(getCluster().Status.ActiveRun).To(BeNil())
 	})
 
+	It("ends a whole restore whose worker does not start within 15 minutes, also the second one", func() {
+		now = time.Now().Truncate(time.Second)
+		startCluster()
+		giveUp := func(rs string, j batchv1.Job) {
+			GinkgoHelper()
+			now = j.CreationTimestamp.Add(15*time.Minute + time.Second)
+			reconcileRestore(rs)
+			Expect(getCluster().Status.ActiveRun).NotTo(BeNil(), "the Job is not removed yet")
+			removeJob(j)
+			reconcileRestore(rs)
+			Expect(succeeded(rs).Reason).To(Equal("WorkerNotStarted"))
+			Expect(succeeded(rs).Message).To(ContainSubstring("if it started after all, the server may still finish a restore"))
+			Expect(getCluster().Status.ActiveRun).To(BeNil())
+		}
+		first := createRestore("first", s3Source)
+		reconcileRestore(first)
+		giveUp(first, jobsOf(first)[0])
+		Expect(getRestore(first).Status.Phase).To(Equal(v1alpha1.PhaseFailed))
+		Expect(getRestore(first).Status.Databases).To(BeEmpty(), "no name is invented")
+
+		second := createRestore("second", s3Source)
+		reconcileRestore(second)
+		report(jobsOf(second)[0], 11, numbered(0, 10)...)
+		reconcileRestore(second)
+		giveUp(second, jobsOf(second)[1])
+		Expect(getRestore(second).Status.Phase).To(Equal(v1alpha1.PhasePartiallyFailed))
+		Expect(succeeded(second).Message).To(ContainSubstring("1 of 11 databases have no result"))
+	})
+
 	It("waits for its backup without holding the claim or the queue", func() {
 		startCluster()
 		src := createBackup("src")

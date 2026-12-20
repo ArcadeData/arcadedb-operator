@@ -1066,6 +1066,57 @@ var _ = Describe("ArcadeDBCluster backup before an upgrade", func() {
 		Expect(getCluster().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradePaused))
 	}
 
+	It("pauses when the worker of the backup does not start, and takes another backup on resume", func() {
+		now = time.Now().Truncate(time.Second)
+		startCluster(nil, "a")
+		setVersion(newVersion)
+		reconcileCluster()
+		b := theBackup()
+		reconcileBackup(b)
+		Expect(phaseOf(b)).To(Equal(v1alpha1.PhaseRunning))
+		j := jobOf(b)
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: j.Name + "-pod", Namespace: testNamespace, Labels: j.Spec.Template.Labels}, Spec: j.Spec.Template.Spec}
+		p.Spec.NodeName = testNode
+		Expect(k8sClient.Create(bg, p)).To(Succeed())
+		p.Status.Phase = corev1.PodPending
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: resources.WorkerContainerName, State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: containerCreating}}}}
+		Expect(k8sClient.Status().Update(bg, p)).To(Succeed())
+
+		By("upgradePolicy.stepTimeout is about a backup that waits for its turn: this one has the cluster")
+		now = j.CreationTimestamp.Add(11 * time.Minute)
+		reconcileBackup(b)
+		reconcileCluster()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"))
+		Expect(condition(v1alpha1.ConditionUpgrading).Message).To(ContainSubstring("s3-keys"))
+
+		now = j.CreationTimestamp.Add(15*time.Minute + time.Second)
+		reconcileBackup(b)
+		startOperator()
+		reconcileCluster()
+		Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForBackup"), "the worker is not gone yet")
+		Expect(k8sClient.Delete(bg, p, client.GracePeriodSeconds(0))).To(Succeed())
+		j = jobOf(b)
+		Expect(j.DeletionTimestamp).NotTo(BeNil())
+		j.Finalizers = nil
+		Expect(k8sClient.Update(bg, j)).To(Succeed())
+		reconcileBackup(b)
+		Expect(phaseOf(b)).To(Equal(v1alpha1.PhaseFailed))
+		reconcileCluster()
+		expectPaused(b+" ended Failed (WorkerNotStarted", "s3-keys", resumeKey+"=\"true\" to take another one")
+		Expect(getCluster().Status.PreUpgrade.NotStarted).To(BeFalse(), "it is over: nothing is left to wait for")
+		Expect(getCluster().Status.ActiveRun).To(BeNil())
+
+		resume()
+		reconcileCluster()
+		second := getCluster().Status.PreUpgrade.BackupName
+		Expect(second).NotTo(Equal(b))
+		succeed(second)
+		settle()
+		Expect(podImages()).To(Equal([]string{image(newVersion)}))
+		expectQuiet()
+	})
+
 	It("pauses when the backup does not start because the cluster is not Available, and goes on when it starts after all", func() {
 		startCluster(nil, "a")
 		comeBack := loseQuorum()

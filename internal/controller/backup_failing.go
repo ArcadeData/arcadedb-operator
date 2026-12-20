@@ -138,7 +138,11 @@ func problemOf(s *v1alpha1.ArcadeDBBackupSchedule, now time.Time) (problem *back
 func describeFailure(run *v1alpha1.ScheduledRunResult) string {
 	msg := fmt.Sprintf("backup %s ended %s", run.Name, run.Phase)
 	if run.Reason != "" {
-		msg += " (" + run.Reason + ")"
+		msg += " (" + run.Reason
+		if run.Message != "" {
+			msg += ": " + run.Message
+		}
+		msg += ")"
 	}
 	if len(run.FailedDatabaseNames) == 0 {
 		return msg

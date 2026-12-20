@@ -304,6 +304,10 @@ spec:
                       failed before it had a list of databases counts the databases of its spec, or 1 when the spec names none.
                     format: int32
                     type: integer
+                  message:
+                    description: message explains the reason when the backup ended
+                      for another one than the results of its databases.
+                    type: string
                   name:
                     description: name of the ArcadeDBBackup, which may be deleted
                       by now.
