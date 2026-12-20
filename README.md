@@ -287,11 +287,15 @@ spec:
 ```
 
 ```sh
-kubectl wait arcadedbbackup demo-manual --for=condition=Succeeded --timeout=1h
-kubectl get arcadedbbackup demo-manual -o yaml
+kubectl wait arcadedbbackup demo-manual --for=jsonpath='{.status.endTime}' --timeout=1h
+kubectl get arcadedbbackup demo-manual \
+  -o jsonpath='{.status.phase}: {.status.conditions[?(@.type=="Succeeded")].message}{"\n"}'
 ```
 
-The status has the result of every database: size, SHA-256, object key, and a message when something went wrong.
+This waits for the end, good or bad, and needs kubectl 1.28 or newer. Do not wait for `condition=Succeeded`: that goes on
+until the timeout when the backup has failed.
+
+The status (`-o yaml`) has the result of every database: size, SHA-256, object key, and a message when something went wrong.
 
 | Phase | Meaning |
 |---|---|
@@ -303,7 +307,8 @@ The status has the result of every database: size, SHA-256, object key, and a me
 
 - The spec cannot change, and a finished backup never runs again. Create a new one.
 - One backup or restore runs per cluster at a time. The others wait, the oldest goes first.
-- A database is tried twice. `timeout` bounds the whole run.
+- A database is tried twice. `timeout` bounds the whole run. The death of a leader can use up both attempts. The run then
+  ends without that database: create it again.
 - Deleting an `ArcadeDBBackup` stops it when it runs. It never deletes archives from the bucket. The server still finishes
   the archive it is writing, and that one stays on the database pod (see [the limits](#known-limits-of-backup-and-restore)).
 - A backup of a cluster without databases fails with the reason `NoDatabases`.
@@ -401,7 +406,8 @@ restore fails and names what is missing. List the databases you want to get the 
 You need the bucket, access to it, and nothing else. No object of the old cluster has to exist.
 
 1. Install the operator, and create the namespace.
-2. Create the Secret with the root password, and the one for S3. The root password may be a new one.
+2. Create the Secret with the root password, and the one for S3. The root password may be a new one, but not
+   when the new cluster takes over volumes of the old one (see step 3): they keep the old password, so use that one.
 
    ```sh
    kubectl create secret generic arcadedb-root --from-literal=rootPassword='<choose-one>'
@@ -416,6 +422,8 @@ You need the bucket, access to it, and nothing else. No object of the old cluste
    ```
 
    Use the ArcadeDB version that wrote the backup, or a newer one. `serverVersion` in `run.json` has it.
+   If the store has a private address, set `-Darcadedb.server.restoreImportAllowLocalUrls=true` in `ha.extraArgs` now (see
+   [the limits](#known-limits-of-backup-and-restore)). Adding it later restarts the members.
    If volumes of the old cluster are left (`data-demo-0`, ...), the new cluster takes them over. Delete them first if you
    do not want that.
 4. Find the newest complete backup. Its path is everything before `/run.json`:
@@ -442,9 +450,12 @@ You need the bucket, access to it, and nothing else. No object of the old cluste
    ```
 
    ```sh
-   kubectl wait arcadedbrestore rebuild --for=condition=Succeeded --timeout=12h
+   kubectl wait arcadedbrestore rebuild --for=jsonpath='{.status.endTime}' --timeout=12h
+   kubectl get arcadedbrestore rebuild \
+     -o jsonpath='{.status.phase}: {.status.conditions[?(@.type=="Succeeded")].message}{"\n"}'
    ```
 
+   The first command waits for the end, good or bad (kubectl 1.28 or newer). The second one must say `Succeeded`.
    If it says that the backup is incomplete, take the one before it, or list the databases that are there.
 6. Check the data, for example with a count per type.
 7. Create the users, groups and API tokens again, and repeat your server settings (see below).
@@ -597,10 +608,14 @@ When something breaks:
   restore counts as `Succeeded` only when the server has finished it and a majority of the members has the database. If
   that cannot be confirmed, the restore is `Failed`, although the server may still finish it. The message says so. Look
   for the database before you try again.
+- The death of a leader can use up both attempts of a database, for example when the second one meets a cluster that has not
+  settled yet. The backup or restore is then `Failed` or `PartiallyFailed`. The operator does not start it again: create a
+  new one when the cluster is `Available`.
 - An archive can stay on the volume of a database pod: when a running backup is deleted or reaches its `timeout` while the
   server writes, when the leader changes or restarts at that moment, or when a worker is killed without notice (node lost, out
-  of memory). `leftOnNode` or the message of the database says so, and after a deletion the Event `Cancelled`. Look in
-  `/home/arcadedb/data/backups/<database>` on the pods. Remove the file there, or send the server command
+  of memory). `leftOnNode` or the message of the database says so, and after a deletion the Event `Cancelled`. Look on the
+  pods in `/home/arcadedb/backups/<database>` when the cluster has `storage.backupsSize`, and in
+  `/home/arcadedb/data/backups/<database>` when it has not. Remove the file there, or send the server command
   `delete backup <database> <file>` to the pod that leads, if it is on that one. Files that end in `.partial` are unfinished;
   the server removes them after a later backup, when they are older than an hour.
 - After a lost answer the worker can take an archive for its own that the server's own backup schedule wrote at the same
