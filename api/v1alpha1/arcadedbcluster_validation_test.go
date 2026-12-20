@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,8 +35,15 @@ import (
 )
 
 const (
-	testVersion = "26.12.1"
-	testImage   = "reg.example.com/arcadedb:x"
+	keySecretName    = "secretName"
+	testIssuer       = "my-ca"
+	keyTLS           = "tls"
+	keyIssuerRef     = "issuerRef"
+	keyExtraDNSNames = "extraDnsNames"
+	keyClusterToken  = "clusterToken"
+	keyExtraArgs     = "extraArgs"
+	testVersion      = "26.12.1"
+	testImage        = "reg.example.com/arcadedb:x"
 )
 
 var k8sClient client.Client
@@ -248,25 +256,23 @@ func TestEffectiveImage(t *testing.T) {
 
 func createWith(spec map[string]any) error {
 	return k8sClient.Create(context.Background(), newCluster(func(s map[string]any) {
-		for k, v := range spec {
-			s[k] = v
-		}
+		maps.Copy(s, spec)
 	}))
 }
 
 func TestAcceptsTLSAndClusterToken(t *testing.T) {
 	cases := map[string]map[string]any{
-		"secretName alone": {"tls": map[string]any{"secretName": "demo-tls"}},
-		"issuerRef alone":  {"tls": map[string]any{"issuerRef": map[string]any{"name": "my-ca"}}},
-		"issuerRef with extraDnsNames and replication off": {"tls": map[string]any{
-			"issuerRef": map[string]any{"name": "my-ca", "kind": "ClusterIssuer"}, "extraDnsNames": []any{"db.example.com"}, "replication": false}},
-		"empty clusterToken":                   {"ha": map[string]any{"clusterToken": map[string]any{}}},
-		"clusterToken secret":                  {"ha": map[string]any{"clusterToken": map[string]any{"secretName": "demo-token"}}},
-		"ssl arguments without tls":            {"ha": map[string]any{"extraArgs": []any{"-Darcadedb.ssl.enabled=false", "-Darcadedb.ha.tls.mutualAuth=false"}}},
-		"token arguments without clusterToken": {"ha": map[string]any{"extraArgs": []any{"-Darcadedb.ha.clusterToken=x", "-Darcadedb.ha.clusterTokenPath=x"}}},
+		"secretName alone": {keyTLS: map[string]any{keySecretName: "demo-tls"}},
+		"issuerRef alone":  {keyTLS: map[string]any{keyIssuerRef: map[string]any{nameKey: testIssuer}}},
+		"issuerRef with extraDnsNames and replication off": {keyTLS: map[string]any{
+			keyIssuerRef: map[string]any{nameKey: testIssuer, "kind": "ClusterIssuer"}, keyExtraDNSNames: []any{"db.example.com"}, "replication": false}},
+		"empty clusterToken":                   {"ha": map[string]any{keyClusterToken: map[string]any{}}},
+		"clusterToken secret":                  {"ha": map[string]any{keyClusterToken: map[string]any{keySecretName: "demo-token"}}},
+		"ssl arguments without tls":            {"ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ssl.enabled=false", "-Darcadedb.ha.tls.mutualAuth=false"}}},
+		"token arguments without clusterToken": {"ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ha.clusterToken=x", "-Darcadedb.ha.clusterTokenPath=x"}}},
 		"other arguments with both": {
-			"tls": map[string]any{"secretName": "demo-tls"},
-			"ha":  map[string]any{"clusterToken": map[string]any{}, "extraArgs": []any{"-Darcadedb.ha.quorum=majority"}}},
+			keyTLS: map[string]any{keySecretName: "demo-tls"},
+			"ha":   map[string]any{keyClusterToken: map[string]any{}, keyExtraArgs: []any{"-Darcadedb.ha.quorum=majority"}}},
 	}
 	for name, spec := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -280,7 +286,7 @@ func TestAcceptsTLSAndClusterToken(t *testing.T) {
 func TestTLSDefaults(t *testing.T) {
 	ctx := context.Background()
 	u := newCluster(func(spec map[string]any) {
-		spec["tls"] = map[string]any{"issuerRef": map[string]any{"name": "my-ca"}}
+		spec["tls"] = map[string]any{keyIssuerRef: map[string]any{nameKey: testIssuer}}
 	})
 	if err := k8sClient.Create(ctx, u); err != nil {
 		t.Fatalf("create: %v", err)
@@ -299,31 +305,31 @@ func TestTLSDefaults(t *testing.T) {
 }
 
 func TestRejectsBadTLSAndClusterToken(t *testing.T) {
-	issuer := map[string]any{"name": "my-ca"}
+	issuer := map[string]any{nameKey: testIssuer}
 	cases := map[string]struct {
 		spec map[string]any
 		want string
 	}{
 		"both secretName and issuerRef": {
-			map[string]any{"tls": map[string]any{"secretName": "s", "issuerRef": issuer}}, "set exactly one of secretName"},
+			map[string]any{keyTLS: map[string]any{keySecretName: "s", keyIssuerRef: issuer}}, "set exactly one of secretName"},
 		"neither secretName nor issuerRef": {
-			map[string]any{"tls": map[string]any{"replication": true}}, "set exactly one of secretName"},
+			map[string]any{keyTLS: map[string]any{"replication": true}}, "set exactly one of secretName"},
 		"extraDnsNames with secretName": {
-			map[string]any{"tls": map[string]any{"secretName": "s", "extraDnsNames": []any{"a.example.com"}}}, "extraDnsNames only applies with issuerRef"},
+			map[string]any{keyTLS: map[string]any{keySecretName: "s", keyExtraDNSNames: []any{"a.example.com"}}}, "extraDnsNames only applies with issuerRef"},
 		"ssl argument with tls": {
-			map[string]any{"tls": map[string]any{"secretName": "s"}, "ha": map[string]any{"extraArgs": []any{"-Darcadedb.ssl.enabled=false"}}},
+			map[string]any{keyTLS: map[string]any{keySecretName: "s"}, "ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ssl.enabled=false"}}},
 			"ha.extraArgs may not set arcadedb.ssl.*"},
 		"ha.tls argument with tls": {
-			map[string]any{"tls": map[string]any{"secretName": "s"}, "ha": map[string]any{"extraArgs": []any{"-Darcadedb.ha.tls.mutualAuth=false"}}},
+			map[string]any{keyTLS: map[string]any{keySecretName: "s"}, "ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ha.tls.mutualAuth=false"}}},
 			"spec.tls.replication"},
 		"token argument with clusterToken": {
-			map[string]any{"ha": map[string]any{"clusterToken": map[string]any{}, "extraArgs": []any{"-Darcadedb.ha.clusterToken=x"}}},
+			map[string]any{"ha": map[string]any{keyClusterToken: map[string]any{}, keyExtraArgs: []any{"-Darcadedb.ha.clusterToken=x"}}},
 			"use spec.ha.clusterToken.secretName"},
 		"token path argument with clusterToken": {
-			map[string]any{"ha": map[string]any{"clusterToken": map[string]any{}, "extraArgs": []any{"-Darcadedb.ha.clusterTokenPath=x"}}},
+			map[string]any{"ha": map[string]any{keyClusterToken: map[string]any{}, keyExtraArgs: []any{"-Darcadedb.ha.clusterTokenPath=x"}}},
 			"use spec.ha.clusterToken.secretName"},
 		"empty clusterToken secretName": {
-			map[string]any{"ha": map[string]any{"clusterToken": map[string]any{"secretName": ""}}}, "secretName"},
+			map[string]any{"ha": map[string]any{keyClusterToken: map[string]any{keySecretName: ""}}}, keySecretName},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) { expectInvalid(t, createWith(tc.spec), tc.want) })
@@ -338,8 +344,8 @@ func TestRejectsTooManyExtraArgsAndDNSNames(t *testing.T) {
 		}
 		return out
 	}
-	expectInvalid(t, createWith(map[string]any{"ha": map[string]any{"extraArgs": many(257)}}), "extraArgs")
-	expectInvalid(t, createWith(map[string]any{"tls": map[string]any{"issuerRef": map[string]any{"name": "x"}, "extraDnsNames": many(65)}}), "extraDnsNames")
+	expectInvalid(t, createWith(map[string]any{"ha": map[string]any{keyExtraArgs: many(257)}}), keyExtraArgs)
+	expectInvalid(t, createWith(map[string]any{keyTLS: map[string]any{keyIssuerRef: map[string]any{nameKey: "x"}, keyExtraDNSNames: many(65)}}), keyExtraDNSNames)
 }
 
 const (
@@ -433,7 +439,7 @@ func TestImmutableFieldsAreFreeAtCreationAndOtherFieldsStayMutable(t *testing.T)
 		},
 		func(spec map[string]any) {
 			spec["replicas"] = int64(5)
-			spec["ha"].(map[string]any)["extraArgs"] = []any{"-Dfoo=bar"}
+			spec["ha"].(map[string]any)[keyExtraArgs] = []any{"-Dfoo=bar"}
 		})
 	if err != nil {
 		t.Fatalf("changing replicas and ha.extraArgs must be accepted: %v", err)
