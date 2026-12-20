@@ -50,6 +50,10 @@ func encrypted(tls string) resources.Settings {
 	return resources.Settings{TLSSecret: tls, HTTPS: true, Replication: true}
 }
 
+func replicating(tls string) resources.Settings {
+	return resources.Settings{TLSSecret: tls, Replication: true}
+}
+
 func withToken(s resources.Settings, secret string, args ...string) resources.Settings {
 	s.TokenSecret, s.TokenArgs = secret, args
 	return s
@@ -62,7 +66,7 @@ func TestPlan(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		in      Input // three members unless set
+		in      Input // three members unless set; -1 stands for 0
 		allowed []bool
 		down    bool // not Available
 		mode    Mode
@@ -90,6 +94,11 @@ func TestPlan(t *testing.T) {
 		{name: "HTTPS on keeps the token in use", allowed: no, mode: Roll, kind: KindHTTPSOn, want: withToken(httpsOn(newCopy), tokenA),
 			in: Input{InUse: withToken(plain, tokenA), Want: withToken(httpsOn(newCopy), tokenB)}},
 		{name: "HTTPS off", in: Input{InUse: httpsOn(oldCopy), RollCopy: oldCopy}, allowed: both, mode: Roll, kind: KindHTTPSOff},
+		{name: "HTTPS on with replication in use", in: Input{InUse: replicating(oldCopy), Want: encrypted(oldCopy), RollCopy: oldCopy},
+			allowed: no, mode: Blocked, kind: KindHTTPSOn, want: replicating(oldCopy)},
+		{name: "HTTPS on with replication in use", in: Input{InUse: replicating(oldCopy), Want: encrypted(oldCopy), RollCopy: oldCopy},
+			allowed: yes, mode: FullRestart, kind: KindHTTPSOn, want: encrypted(oldCopy)},
+		{name: "an unknown number of members", in: Input{Want: withToken(plain, tokenA), Members: -1}, allowed: no, mode: Blocked, kind: KindToken},
 		{name: "a copy nobody mounts is dropped", in: Input{InUse: httpsOn(oldCopy), Want: resources.Settings{TLSSecret: oldCopy}, RollCopy: oldCopy},
 			allowed: both, mode: Roll, kind: KindHTTPSOff},
 		{name: "TLS off", in: Input{InUse: encrypted(oldCopy), RollCopy: oldCopy}, allowed: no,
@@ -141,6 +150,10 @@ func TestPlan(t *testing.T) {
 			allowed: no, down: true, mode: Blocked, kind: KindHTTPSOff, want: httpsOn(oldCopy)},
 		{name: "HTTPS off after a failed restart", in: Input{InUse: httpsOn(oldCopy), RollCopy: oldCopy, Failed: true},
 			allowed: yes, down: true, mode: FullRestart, kind: KindHTTPSOff},
+		{name: "renewal after a failed restart", allowed: no, down: true, mode: Blocked, kind: KindRenewal, want: encrypted(oldCopy),
+			in: Input{InUse: encrypted(oldCopy), Want: encrypted(newCopy), RollCopy: newCopy, Failed: true}},
+		{name: "renewal after a failed restart", allowed: yes, down: true, mode: FullRestart, kind: KindRenewal, want: encrypted(newCopy),
+			in: Input{InUse: encrypted(oldCopy), Want: encrypted(newCopy), RollCopy: newCopy, Failed: true}},
 		{name: "nothing to undo after a failed restart", in: Input{InUse: httpsOn(oldCopy), Want: httpsOn(oldCopy), RollCopy: oldCopy, Failed: true},
 			allowed: both, down: true, mode: None, want: httpsOn(oldCopy)},
 
@@ -167,8 +180,11 @@ func TestPlan(t *testing.T) {
 				g := NewWithT(t)
 				in := tt.in
 				in.Allowed, in.Available = allowed, !tt.down
-				if in.Members == 0 {
+				switch in.Members {
+				case 0:
 					in.Members = 3
+				case -1:
+					in.Members = 0
 				}
 				step := Plan(in)
 				g.Expect(step.Mode).To(Equal(tt.mode))
@@ -253,7 +269,7 @@ func (s *simulation) follow(g *WithT) (last Step, taken int) {
 			g.Expect(before.Available || before.Expired || before.Failed).To(BeTrue(), where)
 			s.in.Failed = false
 		}
-		g.Expect(usesTLS(step.Settings)).To(Equal(step.Settings.TLSSecret != ""), where)
+		g.Expect(step.Settings.UsesTLS()).To(Equal(step.Settings.TLSSecret != ""), where)
 		s.in.InUse = step.Settings
 	}
 	g.Expect(taken).To(BeNumerically("<=", limit), "no end: %+v", s.in)
@@ -265,7 +281,7 @@ func TestPlanEnds(t *testing.T) {
 	g := NewWithT(t)
 	bools := []bool{false, true}
 	tlsModes := []func(string) resources.Settings{
-		func(string) resources.Settings { return resources.Settings{} }, httpsOn, encrypted,
+		func(string) resources.Settings { return resources.Settings{} }, httpsOn, encrypted, replicating,
 	}
 	tokens := []func(resources.Settings) resources.Settings{
 		func(s resources.Settings) resources.Settings { return s },
@@ -291,7 +307,7 @@ func TestPlanEnds(t *testing.T) {
 						}
 						inUse := inUseToken(inUseTLS(oldCopy))
 						for _, expired := range bools {
-							if expired && (!inUse.HTTPS || len(rolls) == 1) {
+							if expired && (!inUse.UsesTLS() || len(rolls) == 1) {
 								continue
 							}
 							for _, failed := range bools {

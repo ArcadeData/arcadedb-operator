@@ -51,7 +51,13 @@ tests:
           content:
             apiGroups: [""]
             resources: [secrets]
-            verbs: [get]
+            verbs: [create, delete, get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [cert-manager.io]
+            resources: [certificates]
+            verbs: [create, get, patch]
       # Backups and restores: Jobs and their ConfigMaps.
       - contains:
           path: rules
@@ -114,7 +120,13 @@ tests:
           content:
             apiGroups: [""]
             resources: [secrets]
-            verbs: [get]
+            verbs: [create, delete, get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [cert-manager.io]
+            resources: [certificates]
+            verbs: [create, get, patch]
       # Backups and restores: Jobs and their ConfigMaps.
       - contains:
           path: rules

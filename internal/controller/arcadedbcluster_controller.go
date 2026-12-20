@@ -90,6 +90,10 @@ type ArcadeDBClusterReconciler struct {
 // - pods: read uncached (get, list) and deleted for an upgrade; never watched.
 // - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
 // - arcadedbbackups: read, created, watched, and deleted before its start when not wanted any more, for the backup before an upgrade.
+// - secrets: read uncached by name; the copies of certificates that the pods mount are created, and deleted once no pod
+//   refers to them. Never listed or watched, which would show every Secret of the namespace.
+// - certificates (cert-manager): read uncached, created and patched for tls.issuerRef. Never watched, as the kind may not
+//   exist, and never deleted: the owner reference does that.
 // - arcadedbbackupschedules are listed and watched with the permissions of their own controller.
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
@@ -100,7 +104,8 @@ type ArcadeDBClusterReconciler struct {
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;delete
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile creates and updates the objects of an ArcadeDBCluster, observes
@@ -117,9 +122,13 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	log := logf.FromContext(ctx)
 	c := &v1alpha1.ArcadeDBCluster{}
 	if err := r.reader().Get(ctx, req.NamespacedName, c); err != nil {
+		if apierrors.IsNotFound(err) {
+			setExpiryMetric(req.Namespace, req.Name, time.Time{})
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !c.DeletionTimestamp.IsZero() {
+		setExpiryMetric(c.Namespace, c.Name, time.Time{})
 		return ctrl.Result{}, nil
 	}
 	orig := c.Status.DeepCopy()
@@ -142,16 +151,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	// Before the pod template is touched. Its writes store all of the status, so what is to be written is counted from them.
-	read := c.ResourceVersion
-	gate, err := r.gateUpgrade(ctx, c)
-	if c.ResourceVersion != read {
-		orig = c.Status.DeepCopy()
-	}
-	var sts *appsv1.StatefulSet
-	if err == nil {
-		sts, err = r.applyOwned(ctx, c, gate.image)
-	}
+	sts, gate, sec, orig, err := r.applySpec(ctx, c, orig)
 	switch {
 	case apierrors.IsConflict(err):
 		// The cluster changed, or the StatefulSet controller wrote its object, since it was read: retry on a fresh read.
@@ -163,10 +163,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	case err != nil:
 		return ctrl.Result{}, err
+	case !sec.ready:
+		return r.waitForCertificate(ctx, c, orig)
 	}
 
-	// One client per reconcile, for the observation and every action; nil without credentials.
-	cl, credErr, err := r.connect(ctx, c)
+	// One client per reconcile, for the observation and every action; nil when no member can be asked.
+	cl, problem, err := r.connect(ctx, c)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -179,8 +181,8 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
 	c.Status = status.Compute(c, obs, r.now())
 	switch {
-	case credErr != nil:
-		setDegraded(c, reasonCredentialsMissing, credErr.Error())
+	case problem != nil:
+		setDegraded(c, problem.reason, problem.message)
 	case anyUnauthorized(obs):
 		setDegraded(c, reasonUnauthorized, "a member rejected the root password from Secret "+c.Spec.CredentialsSecret)
 	default:
@@ -199,17 +201,21 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if sec.hold {
+		reportHeldImage(c)
+	}
+	r.reportExpiry(c, sec.expiry)
+	// Like the backups: no reason to lose the status.
+	retiredErr := r.deleteRetired(ctx, c, sts, orig.RetiredSecrets)
 
 	r.reportDegraded(c, prevDegraded)
 
-	stamp(c)
-	if !apiStatusEqual(orig, &c.Status) {
-		if err := r.writeStatus(ctx, c); err != nil {
-			if apierrors.IsConflict(err) {
-				return ctrl.Result{RequeueAfter: requeueConflict}, nil
-			}
-			return ctrl.Result{}, fmt.Errorf("write status: %w", err)
-		}
+	conflict, err := r.storeStatus(ctx, c, orig)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict {
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	}
 	// One-shot annotations are consumed only once the status that used them is stored.
 	if consumed := consumedAnnotations(orig, c, resumed); len(consumed) > 0 {
@@ -217,23 +223,90 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
-	if err := errors.Join(backupsErr, gate.err); err != nil {
+	if err := errors.Join(backupsErr, gate.err, retiredErr); err != nil {
 		return ctrl.Result{}, err
 	}
 
+	after := r.nextLook(c, problem, scaleDone && upgradeDone, lookAgain)
+	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
+	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// nextLook is when to reconcile again. The Secrets of certificates are not watched, so this is also how a change of one is seen.
+func (r *ArcadeDBClusterReconciler) nextLook(c *v1alpha1.ArcadeDBCluster, problem *accessProblem, done bool, lookAgain time.Time) time.Duration {
 	after := requeueReady
-	if !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable) || !scaleDone || !upgradeDone {
-		after = requeueNotReady
-	}
-	if credErr != nil {
+	tls := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionTLSReady)
+	switch {
+	case problem != nil:
 		after = requeueCredential
+	case !done, !available(c), tls != nil && sourceProblem(tls.Reason):
+		after = requeueNotReady
 	}
 	if !lookAgain.IsZero() {
 		// Never 0, which would mean not to look again at all.
 		after = min(after, max(lookAgain.Sub(r.now()), requeueConflict))
 	}
-	log.V(1).Info("reconciled", "leader", c.Status.Leader, "requeueAfter", after)
-	return ctrl.Result{RequeueAfter: after}, nil
+	return after
+}
+
+// storeStatus writes the status when it differs from orig, which is what is stored. conflict is for a cluster that changed
+// since it was read.
+func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (conflict bool, err error) {
+	stamp(c)
+	if apiStatusEqual(orig, &c.Status) {
+		return false, nil
+	}
+	err = r.writeStatus(ctx, c)
+	if apierrors.IsConflict(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("write status: %w", err)
+	}
+	return false, nil
+}
+
+// applySpec decides on the image and on TLS, and brings the owned objects in line. stored is the status as it is stored
+// after that: the writes in between store all of it, so what is still to be written is counted from them.
+func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (
+	sts *appsv1.StatefulSet, gate upgradeGate, sec securityOutcome, stored *v1alpha1.ArcadeDBClusterStatus, err error,
+) {
+	stored = orig
+	read := c.ResourceVersion
+	gate, err = r.gateUpgrade(ctx, c)
+	if c.ResourceVersion != read {
+		stored = c.Status.DeepCopy()
+	}
+	if err != nil {
+		return nil, gate, sec, stored, err
+	}
+	live, err := r.liveStatefulSet(ctx, c)
+	if err != nil {
+		return nil, gate, sec, stored, err
+	}
+	sec, err = r.reconcileSecurity(ctx, c, live, gate)
+	if sec.stored != nil {
+		stored = sec.stored
+	}
+	if err != nil || !sec.ready {
+		return nil, gate, sec, stored, err
+	}
+	sts, err = r.applyOwned(ctx, c, live, sec, gate.image)
+	return sts, gate, sec, stored, err
+}
+
+// waitForCertificate stores the status of a new cluster that has no members before its certificate is good.
+func (r *ArcadeDBClusterReconciler) waitForCertificate(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (ctrl.Result, error) {
+	setExpiryMetric(c.Namespace, c.Name, time.Time{})
+	c.Status = status.Compute(c, nil, r.now())
+	conflict, err := r.storeStatus(ctx, c, orig)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict {
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
+	return ctrl.Result{RequeueAfter: requeueNotReady}, nil
 }
 
 // dropOrphanClaim clears status.activeRun when the run that holds it is gone, or is finished and has no finalizer any
@@ -307,21 +380,11 @@ func (r *ArcadeDBClusterReconciler) reader() client.Reader {
 	return r.Client
 }
 
-// readThrough is a client whose Get goes to reader; writes go to the embedded client.
-type readThrough struct {
-	client.Client
-	reader client.Reader
-}
-
-func (rt readThrough) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	return rt.reader.Get(ctx, key, obj, opts...)
-}
-
 // setScaleDegraded marks the cluster Degraded for a scale reason, unless it
-// already is for a credentials problem, which is the cause to report.
+// already is because the operator cannot talk to the members, which is the cause to report.
 func setScaleDegraded(c *v1alpha1.ArcadeDBCluster, reason, msg string) {
 	if cur := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded); cur != nil && cur.Status == metav1.ConditionTrue &&
-		(cur.Reason == reasonCredentialsMissing || cur.Reason == reasonUnauthorized) {
+		(cur.Reason == reasonCredentialsMissing || cur.Reason == reasonUnauthorized || cur.Reason == reasonCertificateCopyUnusable) {
 		return
 	}
 	setDegraded(c, reason, msg)
@@ -400,31 +463,23 @@ func readPassword(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeD
 	return string(pw), nil, nil
 }
 
-// caBundle returns the CA bundle of the copy the members run on, nil without TLS. A copy that is missing is an error: to
-// go on without it would look like a cluster without TLS.
-func caBundle(ctx context.Context, reader client.Reader, c *v1alpha1.ArcadeDBCluster) ([]byte, error) {
-	if c.Status.TLS == nil || c.Status.TLS.SecretName == "" {
-		return nil, nil
-	}
-	secret := &corev1.Secret{}
-	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Status.TLS.SecretName}
-	if err := reader.Get(ctx, name, secret); err != nil {
-		return nil, fmt.Errorf("read the certificate copy %q: %w", name.Name, err)
-	}
-	ca := secret.Data[resources.CABundleKey]
-	if len(ca) == 0 {
-		return nil, fmt.Errorf("the certificate copy %q has no key %q", name.Name, resources.CABundleKey)
-	}
-	return ca, nil
-}
+// accessProblem is why the operator can ask no member, as a reason to be Degraded.
+type accessProblem struct{ reason, message string }
 
-// connect builds the client of the members. credErr is set, and the client nil, when the credentials are missing.
-func (r *ArcadeDBClusterReconciler) connect(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (cl arcade.ArcadeClient, credErr, err error) {
+// connect builds the client of the members. problem is set, and the client nil, when the credentials or the copy of the
+// certificate are missing.
+func (r *ArcadeDBClusterReconciler) connect(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (cl arcade.ArcadeClient, problem *accessProblem, err error) {
 	password, credErr, err := readPassword(ctx, r.Client, c)
-	if credErr != nil || err != nil {
-		return nil, credErr, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if credErr != nil {
+		return nil, &accessProblem{reasonCredentialsMissing, credErr.Error()}, nil
 	}
 	cl, err = memberClient(ctx, r.reader(), r.Arcade, c, password)
+	if isCopyError(err) {
+		return nil, &accessProblem{reasonCertificateCopyUnusable, err.Error()}, nil
+	}
 	return cl, nil, err
 }
 
@@ -509,48 +564,66 @@ func (r *ArcadeDBClusterReconciler) observe(ctx context.Context, c *v1alpha1.Arc
 	return obs, nil
 }
 
-// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet. With keepImage the pod
-// template stays as it is, or has that image when somebody deleted the StatefulSet.
-func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster, keepImage string) (*appsv1.StatefulSet, error) {
-	settings := resources.Settings{TokenArgs: resources.TokenArgs(c.Spec.HA.ExtraArgs)}
-	for _, want := range []*corev1.Service{resources.HeadlessService(c, settings), resources.ClientService(c, settings)} {
+// applyOwned creates or updates the Services, StatefulSet and PDB and returns the StatefulSet. live is the StatefulSet that
+// everything was decided on, nil when there is none. With keepImage the pod template stays as it is, or has that image when
+// somebody deleted the StatefulSet.
+func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, sec securityOutcome, keepImage string) (
+	*appsv1.StatefulSet, error,
+) {
+	for _, want := range []*corev1.Service{resources.HeadlessService(c, sec.settings), resources.ClientService(c, sec.settings)} {
 		if err := r.applyService(ctx, c, want); err != nil {
 			return nil, err
 		}
 	}
 
-	desired := resources.StatefulSet(c, settings)
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
-	// Read uncached: the scale state machine decides on this replica count.
-	op, err := controllerutil.CreateOrUpdate(ctx, readThrough{Client: r.Client, reader: r.reader()}, sts, func() error {
-		sts.Labels = mergeLabels(sts.Labels, desired.Labels)
-		if sts.CreationTimestamp.IsZero() {
-			// Replicas is written only here; scaling afterwards belongs to the scale state machine.
-			sts.Spec = desired.Spec
-			if keepImage != "" {
-				setTemplateImage(sts, keepImage)
-			}
-		} else {
-			if keepImage == "" {
-				sts.Spec.Template = desired.Spec.Template
-			}
-			sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
-			sts.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
-		}
-		return controllerutil.SetControllerReference(c, sts, r.Scheme)
-	})
+	desired := resources.StatefulSet(c, sec.settings)
+	if sec.hold {
+		setTemplateImage(desired, templateImage(live))
+	}
+	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage)
 	if err != nil {
 		return nil, fmt.Errorf("apply StatefulSet: %w", err)
 	}
-	if op == controllerutil.OperationResultCreated {
-		actionsTotal.WithLabelValues("create_statefulset").Inc()
-		r.event(c, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created StatefulSet %s with %d replicas", sts.Name, *sts.Spec.Replicas))
-	}
-
 	if err := r.applyPDB(ctx, c); err != nil {
 		return nil, err
 	}
 	return sts, nil
+}
+
+// applyStatefulSet writes from the read that the settings were decided on: a change of the StatefulSet since is a conflict.
+func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, desired *appsv1.StatefulSet, keepImage string) (
+	*appsv1.StatefulSet, error,
+) {
+	if live == nil {
+		// Replicas is written only here; scaling afterwards belongs to the scale state machine.
+		sts := desired
+		if keepImage != "" {
+			setTemplateImage(sts, keepImage)
+		}
+		if err := controllerutil.SetControllerReference(c, sts, r.Scheme); err != nil {
+			return nil, err
+		}
+		if err := r.Create(ctx, sts); err != nil {
+			return nil, err
+		}
+		actionsTotal.WithLabelValues("create_statefulset").Inc()
+		r.event(c, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created StatefulSet %s with %d replicas", sts.Name, *sts.Spec.Replicas))
+		return sts, nil
+	}
+	sts := live.DeepCopy()
+	sts.Labels = mergeLabels(sts.Labels, desired.Labels)
+	if keepImage == "" {
+		sts.Spec.Template = desired.Spec.Template
+	}
+	sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
+	sts.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
+	if err := controllerutil.SetControllerReference(c, sts, r.Scheme); err != nil {
+		return nil, err
+	}
+	if apiequality.Semantic.DeepEqual(live, sts) {
+		return sts, nil
+	}
+	return sts, r.Update(ctx, sts)
 }
 
 func (r *ArcadeDBClusterReconciler) applyService(ctx context.Context, c *v1alpha1.ArcadeDBCluster, want *corev1.Service) error {

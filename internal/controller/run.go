@@ -86,6 +86,8 @@ const (
 	forceDelete = "; if its node is lost, force-deleting the pod ends the wait"
 	// namedDatabases is how many failed databases a message names; the status has all of them.
 	namedDatabases = 5
+	// andMore ends a list that does not name everything.
+	andMore = ", ..."
 
 	// The API server refuses longer messages.
 	maxEventMessage     = 1024
@@ -236,6 +238,9 @@ func (r *RunReconciler) start(ctx context.Context, run Run, c *v1alpha1.ArcadeDB
 		return r.wait(ctx, run, c, reasonCredentialsMissing, credErr.Error())
 	}
 	cl, err := memberClient(ctx, r.APIReader, r.Arcade, c, password)
+	if isCopyError(err) {
+		return r.wait(ctx, run, c, reasonCertificateCopyUnusable, err.Error())
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -487,7 +492,7 @@ func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, err
 	if len(failed) > 0 {
 		text := fmt.Sprintf("%d of %d databases failed: %s", len(failed), total, strings.Join(failed[:min(len(failed), namedDatabases)], ", "))
 		if len(failed) > namedDatabases {
-			text += ", ..."
+			text += andMore
 		}
 		parts = append(parts, text)
 	}

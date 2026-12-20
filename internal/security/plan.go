@@ -52,10 +52,11 @@ const (
 	KindExpired     = "Expired"
 )
 
-// Input is what the decision rests on. All copies it names must exist and have passed the checks: while the source is
+// Input is what the decision rests on. The material of every copy it names must have passed the checks: while the source is
 // not good, the caller passes the TLS settings in use as the wanted ones.
 type Input struct {
-	// InUse and Want are compared. Want.TLSSecret is the copy of the source as it is.
+	// InUse and Want are compared. InUse is what every member runs, or is being rolled to: before the caller applies a
+	// Renewal or NewCA step, InUse must have reached every member. Want.TLSSecret is the copy of the source as it is.
 	InUse, Want resources.Settings
 	// RollCopy is the copy the members may roll to next. It equals InUse.TLSSecret when there is none.
 	RollCopy string
@@ -63,6 +64,7 @@ type Input struct {
 	NewCA bool
 	// Expired is true when the certificate in use has expired and the source is good.
 	Expired bool
+	// Members is the number of running members. Only exactly one needs no permission: 0 is a number that is not known.
 	Members int32
 	// Allowed is true when the annotation is set.
 	Allowed bool
@@ -87,13 +89,13 @@ type change struct{ kind, text string }
 
 // Plan returns the next step.
 func Plan(in Input) Step {
-	in.Expired = in.Expired && usesTLS(in.InUse)
+	in.Expired = in.Expired && in.InUse.UsesTLS()
 	changes, full := pending(in)
 	if len(changes) == 0 {
 		return Step{Mode: None, Settings: in.InUse}
 	}
 	// A single member has no peers to disagree with, so one restart does everything and needs no permission.
-	single := in.Members <= 1
+	single := in.Members == 1
 	// No roll gets anywhere with a single member, an expired certificate or a failed full restart.
 	noRoll := single || in.Failed || in.Expired
 	full = full || noRoll
@@ -136,6 +138,8 @@ func pending(in Input) (changes []change, full bool) {
 	}
 	if kind := httpsChange(in); kind != "" {
 		changes = append(changes, change{kind, "turning HTTPS " + onOff(in.Want.HTTPS)})
+		// With encrypted replication HTTPS does not roll, so it would wait for ever.
+		full = full || in.InUse.Replication
 	}
 	if kind := renewal(in); kind != "" && !in.Expired {
 		changes = append(changes, change{kind, "renewing the certificate"})
@@ -146,7 +150,7 @@ func pending(in Input) (changes []change, full bool) {
 // renewal does not compare with Want.TLSSecret: after a new CA the members stay on a copy that trusts the old one too.
 func renewal(in Input) string {
 	switch {
-	case !usesTLS(in.InUse) || in.RollCopy == "" || in.RollCopy == in.InUse.TLSSecret:
+	case !in.InUse.UsesTLS() || in.RollCopy == "" || in.RollCopy == in.InUse.TLSSecret:
 		return ""
 	case in.NewCA:
 		return KindNewCA
@@ -169,11 +173,9 @@ func httpsChange(in Input) string {
 // mayStart: a full restart of a cluster that is not Available could hide what is wrong with it, unless it is the way out.
 func mayStart(in Input) bool { return in.Available || in.Expired || in.Failed }
 
-func usesTLS(s resources.Settings) bool { return s.HTTPS || s.Replication }
-
 // mounted drops a copy of the certificate that no pod would mount.
 func mounted(s resources.Settings) resources.Settings {
-	if !usesTLS(s) {
+	if !s.UsesTLS() {
 		s.TLSSecret = ""
 	}
 	return s

@@ -42,6 +42,8 @@ const (
 
 	storePasswordKey = "password"
 
+	tlsVolume = "tls"
+
 	tlsDir   = "/etc/arcadedb/tls"
 	tokenDir = "/etc/arcadedb/token"
 
@@ -60,6 +62,9 @@ type Settings struct {
 	// TokenArgs are the token arguments of extraArgs.
 	TokenArgs []string
 }
+
+// UsesTLS reports whether any connection is encrypted. Only then do the pods mount the copy of the certificate.
+func (s Settings) UsesTLS() bool { return s.HTTPS || s.Replication }
 
 // InUse are the settings the cluster runs on: those of the status, and the token arguments of the live StatefulSet.
 // Without a StatefulSet the token arguments are those of the spec.
@@ -149,8 +154,8 @@ func (s Settings) addTo(pod *corev1.PodSpec) {
 		// The server has no file setting for these. It reads a variable that is named like the setting.
 		container.Env = append(container.Env, s.storePassword("arcadedb.ssl.keyStorePassword"), s.storePassword("arcadedb.ssl.trustStorePassword"))
 	}
-	if s.HTTPS || s.Replication {
-		mountSecret(pod, "tls", s.TLSSecret, tlsDir)
+	if s.UsesTLS() {
+		mountSecret(pod, tlsVolume, s.TLSSecret, tlsDir)
 	}
 	if s.TokenSecret != "" {
 		mountSecret(pod, "cluster-token", s.TokenSecret, tokenDir)
@@ -181,6 +186,21 @@ func ServesHTTPS(p *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// TLSSecretOf is the copy of the certificate that a pod, or a pod template, mounts. It is empty without TLS.
+func TLSSecretOf(spec *corev1.PodSpec) string {
+	for _, volume := range spec.Volumes {
+		if volume.Name == tlsVolume && volume.Secret != nil {
+			return volume.Secret.SecretName
+		}
+	}
+	return ""
+}
+
+// MountsSecret reports whether a pod, or a pod template, has a volume of the Secret.
+func MountsSecret(spec *corev1.PodSpec, name string) bool {
+	return slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Secret != nil && v.Secret.SecretName == name })
 }
 
 // CertificateNames are the DNS names of the Certificate. The wildcards cover every member, so scaling needs no new one.
@@ -228,13 +248,18 @@ func Certificate(c *v1alpha1.ArcadeDBCluster) *unstructured.Unstructured {
 	return cert
 }
 
+// TLSCopyName is the name of the copy that holds the material.
+func TLSCopyName(c *v1alpha1.ArcadeDBCluster, m *tlsmaterial.Material) string {
+	return c.Name + "-tls-" + m.Hash()
+}
+
 // TLSCopy renders the Secret the pods mount. Its name depends on the certificates, so other ones are another pod template.
 func TLSCopy(c *v1alpha1.ArcadeDBCluster, m *tlsmaterial.Material, password string) (*corev1.Secret, error) {
 	data, err := m.Secret(password)
 	if err != nil {
 		return nil, err
 	}
-	return immutableSecret(c, c.Name+"-tls-"+m.Hash(), data), nil
+	return immutableSecret(c, TLSCopyName(c, m), data), nil
 }
 
 // TokenCopy renders the Secret the pods mount. The suffix is random: a name that depends on the token would tell about it.

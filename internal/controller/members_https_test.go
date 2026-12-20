@@ -30,11 +30,13 @@ import (
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -173,19 +175,31 @@ var _ = Describe("Members with HTTPS", func() {
 			fake.Databases[member] = []string{"db"}
 		}
 	}
-	// useCopy puts a copy with the given data in the status, as the members run on it.
+	createCopy := func(data map[string][]byte) {
+		GinkgoHelper()
+		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-tls-1", Namespace: testNamespace}, Data: data}
+		Expect(controllerutil.SetControllerReference(getCluster(), s, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(bg, s)).To(Succeed())
+	}
+	// useCopy puts a copy with the given data in the status, as the members run on it. Its source is away, so it stays in use.
 	useCopy := func(data map[string][]byte) {
 		GinkgoHelper()
 		if data != nil {
-			Expect(k8sClient.Create(bg, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-tls-1", Namespace: testNamespace}, Data: data})).To(Succeed())
+			createCopy(data)
 		}
 		c := getCluster()
+		c.Spec.TLS = &v1alpha1.TLSSpec{SecretName: name + "-gone"}
+		Expect(k8sClient.Update(bg, c)).To(Succeed())
 		c.Status.InitialPeers = c.Spec.Replicas
+		if len(c.Status.Members) == 0 {
+			// It has run before.
+			c.Status.Members = []v1alpha1.MemberStatus{{Pod: name + "-0"}}
+		}
 		c.Status.TLS = &v1alpha1.TLSStatus{SecretName: name + "-tls-1", HTTPS: true}
 		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
 	}
 	copyData := func() map[string][]byte {
-		return map[string][]byte{"ca.crt": ca, "tls.key": key, "password": []byte(storePassword)}
+		return map[string][]byte{caKey: ca, privateKey: key, "password": []byte(storePassword)}
 	}
 
 	It("asks every member the way its pod serves, in one cluster", func() {
@@ -225,17 +239,23 @@ var _ = Describe("Members with HTTPS", func() {
 		Expect(available(getCluster())).To(BeFalse())
 	})
 
-	It("fails without the bundle of the copy in use, and asks nobody", func() {
+	It("is Degraded without the bundle of the copy in use, and asks nobody", func() {
 		start(1, true)
 		useCopy(nil)
-		Expect(reconcileCluster()).To(MatchError(ContainSubstring(name + "-tls-1")))
-
-		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-tls-1", Namespace: testNamespace}, Data: map[string][]byte{"tls.key": key}}
-		Expect(k8sClient.Create(bg, s)).To(Succeed())
-		err := reconcileCluster()
-		Expect(err).To(MatchError(ContainSubstring("ca.crt")))
-		Expect(err.Error()).NotTo(ContainSubstring(string(key)))
+		expectDegraded := func(message string) {
+			GinkgoHelper()
+			Expect(reconcileCluster()).To(Succeed(), "trying again at once does not help")
+			deg := meta.FindStatusCondition(getCluster().Status.Conditions, v1alpha1.ConditionDegraded)
+			Expect(deg.Status).To(Equal(metav1.ConditionTrue))
+			Expect(deg.Reason).To(Equal("CertificateCopyUnusable"))
+			Expect(deg.Message).To(ContainSubstring(message))
+			Expect(deg.Message).NotTo(ContainSubstring(string(key)))
+		}
+		expectDegraded(name + "-tls-1")
+		createCopy(map[string][]byte{privateKey: key})
+		expectDegraded(caKey)
 		Expect(asked.urls()).To(BeEmpty())
+		Expect(given).To(BeEmpty())
 	})
 
 	createBackup := func() *v1alpha1.ArcadeDBBackup {
@@ -295,6 +315,21 @@ var _ = Describe("Members with HTTPS", func() {
 		Expect(given).To(Equal([][]byte{ca}))
 		Expect(raw).NotTo(ContainSubstring("PRIVATE KEY"))
 		Expect(raw).NotTo(ContainSubstring(storePassword))
+	})
+
+	It("lets a run wait, with the reason, while the copy in use is missing", func() {
+		start(1, true)
+		useCopy(copyData())
+		Expect(reconcileCluster()).To(Succeed())
+		Expect(k8sClient.Delete(bg, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-tls-1", Namespace: testNamespace}})).To(Succeed())
+		given = nil
+		b := createBackup()
+		Expect(reconcileBackup(b)).To(Succeed())
+		Expect(jobsOf(b)).To(BeEmpty())
+		Expect(given).To(BeEmpty())
+		Expect(k8sClient.Get(bg, nsName(b.Name), b)).To(Succeed())
+		Expect(b.Status.Conditions).To(ContainElement(And(
+			HaveField("Reason", "CertificateCopyUnusable"), HaveField("Message", ContainSubstring(name+"-tls-1")))))
 	})
 
 	It("gives the worker of a cluster without TLS the configuration of before", func() {

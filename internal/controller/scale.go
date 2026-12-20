@@ -65,7 +65,7 @@ const (
 // scaleReasons are the Progressing reasons this state machine owns; it leaves any other reason alone.
 var scaleReasons = map[string]bool{
 	reasonScalingUp: true, reasonScalingDown: true, reasonWaitingForQuorum: true, reasonWaitingForLeader: true, reasonScaleDeferred: true,
-	reasonWaitingForRun: true,
+	reasonWaitingForRun: true, reasonCertificateNameMissing: true,
 }
 
 // reconcileScale moves the StatefulSet replica count towards spec.replicas.
@@ -103,6 +103,14 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down finished")
 	}
 	if want > cur {
+		why, err := r.uncoveredMembers(ctx, c, cur, want)
+		if err != nil {
+			return false, err
+		}
+		if why != "" {
+			setProgressing(c, metav1.ConditionFalse, reasonCertificateNameMissing, fmt.Sprintf("the scale-up to %d members waits: %s", want, why))
+			return false, nil
+		}
 		if err := r.setReplicas(ctx, sts, want); err != nil {
 			return false, err
 		}

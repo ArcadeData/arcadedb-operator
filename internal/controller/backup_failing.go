@@ -149,7 +149,7 @@ func describeFailure(run *v1alpha1.ScheduledRunResult) string {
 	}
 	names := strings.Join(run.FailedDatabaseNames, ", ")
 	if int(run.FailedDatabases) > len(run.FailedDatabaseNames) {
-		names += ", ..."
+		names += andMore
 	}
 	return fmt.Sprintf("%s, failed databases: %d (%s)", msg, run.FailedDatabases, names)
 }

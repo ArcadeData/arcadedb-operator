@@ -324,6 +324,31 @@ func TestTLSCopy(t *testing.T) {
 	g.Expect(files).To(Equal(5))
 }
 
+func TestTheCopyIsFoundInTheTemplate(t *testing.T) {
+	g := NewWithT(t)
+	c, m := plainCluster(), testMaterial(t)
+	secret, err := TLSCopy(c, m, "password")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(secret.Name).To(Equal(TLSCopyName(c, m)))
+
+	for _, s := range []Settings{{TLSSecret: secret.Name, HTTPS: true}, {TLSSecret: secret.Name, Replication: true}} {
+		g.Expect(s.UsesTLS()).To(BeTrue())
+		s.TokenSecret = tokenSecret
+		pod := template(c, s).Spec
+		g.Expect(TLSSecretOf(&pod)).To(Equal(secret.Name))
+		g.Expect(MountsSecret(&pod, secret.Name)).To(BeTrue())
+		g.Expect(MountsSecret(&pod, tokenSecret)).To(BeTrue())
+		g.Expect(MountsSecret(&pod, "other")).To(BeFalse())
+	}
+
+	// After HTTPS off the status still names the copy, but a new pod has nothing of it.
+	off := Settings{TLSSecret: secret.Name}
+	g.Expect(off.UsesTLS()).To(BeFalse())
+	pod := template(c, off).Spec
+	g.Expect(TLSSecretOf(&pod)).To(BeEmpty())
+	g.Expect(MountsSecret(&pod, secret.Name)).To(BeFalse())
+}
+
 func TestTokenCopy(t *testing.T) {
 	g := NewWithT(t)
 	c := cluster(3)

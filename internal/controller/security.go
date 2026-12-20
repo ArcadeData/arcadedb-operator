@@ -1,0 +1,552 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/security"
+	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial"
+)
+
+// reasonRestartRequired: a change of TLS waits for somebody to allow the restart it needs.
+const reasonRestartRequired = "RestartRequired"
+
+// securityOutcome is what the rest of a reconcile needs to know about TLS and the token.
+type securityOutcome struct {
+	// settings are those to render.
+	settings resources.Settings
+	// hold keeps the image of the live template: a roll that applies a change of TLS ends first.
+	hold bool
+	// ready is false for a new cluster that has to wait for its certificate.
+	ready bool
+	// expiry is when the first certificate that a member runs on expires, zero without TLS.
+	expiry time.Time
+	// stored is the status as it was written, nil when it was not.
+	stored *v1alpha1.ArcadeDBClusterStatus
+}
+
+// securityState is what one reconcile decides on.
+type securityState struct {
+	live  *appsv1.StatefulSet
+	pods  []corev1.Pod
+	inUse resources.Settings
+	src   v1alpha1.TLSSpec
+	// source is the material of the source, nil when it is not good, with the reason and the message.
+	source      *tlsmaterial.Material
+	reason, msg string
+	// copies are those in use, and known also the material of those that may come next.
+	copies, known map[string]*tlsmaterial.Material
+	// next is the copy the members may roll to for a renewal, see findNext.
+	next string
+}
+
+// replicas is the number of members the StatefulSet has.
+func (s *securityState) replicas() int32 {
+	if s.live == nil {
+		return 0
+	}
+	return replicasOf(s.live)
+}
+
+// reconcileSecurity runs between gateUpgrade and applyOwned and returns the settings to render. They are those in use, which
+// the status records, until a step of the planner has its turn. Such a step is the copy of the certificate first, then one
+// write of the status, and then, by the caller, the template: an operator that stops in between goes on from the status.
+func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, gate upgradeGate) (
+	securityOutcome, error,
+) {
+	s := &securityState{live: live, known: map[string]*tlsmaterial.Material{}}
+	var err error
+	if c.Spec.TLS != nil || c.Status.TLS != nil {
+		if s.pods, err = r.memberPods(ctx, c); err != nil {
+			return securityOutcome{}, err
+		}
+		dropUnusedTLS(c, s)
+	}
+	s.inUse = resources.InUse(c, live)
+	isNew := live == nil && len(c.Status.Members) == 0
+	if c.Spec.TLS == nil && (c.Status.TLS == nil || isNew) {
+		return r.withoutTLS(ctx, c, s)
+	}
+
+	if err := r.readSource(ctx, c, s); err != nil {
+		return securityOutcome{}, err
+	}
+	if isNew {
+		return r.startWithTLS(ctx, c, s)
+	}
+	if s.copies, err = r.copiesInUse(ctx, c, s.pods, s.source); err != nil {
+		return securityOutcome{}, err
+	}
+	s.next = s.findNext(c, r.now())
+	if c.Spec.TLS != nil && s.next != "" && c.Status.TLS != nil && c.Status.TLS.SecretName == s.next {
+		// The same certificate from another source. Nothing rests on it before tls is removed.
+		c.Status.TLS.Source = *c.Spec.TLS.DeepCopy()
+	}
+
+	in := r.planInput(c, s)
+	step := security.Plan(in)
+	out := securityOutcome{settings: s.inUse, ready: true}
+	waits := ""
+	if step.Mode == security.Roll {
+		allowed := false
+		if waits, allowed, err = r.stepWaits(ctx, c, s, gate, step); err != nil {
+			return securityOutcome{}, err
+		}
+		switch {
+		case !allowed:
+			r.setTLSReady(c, reasonRestartRequired, waits)
+		case waits == "":
+			in.InUse, in.RollCopy, in.NewCA = step.Settings, step.Settings.TLSSecret, false
+			if err := r.startRoll(ctx, c, s, step, security.Plan(in)); err != nil {
+				if isCopyError(err) {
+					r.setTLSReady(c, reasonCertificateInvalid, err.Error())
+					break
+				}
+				return securityOutcome{}, err
+			}
+			out.settings, out.stored = resources.InUse(c, live), c.Status.DeepCopy()
+		default:
+			r.reportTLS(c, s, step, waits)
+		}
+	} else {
+		r.reportTLS(c, s, step, "")
+	}
+	out.hold, out.expiry = holdsImage(c, live), s.expiry(c)
+	return out, nil
+}
+
+// withoutTLS is a cluster that neither has TLS nor wants it. Only one that never started can still have it in the status.
+func (r *ArcadeDBClusterReconciler) withoutTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (securityOutcome, error) {
+	out := securityOutcome{settings: s.inUse, hold: holdsImage(c, s.live), ready: true}
+	meta.RemoveStatusCondition(&c.Status.Conditions, v1alpha1.ConditionTLSReady)
+	if c.Status.TLS == nil {
+		return out, nil
+	}
+	retire(c, c.Status.TLS.SecretName, "")
+	c.Status.TLS = nil
+	if err := r.storeSecurity(ctx, c); err != nil {
+		return out, err
+	}
+	out.stored = c.Status.DeepCopy()
+	out.settings.TLSSecret, out.settings.HTTPS, out.settings.Replication = "", false, false
+	return out, nil
+}
+
+// startWithTLS gives a new cluster everything from its first template. Nothing runs yet, so nothing has to roll.
+func (r *ArcadeDBClusterReconciler) startWithTLS(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (securityOutcome, error) {
+	if s.source == nil {
+		r.setTLSReady(c, s.reason, s.msg+"; the members start once the certificate is good")
+		return securityOutcome{}, nil
+	}
+	if err := r.ensureCopy(ctx, c, s.source); err != nil {
+		if isCopyError(err) {
+			r.setTLSReady(c, reasonCertificateInvalid, err.Error())
+			return securityOutcome{}, nil
+		}
+		return securityOutcome{}, err
+	}
+	name, before, old := resources.TLSCopyName(c, s.source), c.Status.TLS, ""
+	if before != nil {
+		old = before.SecretName
+	}
+	c.Status.TLS = &v1alpha1.TLSStatus{Source: *c.Spec.TLS.DeepCopy(), SecretName: name, NotAfter: notAfter(s.source),
+		HTTPS: true, Replication: replicationWanted(c)}
+	retire(c, old, name)
+	r.reportTLS(c, s, security.Step{}, "")
+	out := securityOutcome{settings: resources.InUse(c, nil), ready: true, expiry: c.Status.TLS.NotAfter.Time}
+	if !apiequality.Semantic.DeepEqual(before, c.Status.TLS) {
+		if err := r.storeSecurity(ctx, c); err != nil {
+			return securityOutcome{}, err
+		}
+		out.stored = c.Status.DeepCopy()
+		r.warnAboutServiceName(c, s.source)
+	}
+	return out, nil
+}
+
+// readSource reads the material of the spec or, after tls was removed from it, of the source in the status: the members
+// keep their certificate until they can do without.
+func (r *ArcadeDBClusterReconciler) readSource(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (err error) {
+	if c.Spec.TLS != nil {
+		s.src = *c.Spec.TLS
+	} else {
+		s.src = c.Status.TLS.Source
+		// Only what runs counts now.
+		s.src.Replication = &c.Status.TLS.Replication
+	}
+	// A scale-up that the certificate does not cover waits by itself.
+	members := s.replicas()
+	if s.live == nil {
+		members = c.Spec.Replicas
+	}
+	s.source, s.reason, s.msg, err = r.source(ctx, c, s.src, members)
+	return err
+}
+
+// planInput compares what runs with what is wanted. The token stays as it is.
+func (r *ArcadeDBClusterReconciler) planInput(c *v1alpha1.ArcadeDBCluster, s *securityState) security.Input {
+	want := s.inUse
+	switch {
+	case c.Spec.TLS == nil:
+		// Turning it off needs no certificate.
+		want.TLSSecret, want.HTTPS, want.Replication = "", false, false
+	case s.source != nil:
+		want.TLSSecret, want.HTTPS, want.Replication = resources.TLSCopyName(c, s.source), true, replicationWanted(c)
+		s.known[want.TLSSecret] = s.source
+		if m := s.copies[s.inUse.TLSSecret]; m != nil && !s.inUse.UsesTLS() && m.Check(r.requirements(c, s.replicas(), false)) == nil {
+			// HTTPS was being turned off. The members that still have it verify the others with this copy.
+			want.TLSSecret = s.inUse.TLSSecret
+			s.known[want.TLSSecret] = m
+		}
+	}
+	in := security.Input{
+		InUse: s.inUse, Want: want, RollCopy: s.inUse.TLSSecret,
+		Expired:   s.source != nil && c.Status.TLS != nil && !c.Status.TLS.NotAfter.IsZero() && r.now().After(c.Status.TLS.NotAfter.Time),
+		Members:   max(c.Spec.Replicas, int32(len(s.pods)), s.replicas()),
+		Allowed:   c.Annotations[security.AnnotationAllowFullRestart] == annotationOn,
+		Available: available(c),
+		Failed:    c.Status.FullRestart != nil && c.Status.FullRestart.Failed,
+	}
+	if s.next != "" && s.inUse.UsesTLS() {
+		in.RollCopy = s.next
+	}
+	in.NewCA = s.source != nil && in.RollCopy != resources.TLSCopyName(c, s.source)
+	return in
+}
+
+// findNext returns the copy the members may roll to for a renewal. It is "" when there is none that works with every
+// member: the copies that pods mount can differ while a roll is paused, and the second roll of a new CA must not start
+// before every member has had the first one.
+func (s *securityState) findNext(c *v1alpha1.ArcadeDBCluster, now time.Time) string {
+	if s.source == nil {
+		return ""
+	}
+	next := ""
+	for name, m := range s.copies {
+		if m == nil {
+			return ""
+		}
+		to, done := tlsmaterial.Next(m, s.source, now)
+		if !done {
+			name = resources.TLSCopyName(c, to)
+			if to.Check(tlsmaterial.Requirements{Now: now, Replication: s.inUse.Replication}) != nil {
+				// The source may be good only for what is wanted, such as no encrypted replication.
+				return ""
+			}
+			s.known[name] = to
+		}
+		if next != "" && next != name {
+			return ""
+		}
+		next = name
+	}
+	return next
+}
+
+// stepWaits returns what a roll has to wait for, "" when it may start. allowed is false when it is for somebody to allow it.
+func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, step security.Step) (
+	waits string, allowed bool, err error,
+) {
+	halted := c.Status.Upgrade != nil && paused(c)
+	roll := c.Status.SecurityRoll
+	switch {
+	case gate.closed():
+		return "the upgrade of the image", true, nil
+	case c.Status.FullRestart != nil:
+		return "the full restart", true, nil
+	case c.Status.ScaleDown != nil:
+		return "the scale-down", true, nil
+	case c.Status.ActiveRun != nil:
+		// The URLs of the members must not change under a Job.
+		return describeRun(c.Status.ActiveRun), true, nil
+	case s.live == nil:
+		return "the StatefulSet, which is missing", true, nil
+	case roll != nil && (!halted || !mayReplace(roll.Kind, step.Kind)):
+		return "the rolling restart for " + changeName(roll.Kind), true, nil
+	case imagePending(c, s):
+		return "the upgrade of the image", true, nil
+	case c.Status.Upgrade != nil && !halted:
+		return "the rolling restart that is in progress", true, nil
+	case s.replicas() != 2:
+		return "", true, nil
+	case !certificateStep(step.Kind):
+		if c.Annotations[AnnotationAllowDisruptiveUpgrade] != annotationOn {
+			// Left to the upgrade, a pod that restarts by itself would come back with HTTPS and not reach the other one.
+			return changeName(step.Kind) + " restarts every member: " + needsThreeMembersMsg, false, nil
+		}
+		return "", true, nil
+	}
+	// Two members restart for a certificate without being asked. Nothing else may come along.
+	current, err := r.runsCurrentTemplate(ctx, c, s)
+	if err != nil || current {
+		return "", true, err
+	}
+	return "another change of the pod template, which has not reached every member", true, nil
+}
+
+func certificateStep(kind string) bool {
+	return kind == security.KindRenewal || kind == security.KindNewCA
+}
+
+// mayReplace reports whether a paused roll may give way to another one: a certificate to a newer one, and HTTPS on to off or
+// back, which is how a user undoes it. A certificate never replaces a change of HTTPS, whose order of restarts would be lost.
+func mayReplace(old, next string) bool { return certificateStep(old) == certificateStep(next) }
+
+// imagePending reports whether the members do not all run the image of the spec. A change of it goes first, on its own.
+func imagePending(c *v1alpha1.ArcadeDBCluster, s *securityState) bool {
+	image := templateImage(s.live)
+	if image != c.EffectiveImage() || image != c.Status.LastCompletedImage {
+		return true
+	}
+	// An upgrade that was taken back half way. The pods are compared with each other, not with the template: an admission
+	// webhook may rewrite the image of every pod.
+	images := map[string]bool{}
+	for i := range s.pods {
+		for _, ct := range s.pods[i].Spec.Containers {
+			if ct.Name == resources.ContainerName {
+				images[ct.Image] = true
+			}
+		}
+	}
+	return len(images) > 1
+}
+
+// holdsImage reports whether the template keeps its image because a roll for a change of TLS is under way. Once a step of it
+// has timed out the image may be what repairs it.
+func holdsImage(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) bool {
+	if c.Status.SecurityRoll == nil || live == nil || templateImage(live) == c.EffectiveImage() {
+		return false
+	}
+	u := c.Status.Upgrade
+	return u == nil || (!paused(c) && len(u.TimedOut) == 0)
+}
+
+// reportHeldImage adds to the Upgrading condition that the image of the spec has to wait.
+func reportHeldImage(c *v1alpha1.ArcadeDBCluster) {
+	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
+	note := fmt.Sprintf("; the upgrade to %s waits for the change of TLS", c.EffectiveImage())
+	if up != nil && !strings.HasSuffix(up.Message, note) {
+		setUpgrading(c, up.Status, up.Reason, up.Message+note)
+	}
+}
+
+// runsCurrentTemplate reports whether every member runs the template that the spec gives with the settings in use. Only the
+// API server knows its defaults, so it is asked what an update would change.
+func (r *ArcadeDBClusterReconciler) runsCurrentTemplate(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) (bool, error) {
+	if s.live.Status.ObservedGeneration < s.live.Generation || len(s.pods) < int(s.replicas()) {
+		return false, nil
+	}
+	for i := range s.pods {
+		if s.pods[i].Labels[appsv1.ControllerRevisionHashLabelKey] != s.live.Status.UpdateRevision {
+			return false, nil
+		}
+	}
+	would := s.live.DeepCopy()
+	would.Spec.Template = resources.StatefulSet(c, s.inUse).Spec.Template
+	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
+		return false, fmt.Errorf("compare the pod template: %w", err)
+	}
+	return apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
+}
+
+// startRoll writes the copy, and then the settings of the step with the roll in one write of the status. rest is what is
+// left to do after it.
+func (r *ArcadeDBClusterReconciler) startRoll(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, step, rest security.Step) error {
+	st := c.Status.TLS.DeepCopy()
+	if st == nil {
+		st = &v1alpha1.TLSStatus{}
+	}
+	old, to := st.SecretName, s.known[step.Settings.TLSSecret]
+	if step.Settings.TLSSecret != "" {
+		if to == nil {
+			return fmt.Errorf("the certificate copy %q is not known", step.Settings.TLSSecret)
+		}
+		if err := r.ensureCopy(ctx, c, to); err != nil {
+			return err
+		}
+		st.SecretName, st.NotAfter = step.Settings.TLSSecret, notAfter(to)
+		if c.Spec.TLS != nil {
+			st.Source = *c.Spec.TLS.DeepCopy()
+		}
+	}
+	// With HTTPS off the copy stays in the status: it verifies the members that still have it on.
+	st.HTTPS, st.Replication = step.Settings.HTTPS, step.Settings.Replication
+	retire(c, old, st.SecretName)
+	c.Status.TLS = st
+	// The revision is that of the template that follows.
+	c.Status.SecurityRoll = &v1alpha1.SecurityRoll{Kind: step.Kind}
+	s.inUse = step.Settings
+	r.reportTLS(c, s, rest, "")
+	if err := r.storeSecurity(ctx, c); err != nil {
+		return err
+	}
+	r.event(c, corev1.EventTypeNormal, "SecurityRollStarted", "Started a rolling restart for "+changeName(step.Kind))
+	if to != nil && to == s.source {
+		r.warnAboutServiceName(c, to)
+	}
+	return nil
+}
+
+// storeSecurity writes the status. A conflict reaches the caller as one.
+func (r *ArcadeDBClusterReconciler) storeSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster) error {
+	if err := r.writeStatus(ctx, c); err != nil {
+		return fmt.Errorf("record the change of TLS: %w", err)
+	}
+	return nil
+}
+
+// dropUnusedTLS ends TLS in the status once it is off and neither a pod nor the template has anything of it.
+func dropUnusedTLS(c *v1alpha1.ArcadeDBCluster, s *securityState) {
+	t := c.Status.TLS
+	if t == nil || t.HTTPS || t.Replication {
+		return
+	}
+	if s.live != nil && (s.live.Status.ObservedGeneration < s.live.Generation || resources.TLSSecretOf(&s.live.Spec.Template.Spec) != "") {
+		return
+	}
+	if slices.ContainsFunc(s.pods, func(p corev1.Pod) bool { return resources.TLSSecretOf(&p.Spec) != "" || resources.ServesHTTPS(&p) }) {
+		return
+	}
+	retire(c, t.SecretName, "")
+	c.Status.TLS = nil
+}
+
+// expiry is when the first certificate that the status names or a pod mounts expires.
+func (s *securityState) expiry(c *v1alpha1.ArcadeDBCluster) time.Time {
+	var first time.Time
+	if c.Status.TLS != nil && s.inUse.UsesTLS() {
+		first = c.Status.TLS.NotAfter.Time
+	}
+	for i := range s.pods {
+		if m := s.copies[resources.TLSSecretOf(&s.pods[i].Spec)]; m != nil && (first.IsZero() || m.Chain[0].NotAfter.Before(first)) {
+			first = m.Chain[0].NotAfter
+		}
+	}
+	return first
+}
+
+// reportTLS sets TLSReady from the source and the next step, which waits for something when waits is not empty.
+func (r *ArcadeDBClusterReconciler) reportTLS(c *v1alpha1.ArcadeDBCluster, s *securityState, step security.Step, waits string) {
+	switch {
+	case s.source == nil && c.Spec.TLS != nil:
+		msg := s.msg
+		if s.inUse.UsesTLS() {
+			msg += "; the members keep the certificate they have"
+		}
+		r.setTLSReady(c, s.reason, msg)
+	case step.Mode == security.Blocked, step.Mode == security.FullRestart:
+		msg := step.Message
+		if msg == "" {
+			msg = "a full restart is needed for " + changeName(step.Kind)
+		}
+		if s.source == nil && s.inUse.UsesTLS() {
+			msg += ". Until then the certificate cannot be renewed: " + s.msg
+		}
+		r.setTLSReady(c, reasonRestartRequired, msg)
+	case waits != "":
+		r.setTLSReady(c, reasonAsExpected, changeName(step.Kind)+" waits for "+waits)
+	case c.Status.SecurityRoll != nil:
+		r.setTLSReady(c, reasonAsExpected, "a rolling restart is under way for "+changeName(c.Status.SecurityRoll.Kind))
+	default:
+		r.setTLSReady(c, reasonAsExpected, "the certificate is good and in use")
+	}
+}
+
+// setTLSReady sets the condition, which is True only for AsExpected, with an Event for every new problem.
+func (r *ArcadeDBClusterReconciler) setTLSReady(c *v1alpha1.ArcadeDBCluster, reason, msg string) {
+	status, prev := metav1.ConditionFalse, meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionTLSReady)
+	if reason == reasonAsExpected {
+		status = metav1.ConditionTrue
+	} else if prev == nil || prev.Reason != reason {
+		r.event(c, corev1.EventTypeWarning, reason, bounded(msg, maxEventMessage))
+	}
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.ConditionTLSReady, Status: status, Reason: reason, Message: bounded(msg, maxConditionMessage), ObservedGeneration: c.Generation,
+	})
+}
+
+func (r *ArcadeDBClusterReconciler) warnAboutServiceName(c *v1alpha1.ArcadeDBCluster, m *tlsmaterial.Material) {
+	if names := missingServiceNames(c, m); len(names) > 0 {
+		r.event(c, corev1.EventTypeWarning, "ServiceNameNotCovered", "The certificate does not cover "+strings.Join(names, ", ")+
+			": clients that verify it cannot use the Service by that name")
+	}
+}
+
+// memberPods lists the pods of the cluster by their names, uncached. One above the replica count is also a member.
+func (r *ArcadeDBClusterReconciler) memberPods(ctx context.Context, c *v1alpha1.ArcadeDBCluster) ([]corev1.Pod, error) {
+	list := &corev1.PodList{}
+	if err := r.reader().List(ctx, list, client.InNamespace(c.Namespace), client.MatchingLabels(resources.SelectorLabels(c))); err != nil {
+		return nil, fmt.Errorf("list pods: %w", err)
+	}
+	return slices.DeleteFunc(list.Items, func(p corev1.Pod) bool {
+		o := ordinalOf(p.Name)
+		return o < 0 || p.Name != podName(c, o)
+	}), nil
+}
+
+// liveStatefulSet reads the StatefulSet uncached, nil when there is none.
+func (r *ArcadeDBClusterReconciler) liveStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (*appsv1.StatefulSet, error) {
+	sts := &appsv1.StatefulSet{}
+	err := r.reader().Get(ctx, client.ObjectKeyFromObject(c), sts)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get StatefulSet: %w", err)
+	}
+	return sts, nil
+}
+
+func replicationWanted(c *v1alpha1.ArcadeDBCluster) bool {
+	return c.Spec.TLS.Replication == nil || *c.Spec.TLS.Replication
+}
+
+func notAfter(m *tlsmaterial.Material) metav1.Time { return metav1.NewTime(m.Chain[0].NotAfter) }
+
+// changeName says a kind of change in words.
+func changeName(kind string) string {
+	switch kind {
+	case security.KindRenewal:
+		return "the renewal of the certificate"
+	case security.KindNewCA:
+		return "the move to a new CA"
+	case security.KindHTTPSOn:
+		return "turning HTTPS on"
+	case security.KindHTTPSOff:
+		return "turning HTTPS off"
+	case security.KindReplication:
+		return "a change of the encryption of the replication"
+	case security.KindExpired:
+		return "replacing the expired certificate"
+	}
+	return "a change of TLS or the token"
+}
