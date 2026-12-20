@@ -209,9 +209,9 @@ type HASpec struct {
 	ExtraArgs []string `json:"extraArgs,omitempty"`
 
 	// clusterToken gives the cluster a token of its own, which authenticates the members to each other.
-	// Without it the server derives the token from the root password. Set it, even as an empty object, to
-	// have one that does not change with the password: the operator then generates the token, or reads it
-	// from clusterToken.secretName.
+	// Unset on a new cluster, the operator generates a token. Unset on a cluster from before tokens existed, the
+	// server derives the token from the root password. Set it, even as an empty object, to ask for one that does
+	// not change with the password: the operator then generates the token, or reads it from clusterToken.secretName.
 	// +optional
 	ClusterToken *ClusterTokenSpec `json:"clusterToken,omitempty"`
 }

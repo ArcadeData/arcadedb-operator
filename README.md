@@ -126,9 +126,9 @@ leader, replicas) and `kubectl describe arcadedbcluster demo` (conditions, membe
 | `storage.backupsSize` | unset | Size of a separate backups volume per member; without it backups go to the data volume. **Immutable.** |
 | `ha.clusterName` | the resource name | Raft cluster name. **Immutable.** |
 | `ha.extraArgs` | `[]` | Extra arguments appended to the ArcadeDB server command line, at most 256 of at most 4096 characters. A change restarts the members (an upgrade). With `tls` they may not set `arcadedb.ssl.*` or `arcadedb.ha.tls.*`, and with `ha.clusterToken` no `arcadedb.ha.clusterToken*`. |
-| `ha.clusterToken` | unset | Gives the cluster a token of its own. Set it, even as `{}`, and the operator generates one; `ha.clusterToken.secretName` names a Secret with the key `clusterToken` instead (see [TLS and cluster token](#tls-and-cluster-token)). |
+| `ha.clusterToken` | unset | Gives the cluster a token of its own. Unset: a new cluster gets a generated token, a cluster that predates tokens keeps the derived one. Set it, even as `{}`, and the operator generates one; `ha.clusterToken.secretName` names a Secret with the key `clusterToken` instead (see [TLS and cluster token](#tls-and-cluster-token)). |
 | `tls.secretName` | - | A Secret you manage, with `tls.crt`, `tls.key` and `ca.crt`. Exactly one of `tls.secretName` and `tls.issuerRef`. |
-| `tls.issuerRef` | - | A cert-manager issuer (`name`, `kind` `Issuer` or `ClusterIssuer`, `group` `cert-manager.io`). The operator owns the `Certificate`. |
+| `tls.issuerRef` | - | A cert-manager issuer (`name`, `kind` default `Issuer`, `group` default `cert-manager.io`). The operator owns the `Certificate`. |
 | `tls.extraDnsNames` | `[]` | Names added to the `Certificate`, for example the one of an Ingress. Only with `issuerRef`. |
 | `tls.replication` | `true` | Encrypts the Raft replication between members. `false` encrypts HTTPS only. |
 | `backup.destination` | - | Where backups of this cluster go when they name no destination, and where the backup before an upgrade goes (see [Backup and restore](#backup-and-restore)). Setting or changing it restarts no pod. |
@@ -344,6 +344,7 @@ namespace. The operator never watches Secrets or Certificates: it reads them whe
 The server always opens port 2480, so a client can still send its password over it. The operator uses HTTPS for every member
 that serves it, never falls back to plain HTTP for one that does, and never skips verification (TLS 1.2 or later). To keep
 clients off 2480, use a NetworkPolicy: [`config/samples/networkpolicy_close_plain_http.yaml`](config/samples/networkpolicy_close_plain_http.yaml).
+It lets the operator reach 2490 and 2480, so adjust the namespace and pod labels of the operator in it to your install.
 More samples: [`config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_secret.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_secret.yaml)
 and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_certmanager.yaml).
 
@@ -354,8 +355,10 @@ and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluste
 - Any certificate with client auth from the same CA is accepted on the Raft port: use a CA or Issuer for this cluster only.
 - The server logs a warning that the key is readable by the group. Kubernetes sets that mode with `fsGroup`.
 - A certificate and a CA are read only when the server starts, so every renewal restarts the members.
-- A certificate whose total lifetime is under 14 days keeps the cluster `Degraded`, because the expiry warning starts 14 days
-  before expiry.
+- A certificate that is renewed less than 14 days before it expires keeps the cluster `Degraded` (`CertificateExpiring`) for
+  the days between 14 days before expiry and the renewal. This is the case for every certificate with a lifetime under 14
+  days, and with cert-manager's default `renewBefore` (a third of the lifetime) for every duration under 42 days. Set
+  `renewBefore` to 14 days or more on your issuer's certificates to avoid it.
 - Changing `issuerRef` to `secretName`, or removing `tls`, leaves the cert-manager `Certificate` behind. Delete it by hand.
 - TLS covers HTTPS and the replication. Bolt, Postgres, gRPC and the metrics endpoint of the operator are not covered, and
   there are no HTTPS client certificates.
