@@ -325,9 +325,17 @@ func TestRestoreErrorEventKeepsTheMessageWithoutTheQuery(t *testing.T) {
 	}
 }
 
-// The leader restored the database and handed it to Raft, and does not know whether the cluster has taken it.
+// The leader restored the database and handed it to Raft, and does not know whether the cluster has taken it. An event
+// names the class of the cause when the server's exception has one: with arcadedb.ha.quorum=all a member that does not
+// confirm in time shows as a TimeoutException, and a failed wait for it as an ExecutionException.
 func TestRestoreWithAnUnknownOutcome(t *testing.T) {
 	for exception, unknown := range map[string]bool{
+		"java.util.concurrent.TimeoutException":                             true,
+		"java.util.concurrent.ExecutionException":                           true,
+		"java.net.http.HttpTimeoutException":                                false,
+		"com.arcadedb.integration.restore.RestoreException":                 false,
+		"com.arcadedb.exception.NeedRetryException":                         false,
+		"com.arcadedb.network.binary.QuorumNotReachedException":             false,
 		"com.arcadedb.server.ha.raft.ReplicationDispatchedTimeoutException": true,
 		"com.arcadedb.exception.TransactionOutcomeUnknownException":         true,
 		"com.arcadedb.server.ha.raft.MajorityCommittedAllFailedException":   true,

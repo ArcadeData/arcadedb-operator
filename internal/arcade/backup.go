@@ -454,9 +454,17 @@ func urlSecrets(restoreURL string) []string {
 	return secrets
 }
 
-// outcomeUnknown tells from the class of a server exception that a change was handed to Raft and may be committed: nobody
-// knows (the first two), or a majority has it and another member did not confirm it (the last two).
+// outcomeUnknown tells from the class in the error event of a restore that the database was handed to Raft and may be
+// committed: nobody knows (the first two), or a majority has it and another member did not confirm it (the next two).
+//
+// The event names the cause when the server's exception has one, and the last of the four has one after a wait that ran
+// out or failed: these are the two of java.util.concurrent. In a restore nothing before Raft gives them: whatever goes
+// wrong with the archive is a RestoreException.
 func outcomeUnknown(exception string) bool {
+	switch exception {
+	case "java.util.concurrent.TimeoutException", "java.util.concurrent.ExecutionException":
+		return true
+	}
 	switch exception[strings.LastIndex(exception, ".")+1:] {
 	case "TransactionOutcomeUnknownException", "ReplicationDispatchedTimeoutException",
 		"TransactionCommittedRemotelyException", "MajorityCommittedAllFailedException":
