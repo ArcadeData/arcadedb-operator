@@ -942,7 +942,7 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 			Expect(condition(v1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
 		}
 
-		// expectOneDown expects that at most one member is missing or not settled.
+		// expectOneDown expects that at most one pod is missing or not Ready.
 		expectOneDown := func() {
 			down := []string{}
 			for i := range int(*getSts().Spec.Replicas) {
@@ -1322,6 +1322,70 @@ var _ = Describe("ArcadeDBCluster upgrade", func() {
 			restartMissing()
 			drive(30)
 			Expect(get().Status.SecurityRoll).To(BeNil())
+		})
+
+		It("does not exempt a template that changes after a renewal that came during a pause and waited for a backup", func() {
+			startCluster(2, 1, allow)
+			setUpdateRevision(rollRev)
+			reconcileOnce()
+			reconcileOnce()
+			now = now.Add(10*time.Minute + time.Second)
+			reconcileOnce()
+			Expect(condition(v1alpha1.ConditionUpgrading).Reason).To(Equal("Paused"))
+			Expect(deletes()).To(Equal([]string{"delete:" + pod(0)}))
+			restartMissing()
+			c := get()
+			c.Annotations = nil
+			Expect(k8sClient.Update(bg, c)).To(Succeed())
+
+			// Held in memory only: a whole reconcile would end a run that is not there.
+			withBackup := func() *v1alpha1.ArcadeDBCluster {
+				c := get()
+				c.Status.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: "b", UID: "u"}
+				_, _, err := r.reconcileUpgrade(bg, c, getSts(), fake)
+				Expect(err).NotTo(HaveOccurred())
+				c.Status.ActiveRun = nil
+				return c
+			}
+			By("the template does not have the renewal yet")
+			setRoll(security.KindRenewal)
+			Expect(withBackup().Status.SecurityRoll.Revision).To(BeEmpty())
+
+			By("the template has it")
+			setUpdateRevision("rev-3")
+			c = withBackup()
+			Expect(meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading).Reason).To(Equal("WaitingForRun"))
+			Expect(k8sClient.Status().Update(bg, c)).To(Succeed())
+
+			By("the backup is over, and the template changed again")
+			setUpdateRevision("rev-4")
+			expectWaiting()
+			Expect(deletes()).To(HaveLen(1))
+			Expect(get().Status.SecurityRoll.Revision).To(Equal("rev-3"))
+		})
+
+		It("does not claim to move on when the leader is unknown as an early transfer times out", func() {
+			startCluster(3, 0, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.PauseOnFailure = new(false) })
+			setRoll(security.KindHTTPSOn)
+			setUpdateRevision(rollRev)
+			fake.OnCall = nil
+			for range 6 {
+				safely()
+				comeBack()
+			}
+			Expect(get().Status.Upgrade.Step).To(Equal(stepTransferLeader))
+			moveLeader("")
+			events()
+			now = now.Add(10*time.Minute + time.Second)
+			safely()
+			ev := strings.Join(events(), "|")
+			Expect(ev).To(ContainSubstring("choosing again"))
+			Expect(ev).NotTo(ContainSubstring("moving on"))
+
+			moveLeader(pod(0))
+			simulate()
+			driveSafely()
+			Expect(log.snapshot()).To(Equal([]string{"delete:" + pod(2), "transfer:" + pod(0) + "->" + pod(2), "delete:" + pod(1), "delete:" + pod(0)}))
 		})
 
 		It("pauses a roll that times out and clears it once it has completed after the resume", func() {

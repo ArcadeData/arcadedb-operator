@@ -182,6 +182,10 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	wasPaused := paused(c)
 	if run := c.Status.ActiveRun; run != nil && !r.staysPaused(c, u, target) {
 		// A run starts during a paused upgrade only. What ends the pause waits for it, unconsumed.
+		if u.TargetRevision != target {
+			// With the revision of the paused upgrade, the template does not have the change of TLS or token yet.
+			recordRoll(c, target)
+		}
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForRun,
 			fmt.Sprintf("the upgrade, at step %s, waits for %s to finish", describeStep(u), describeRun(run)))
 		return false, false, nil
@@ -503,9 +507,13 @@ func (r *ArcadeDBClusterReconciler) pause(c *v1alpha1.ArcadeDBCluster, u *v1alph
 // means that nothing waits for it any more. So the old leader of a transfer
 // that turns HTTPS on is not: it has yet to restart, with other pods after it.
 func (r *ArcadeDBClusterReconciler) skipTimedOut(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState) {
+	early, next := u.Step == stepTransferLeader && turnsHTTPSOn(c), "moving on"
+	if early {
+		// Which may be the same transfer.
+		next = "choosing again"
+	}
 	r.event(c, corev1.EventTypeWarning, "UpgradeStepTimeout",
-		fmt.Sprintf("Step %s exceeded the step timeout of %s; moving on", describeStep(u), stepTimeout(c)))
-	early := u.Step == stepTransferLeader && turnsHTTPSOn(c)
+		fmt.Sprintf("Step %s exceeded the step timeout of %s; %s", describeStep(u), stepTimeout(c), next))
 	if u.CurrentPod != "" && !early && !slices.Contains(u.TimedOut, u.CurrentPod) {
 		u.TimedOut = append(u.TimedOut, u.CurrentPod)
 	}
