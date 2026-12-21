@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -487,9 +488,23 @@ func (r *ArcadeDBClusterReconciler) templateMoves(ctx context.Context, c *v1alph
 	would := s.live.DeepCopy()
 	would.Spec.Template = resources.StatefulSet(c, s.inUse).Spec.Template
 	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
-		return false, fmt.Errorf("compare the pod template: %w", err)
+		return false, fmt.Errorf("compare the pod template: %w", apiErrorSummary(err))
 	}
 	return !apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
+}
+
+// apiErrorSummary keeps the reason and the code of an error of the API server and drops its message and details: they can
+// quote the container arguments, and with them a token of extraArgs.
+func apiErrorSummary(err error) error {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return err
+	}
+	st := status.Status()
+	return &apierrors.StatusError{ErrStatus: metav1.Status{
+		Status: st.Status, Code: st.Code, Reason: st.Reason,
+		Message: fmt.Sprintf("the API server refused the dry run: %s (%d)", st.Reason, st.Code),
+	}}
 }
 
 // startRoll writes the copy, and then the settings of the step with the roll in one write of the status. rest is what is
@@ -523,7 +538,12 @@ func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alp
 	}
 	old := st.SecretName
 	if settings.TLSSecret != "" {
-		if to = s.known[settings.TLSSecret]; to == nil {
+		to = s.known[settings.TLSSecret]
+		if to == nil && settings.TLSSecret == old {
+			// The copy in use passed the checks when it was recorded. A full restart keeps it while the source is not good.
+			to = s.copies[old]
+		}
+		if to == nil {
 			return nil, fmt.Errorf("the certificate copy %q is not known", settings.TLSSecret)
 		}
 		if err := r.ensureCopy(ctx, c, to); err != nil {

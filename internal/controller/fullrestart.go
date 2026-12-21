@@ -160,6 +160,9 @@ func (r *ArcadeDBClusterReconciler) allowanceWaited(c *v1alpha1.ArcadeDBCluster,
 	}
 	probe := in
 	probe.Allowed, probe.Available = false, true
+	// A renewal would roll ahead of a change that waits for the annotation, which then still waits for it once the cluster
+	// is Available. The probe asks about those changes only.
+	probe.RollCopy, probe.NewCA = in.InUse.TLSSecret, false
 	if c.Spec.TLS != nil && s.source == nil {
 		// The certificate may still come, for the change the annotation was set for.
 		probe.Want.HTTPS, probe.Want.Replication = true, replicationWanted(c)

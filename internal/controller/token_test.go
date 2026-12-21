@@ -19,6 +19,7 @@ package controller
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -26,10 +27,15 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial"
 )
 
 const (
@@ -314,6 +320,171 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceGenerated))
 		Expect(e.deletes()).To(HaveLen(3))
 		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+	})
+
+	It("keeps the annotation while a change of the token waits for the cluster to be Available, also with a renewal pending", func() {
+		e.running(3, e.withTLS)
+		reset()
+		used := e.get().Status.TLS.SecretName
+		for _, i := range []int{1, 2} {
+			e.down[i] = true
+			Expect(k8sClient.Delete(ctx, e.pods()[e.pod(i)])).To(Succeed())
+		}
+		e.tick()
+		Expect(e.condition("Available").Status).NotTo(Equal(metav1.ConditionTrue))
+		// A running backup holds the renewal back, so that it stays pending.
+		b := &v1alpha1.ArcadeDBBackup{ObjectMeta: metav1.ObjectMeta{Name: e.name + "-run", Namespace: testNamespace},
+			Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+		b.Status.Phase = v1alpha1.PhaseRunning
+		Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
+		setRun := func(run *v1alpha1.RunRef) {
+			c := e.get()
+			c.Status.ActiveRun = run
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		}
+		setRun(&v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID})
+		next := e.issue(e.ca, 3)
+		e.setSource(next)
+		Expect(copyName(e, next)).NotTo(Equal(used))
+		setUserToken(userTokenA)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withUserSecret(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		for range 3 {
+			e.tick()
+		}
+		e.expectTLSReady("AsExpected", "the renewal of the certificate waits for")
+		Expect(e.get().Annotations).To(HaveKey(allowFullRestart))
+		Expect(e.get().Status.FullRestart).To(BeNil())
+
+		setRun(nil)
+		e.down[1], e.down[2] = false, false
+		e.settle()
+		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceSecret))
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		Expect(e.get().Status.TLS.SecretName).To(Equal(copyName(e, next)))
+		e.expectAvailable()
+	})
+
+	It("keeps a token of extraArgs that the API server quotes out of the error of the template comparison", func() {
+		invalid := apierrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, e.name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "template", "spec", "containers").Index(0).Child("command"), []string{argA}, "bad "+argA),
+		})
+		Expect(invalid.Error()).To(ContainSubstring(argTokenA), "the API server quotes it")
+		err := apiErrorSummary(invalid)
+		Expect(err.Error()).NotTo(ContainSubstring(argTokenA))
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "the kind of the error stays")
+		Expect(err.Error()).To(ContainSubstring("Invalid"))
+
+		conflict := apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, e.name, errors.New(argA))
+		Expect(apierrors.IsConflict(apiErrorSummary(conflict))).To(BeTrue())
+		Expect(apiErrorSummary(conflict).Error()).NotTo(ContainSubstring(argTokenA))
+
+		plain := errors.New("connection refused")
+		Expect(apiErrorSummary(plain)).To(MatchError(plain))
+	})
+
+	// withTLSGone runs a cluster with TLS whose source Secret is then deleted, and returns the copy in use.
+	withTLSGone := func(members int32) string {
+		GinkgoHelper()
+		e.running(members, e.withTLS)
+		reset()
+		used := e.get().Status.TLS.SecretName
+		Expect(k8sClient.Delete(ctx, e.secret(e.sourceName()))).To(Succeed())
+		e.tick()
+		e.expectTLSReady("SecretMissing", e.sourceName())
+		return used
+	}
+	expectKept := func(used string, members int) {
+		GinkgoHelper()
+		Expect(e.get().Status.TLS.SecretName).To(Equal(used))
+		Expect(mounted(e.sts().Spec.Template.Spec)).To(Equal(used))
+		Expect(e.pods()).To(HaveLen(members))
+		for name, p := range e.pods() {
+			Expect(mounted(p.Spec)).To(Equal(used), name)
+			Expect(tokenArgs(p.Spec)).To(Equal([]string{tokenPathArg}), name)
+		}
+	}
+
+	DescribeTable("changes the token by a full restart that keeps the certificate in use while the TLS source is missing",
+		func(members int32, annotate bool) {
+			used := withTLSGone(members)
+			setUserToken(userTokenA)
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+				withUserSecret(c)
+				if annotate {
+					c.Annotations[allowFullRestart] = annotationOn
+				}
+			})
+			e.tick()
+			f := e.get().Status.FullRestart
+			Expect(f).NotTo(BeNil(), "%v", e.writes)
+			Expect(f.Kind).To(Equal("Token"))
+			Expect(f.PreviousTLS.SecretName).To(Equal(used))
+			Expect(e.get().Status.TLS.SecretName).To(Equal(used))
+			Expect(mounted(e.sts().Spec.Template.Spec)).To(Equal(used))
+
+			e.settle()
+			Expect(e.get().Status.FullRestart).To(BeNil())
+			Expect(e.deletes()).To(HaveLen(int(members)))
+			Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceSecret))
+			expectKept(used, int(members))
+			Expect(e.secret(used)).NotTo(BeNil())
+			e.expectTLSReady("SecretMissing", "keep the certificate they have")
+			Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+			e.expectAvailable()
+			expectHidden(userTokenA)
+		},
+		Entry("three members with the annotation", int32(3), true),
+		Entry("one member without it", int32(1), false),
+	)
+
+	It("recovers from a failed full restart by another one while the TLS source is missing", func() {
+		used := withTLSGone(3)
+		setUserToken(userTokenA)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withUserSecret(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		setDown(true)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+
+		By("the documented way out: a change of the template with the annotation")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Image = otherImage
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.tick()
+		f := e.get().Status.FullRestart
+		Expect(f).NotTo(BeNil())
+		Expect(f.Failed).To(BeFalse(), "%v", e.writes)
+		Expect(f.Kind).To(Equal("Template"))
+		Expect(templateImage(e.sts())).To(Equal(otherImage))
+		setDown(false)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.LastCompletedImage).To(Equal(otherImage))
+		expectKept(used, 3)
+		e.expectAvailable()
+	})
+
+	It("records no certificate copy that the members do not use or that cannot be read", func() {
+		used := withTLSGone(3)
+		c := e.get()
+		s := &securityState{known: map[string]*tlsmaterial.Material{}, copies: map[string]*tlsmaterial.Material{used: nil}}
+		_, err := e.r.recordSettings(ctx, c, s, resources.Settings{TLSSecret: used, HTTPS: true})
+		Expect(err).To(MatchError(ContainSubstring("is not known")), "the copy in use cannot be read")
+		s.copies[used] = e.material(used)
+		_, err = e.r.recordSettings(ctx, c.DeepCopy(), s, resources.Settings{TLSSecret: e.name + "-tls-other", HTTPS: true})
+		Expect(err).To(MatchError(ContainSubstring("is not known")), "not the copy in use")
+		to, err := e.r.recordSettings(ctx, c, s, resources.Settings{TLSSecret: used, HTTPS: true})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(to).To(BeIdenticalTo(s.copies[used]))
 	})
 
 	It("keeps the copy when the named Secret is edited in place, and asks for a restart", func() {
