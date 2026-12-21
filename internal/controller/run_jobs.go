@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -101,6 +102,11 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 	if err != nil {
 		return nil, err
 	}
+	ca, err := caBundle(ctx, r.APIReader, c)
+	if err != nil {
+		return nil, err
+	}
+	cfg.CA = string(ca)
 	st := run.RunStatus()
 	cfg.Databases = make([]string, len(st.Databases))
 	for i, d := range st.Databases {
@@ -117,16 +123,17 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 		Destination: *st.Destination, Worker: cfg, Now: r.Now(),
 	}, index, r.WorkerImage)
 
-	err = r.Create(ctx, cm)
-	if apierrors.IsAlreadyExists(err) {
-		// Left by a reconcile that did not get to the Job.
-		existing := &corev1.ConfigMap{}
-		if err = r.APIReader.Get(ctx, client.ObjectKeyFromObject(cm), existing); err == nil && !metav1.IsControlledBy(existing, run.Object()) {
-			return fmt.Errorf("a ConfigMap %s exists that does not belong to this run", cm.Name), nil
+	same, refused, err := r.createConfig(ctx, run, cm)
+	if err == nil && refused == nil && !same {
+		// The members or the bundle changed since. A ConfigMap of a run is immutable, and the operator may not delete one.
+		// So this Job gets its own, and the old one goes with the run.
+		resources.NameConfigByContent(job, cm)
+		if same, refused, err = r.createConfig(ctx, run, cm); err == nil && refused == nil && !same {
+			refused = fmt.Errorf("the ConfigMap %s has another content than its name says", cm.Name)
 		}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("create ConfigMap %s: %w", cm.Name, err)
+	if err != nil || refused != nil {
+		return refused, err
 	}
 	err = r.Create(ctx, job)
 	if apierrors.IsInvalid(err) {
@@ -137,6 +144,25 @@ func (r *RunReconciler) createJob(ctx context.Context, run Run, c *v1alpha1.Arca
 	}
 	logf.FromContext(ctx).Info("Created a Job", "job", job.Name, "cluster", c.Name)
 	return nil, nil
+}
+
+// createConfig creates the ConfigMap of a Job, or finds the one left by a reconcile that did not get to the Job. same is
+// false when that one has another content.
+func (r *RunReconciler) createConfig(ctx context.Context, run Run, cm *corev1.ConfigMap) (same bool, refused, err error) {
+	existing := &corev1.ConfigMap{}
+	err = r.Create(ctx, cm)
+	if apierrors.IsAlreadyExists(err) {
+		err = r.APIReader.Get(ctx, client.ObjectKeyFromObject(cm), existing)
+	} else {
+		existing = cm
+	}
+	switch {
+	case err != nil:
+		return false, nil, fmt.Errorf("create ConfigMap %s: %w", cm.Name, err)
+	case !metav1.IsControlledBy(existing, run.Object()):
+		return false, fmt.Errorf("a ConfigMap %s exists that does not belong to this run", cm.Name), nil
+	}
+	return maps.Equal(existing.Data, cm.Data), nil, nil
 }
 
 // members returns the URL of every ordinal up to the larger of the replicas of the StatefulSet and of the spec: the pods
@@ -153,11 +179,36 @@ func (r *RunReconciler) members(ctx context.Context, c *v1alpha1.ArcadeDBCluster
 	case !apierrors.IsNotFound(err):
 		return nil, fmt.Errorf("get StatefulSet %s: %w", c.Name, err)
 	}
+	endpoint, err := r.podEndpoints(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 	urls := make(map[string]string, count)
 	for i := range count {
-		urls[podName(c, i)] = r.Endpoint(c, i)
+		urls[podName(c, i)] = endpoint(i)
 	}
 	return urls, nil
+}
+
+// podEndpoints returns the URL of a member by its pod, read now: status.members can be of before the pod was replaced, and
+// the password must not go in clear to one that serves HTTPS since. A member without a pod will start with the settings in
+// use, whatever its last pod did.
+func (r *RunReconciler) podEndpoints(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (func(ordinal int32) string, error) {
+	pods := &corev1.PodList{}
+	if err := r.APIReader.List(ctx, pods, client.InNamespace(c.Namespace), client.MatchingLabels(resources.SelectorLabels(c))); err != nil {
+		return nil, fmt.Errorf("list the pods of cluster %s: %w", c.Name, err)
+	}
+	https := make(map[string]bool, len(pods.Items))
+	for i := range pods.Items {
+		https[pods.Items[i].Name] = resources.ServesHTTPS(&pods.Items[i])
+	}
+	return func(ordinal int32) string {
+		serves, found := https[podName(c, ordinal)]
+		if !found {
+			serves = startsWithHTTPS(c)
+		}
+		return r.Endpoint(c, ordinal, serves)
+	}, nil
 }
 
 // findJob reads the Job with the given name, nil when there is none, and its pods.

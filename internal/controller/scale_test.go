@@ -174,8 +174,8 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  rec,
-			Arcade:    func(_, _ string) arcade.ArcadeClient { return fake },
-			Endpoint:  func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Arcade:    func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil },
+			Endpoint:  testEndpoint,
 			Now:       func() time.Time { return now },
 		}
 	})
@@ -585,7 +585,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 	// failLeaderLookup makes the reconciler's peer lookup on the leader fail; call reset before each reconcile.
 	failLeaderLookup := func(leader int) *lookupFailer {
 		lf := &lookupFailer{Fake: fake, endpoint: pod(leader)}
-		r.Arcade = func(_, _ string) arcade.ArcadeClient { return lf }
+		r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return lf, nil }
 		return lf
 	}
 
@@ -610,7 +610,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(2)))
 
 		By("a peer found on the leader by hostname is removed")
-		r.Arcade = func(_, _ string) arcade.ArcadeClient { return fake }
+		r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil }
 		fake.Lock()
 		for _, m := range fake.Members {
 			m.Peers = []arcade.Peer{{ID: "raft-0", Address: pod(0) + ".headless:2434"}, {ID: "b"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}

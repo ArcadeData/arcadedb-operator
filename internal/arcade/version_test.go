@@ -56,3 +56,22 @@ func TestBackupSupported(t *testing.T) {
 		}
 	}
 }
+
+func TestReplicationTLSSupported(t *testing.T) {
+	for _, v := range []string{MinReplicationTLSVersion, MinReplicationTLSVersion + "-SNAPSHOT", "27.1.2", "28.1.1"} {
+		if err := ReplicationTLSSupported(v); err != nil {
+			t.Errorf("%q: %v", v, err)
+		}
+	}
+	for _, v := range []string{"26.12.1", "26.12.2", "26.12.1-SNAPSHOT"} {
+		err := ReplicationTLSSupported(v)
+		if !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%q: want ErrUnsupported, got %v", v, err)
+		}
+	}
+	for _, v := range []string{"", "latest", "sha256:0123", "custom"} {
+		if err := ReplicationTLSSupported(v); err == nil || errors.Is(err, ErrUnsupported) {
+			t.Errorf("%q: an unreadable version is not called too old, got %v", v, err)
+		}
+	}
+}

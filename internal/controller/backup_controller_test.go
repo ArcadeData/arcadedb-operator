@@ -78,8 +78,8 @@ var _ = Describe("ArcadeDBBackup", func() {
 			Client:      recordingClient{Client: k8sClient, log: log, conflicts: &conflicts},
 			APIReader:   k8sClient,
 			Recorder:    rec,
-			Arcade:      func(_, _ string) arcade.BackupClient { return fake },
-			Endpoint:    func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Arcade:      func(_, _ string, _ []byte) (arcade.BackupClient, error) { return fake, nil },
+			Endpoint:    testEndpoint,
 			Now:         func() time.Time { return now },
 			WorkerImage: testWorker,
 		}}
@@ -99,8 +99,8 @@ var _ = Describe("ArcadeDBBackup", func() {
 			APIReader: k8sClient,
 			Scheme:    k8sClient.Scheme(),
 			Recorder:  rec,
-			Arcade:    func(_, _ string) arcade.ArcadeClient { return fake },
-			Endpoint:  func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Arcade:    func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil },
+			Endpoint:  testEndpoint,
 			Now:       func() time.Time { return now },
 		}
 	})
@@ -669,7 +669,7 @@ var _ = Describe("ArcadeDBBackup", func() {
 		hooked := &claimDuringStatus{Fake: fake, claim: func() {
 			Expect(br.claimRun(bg, getCluster(), v1alpha1.RunRef{Kind: kindBackup, Name: "x", UID: "x"})).To(BeTrue())
 		}}
-		cr.Arcade = func(_, _ string) arcade.ArcadeClient { return hooked }
+		cr.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return hooked, nil }
 		reconcileCluster()
 		Expect(getCluster().Status.Upgrade).To(BeNil())
 		Expect(getCluster().Status.ActiveRun).NotTo(BeNil())
@@ -745,7 +745,7 @@ var _ = Describe("ArcadeDBBackup", func() {
 		hooked := &claimDuringStatus{Fake: fake, claim: func() {
 			Expect(br.claimRun(bg, getCluster(), v1alpha1.RunRef{Kind: kindBackup, Name: "x", UID: "x"})).To(BeTrue())
 		}}
-		cr.Arcade = func(_, _ string) arcade.ArcadeClient { return hooked }
+		cr.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return hooked, nil }
 		reconcileCluster()
 		Expect(fake.CallsSnapshot()).NotTo(ContainElement(HavePrefix("transfer:")))
 		Expect(getCluster().Status.ActiveRun).NotTo(BeNil())

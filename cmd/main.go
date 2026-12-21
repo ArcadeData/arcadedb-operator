@@ -247,8 +247,8 @@ func main() {
 		Scheme:    mgr.GetScheme(),
 		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
 		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
-		Arcade: func(user, password string) arcade.ArcadeClient {
-			return arcade.NewDriversClient(user, password, nil)
+		Arcade: func(user, password string, caPEM []byte) (arcade.ArcadeClient, error) {
+			return memberClient(user, password, caPEM)
 		},
 		Endpoint: resources.PodEndpoint,
 		Now:      time.Now,
@@ -261,8 +261,8 @@ func main() {
 		APIReader: mgr.GetAPIReader(),
 		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
 		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
-		Arcade: func(user, password string) arcade.BackupClient {
-			return arcade.NewDriversClient(user, password, nil)
+		Arcade: func(user, password string, caPEM []byte) (arcade.BackupClient, error) {
+			return memberClient(user, password, caPEM)
 		},
 		Endpoint:    resources.PodEndpoint,
 		Now:         time.Now,
@@ -302,4 +302,13 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// memberClient talks to the members of a cluster, and verifies those that serve HTTPS with its CA bundle.
+func memberClient(user, password string, caPEM []byte) (arcade.Client, error) {
+	httpClient, err := arcade.HTTPClient(caPEM)
+	if err != nil {
+		return nil, err
+	}
+	return arcade.NewDriversClient(user, password, httpClient), nil
 }

@@ -33,6 +33,8 @@
   resources:
   - secrets
   verbs:
+  - create
+  - delete
   - get
 - apiGroups:
   - ""
@@ -115,6 +117,14 @@
   - get
   - list
   - watch
+- apiGroups:
+  - cert-manager.io
+  resources:
+  - certificates
+  verbs:
+  - create
+  - get
+  - patch
 - apiGroups:
   - policy
   resources:

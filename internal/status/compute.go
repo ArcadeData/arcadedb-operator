@@ -68,6 +68,11 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		PreUpgrade:         c.Status.PreUpgrade,
 		LastCompletedImage: c.Status.LastCompletedImage,
 		ActiveRun:          c.Status.ActiveRun,
+		TLS:                c.Status.TLS,
+		ClusterToken:       c.Status.ClusterToken,
+		SecurityRoll:       c.Status.SecurityRoll,
+		FullRestart:        c.Status.FullRestart,
+		RetiredSecrets:     c.Status.RetiredSecrets,
 		Conditions:         append([]metav1.Condition(nil), c.Status.Conditions...),
 	}
 
@@ -84,6 +89,11 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 			m.Capabilities = o.Member.Capabilities
 			m.AppliedIndex = o.Member.AppliedIndex
 			m.Lag = max(0, o.Member.LeaderCommitIndex-o.Member.AppliedIndex)
+		}
+		m.HTTPS = resources.ServesHTTPS(&o.Pod)
+		if errors.Is(o.Err, ErrPodMissing) {
+			// It comes back with the settings in use, and the URLs of a Job are fixed before that.
+			m.HTTPS = c.Status.TLS != nil && c.Status.TLS.HTTPS
 		}
 		m.Ready = podReady(o.Pod) && o.answered()
 		if m.Ready {
@@ -199,14 +209,14 @@ func podReady(p corev1.Pod) bool {
 func podVersion(p corev1.Pod) string {
 	for _, ct := range p.Spec.Containers {
 		if ct.Name == resources.ContainerName {
-			return imageVersion(ct.Image)
+			return ImageVersion(ct.Image)
 		}
 	}
 	return ""
 }
 
-// imageVersion returns the digest of a digest-pinned image, else the tag, else "latest".
-func imageVersion(image string) string {
+// ImageVersion returns the digest of a digest-pinned image, else the tag, else "latest".
+func ImageVersion(image string) string {
 	if _, digest, ok := strings.Cut(image, "@"); ok {
 		return digest
 	}

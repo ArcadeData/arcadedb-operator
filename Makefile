@@ -88,7 +88,7 @@ setup-test-e2e: ## Create (or reuse) the e2e kind cluster, load the images, inst
 .PHONY: test-e2e
 test-e2e: manifests generate fmt vet setup-test-e2e ## Run the e2e tests on kind; the cluster is kept when a test fails
 	KUBECONFIG=$(E2E_KUBECONFIG) $(E2E_IMAGES) \
-		go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 120m
+		go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 180m
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e

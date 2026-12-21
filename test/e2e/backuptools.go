@@ -74,6 +74,8 @@ const (
 
 const (
 	workerSelector = "app.kubernetes.io/name=arcadedb-worker"
+	// memberSelector selects the member pods, by the label resources.SelectorLabels gives them.
+	memberSelector = "app.kubernetes.io/name=arcadedb"
 	recordType     = "Rec"
 	commandKey     = "command"
 	// runTimeout bounds the wait for a backup or a restore of a test, not the run itself.

@@ -42,7 +42,7 @@ func cluster(replicas int32) *v1alpha1.ArcadeDBCluster {
 }
 
 func args(c *v1alpha1.ArcadeDBCluster) []string {
-	return StatefulSet(c).Spec.Template.Spec.Containers[0].Command
+	return StatefulSet(c, Settings{}).Spec.Template.Spec.Containers[0].Command
 }
 
 func serverListOf(c *v1alpha1.ArcadeDBCluster) []string {
@@ -55,7 +55,7 @@ func serverListOf(c *v1alpha1.ArcadeDBCluster) []string {
 }
 
 func hasSpread(c *v1alpha1.ArcadeDBCluster, key string) bool {
-	for _, tc := range StatefulSet(c).Spec.Template.Spec.TopologySpreadConstraints {
+	for _, tc := range StatefulSet(c, Settings{}).Spec.Template.Spec.TopologySpreadConstraints {
 		if tc.TopologyKey == key {
 			return true
 		}
@@ -67,20 +67,20 @@ func TestPodTemplateUnchangedByReplicas(t *testing.T) {
 	g := NewWithT(t)
 	a, b := cluster(3), cluster(5)
 	a.Status.InitialPeers, b.Status.InitialPeers = 3, 3
-	g.Expect(StatefulSet(a).Spec.Template).To(Equal(StatefulSet(b).Spec.Template))
-	g.Expect(*StatefulSet(b).Spec.Replicas).To(BeEquivalentTo(5))
+	g.Expect(StatefulSet(a, Settings{}).Spec.Template).To(Equal(StatefulSet(b, Settings{}).Spec.Template))
+	g.Expect(*StatefulSet(b, Settings{}).Spec.Replicas).To(BeEquivalentTo(5))
 
 	for _, tc := range []struct{ peers, from, to int32 }{{3, 3, 2}, {1, 1, 3}} {
 		x, y := cluster(tc.from), cluster(tc.to)
 		x.Status.InitialPeers, y.Status.InitialPeers = tc.peers, tc.peers
-		g.Expect(StatefulSet(x).Spec.Template).To(Equal(StatefulSet(y).Spec.Template))
+		g.Expect(StatefulSet(x, Settings{}).Spec.Template).To(Equal(StatefulSet(y, Settings{}).Spec.Template))
 	}
 }
 
 func TestStatefulSetIsDeterministic(t *testing.T) {
 	g := NewWithT(t)
 	c := cluster(3)
-	g.Expect(StatefulSet(c)).To(Equal(StatefulSet(c)))
+	g.Expect(StatefulSet(c, Settings{})).To(Equal(StatefulSet(c, Settings{})))
 }
 
 func TestServerListFromInitialPeers(t *testing.T) {
@@ -100,12 +100,12 @@ func TestHAEnabledForSingleReplica(t *testing.T) {
 }
 
 func TestUpdateStrategyIsOnDelete(t *testing.T) {
-	NewWithT(t).Expect(string(StatefulSet(cluster(3)).Spec.UpdateStrategy.Type)).To(Equal("OnDelete"))
+	NewWithT(t).Expect(string(StatefulSet(cluster(3), Settings{}).Spec.UpdateStrategy.Type)).To(Equal("OnDelete"))
 }
 
 func TestProbesAndGracePeriod(t *testing.T) {
 	g := NewWithT(t)
-	pod := StatefulSet(cluster(3)).Spec.Template.Spec
+	pod := StatefulSet(cluster(3), Settings{}).Spec.Template.Spec
 	sp := pod.Containers[0].StartupProbe
 	g.Expect(sp).NotTo(BeNil())
 	g.Expect(sp.HTTPGet.Path).To(Equal("/api/v1/health"))
@@ -143,7 +143,7 @@ func TestPDBRenderedWhenEnabledUnset(t *testing.T) {
 
 func TestRootPasswordFromSecretFile(t *testing.T) {
 	g := NewWithT(t)
-	pod := StatefulSet(cluster(3)).Spec.Template.Spec
+	pod := StatefulSet(cluster(3), Settings{}).Spec.Template.Spec
 	a := pod.Containers[0].Command
 	g.Expect(a).To(ContainElement("-Darcadedb.server.rootPasswordPath=/etc/arcadedb/secrets/rootPassword"))
 	g.Expect(pod.Volumes).To(ContainElement(WithTransform(func(v corev1.Volume) string {
@@ -171,12 +171,12 @@ func TestRootPasswordFromSecretFile(t *testing.T) {
 func TestServicesAndEndpoint(t *testing.T) {
 	g := NewWithT(t)
 	c := cluster(3)
-	g.Expect(PodEndpoint(c, 1)).To(Equal("http://db-1.db-headless.ns.svc:2480"))
-	h := HeadlessService(c)
+	g.Expect(PodEndpoint(c, 1, false)).To(Equal("http://db-1.db-headless.ns.svc:2480"))
+	h := HeadlessService(c, Settings{})
 	g.Expect(h.Name).To(Equal("db-headless"))
 	g.Expect(h.Spec.ClusterIP).To(Equal("None"))
 	g.Expect(h.Spec.PublishNotReadyAddresses).To(BeTrue())
-	g.Expect(ClientService(c).Name).To(Equal("db"))
+	g.Expect(ClientService(c, Settings{}).Name).To(Equal("db"))
 	g.Expect(Labels(c)).To(HaveKeyWithValue("app.kubernetes.io/instance", "db"))
 }
 
@@ -185,11 +185,11 @@ func TestBackupsClaimAndExtraArgs(t *testing.T) {
 	c := cluster(3)
 	bs := resource.MustParse("5Gi")
 	c.Spec.Storage.BackupsSize = &bs
-	c.Spec.HA.ExtraArgs = []string{"-Dfoo=bar"}
-	ss := StatefulSet(c)
+	c.Spec.HA.ExtraArgs = []string{extraArg}
+	ss := StatefulSet(c, Settings{})
 	g.Expect(ss.Spec.VolumeClaimTemplates).To(HaveLen(2))
 	a := ss.Spec.Template.Spec.Containers[0].Command
-	g.Expect(a[len(a)-1]).To(Equal("-Dfoo=bar"))
+	g.Expect(a[len(a)-1]).To(Equal(extraArg))
 	g.Expect(a).To(ContainElement("-Darcadedb.ha.clusterName=db"))
 }
 
@@ -197,7 +197,7 @@ func TestBackupsClaimAndExtraArgs(t *testing.T) {
 // so without fsGroup the server cannot write its databases.
 func TestPodRunsAsArcadeDBUserWithVolumeOwnership(t *testing.T) {
 	g := NewWithT(t)
-	pod := StatefulSet(cluster(3)).Spec.Template.Spec
+	pod := StatefulSet(cluster(3), Settings{}).Spec.Template.Spec
 	sc := pod.SecurityContext
 	g.Expect(sc).NotTo(BeNil())
 	g.Expect(sc.RunAsUser).To(HaveValue(BeEquivalentTo(1000)))
@@ -219,7 +219,7 @@ func TestPodRunsAsArcadeDBUserWithVolumeOwnership(t *testing.T) {
 // With a read-only root filesystem every directory the server writes outside the data volume is an emptyDir.
 func TestWritableDirectoriesOnReadOnlyRoot(t *testing.T) {
 	g := NewWithT(t)
-	pod := StatefulSet(cluster(3)).Spec.Template.Spec
+	pod := StatefulSet(cluster(3), Settings{}).Spec.Template.Spec
 	mounts := map[string]string{}
 	for _, m := range pod.Containers[0].VolumeMounts {
 		mounts[m.MountPath] = m.Name
@@ -241,7 +241,7 @@ func TestWritableDirectoriesOnReadOnlyRoot(t *testing.T) {
 // Nothing is mounted over the image's own config directory, which holds the logging configuration.
 func TestConfigDirectoryIsOnTheDataVolume(t *testing.T) {
 	g := NewWithT(t)
-	container := StatefulSet(cluster(3)).Spec.Template.Spec.Containers[0]
+	container := StatefulSet(cluster(3), Settings{}).Spec.Template.Spec.Containers[0]
 	g.Expect(container.Command).To(ContainElement("-Darcadedb.server.configDirectory=/home/arcadedb/data/config"))
 	for _, m := range container.VolumeMounts {
 		g.Expect(m.MountPath).NotTo(Equal("/home/arcadedb/config"))
@@ -262,7 +262,7 @@ func TestPVCRetentionPolicy(t *testing.T) {
 	} {
 		c := cluster(3)
 		c.Spec.PVCRetention = tc.retention
-		p := StatefulSet(c).Spec.PersistentVolumeClaimRetentionPolicy
+		p := StatefulSet(c, Settings{}).Spec.PersistentVolumeClaimRetentionPolicy
 		g.Expect(p).NotTo(BeNil())
 		g.Expect(p.WhenDeleted).To(Equal(tc.whenDeleted), tc.retention)
 		g.Expect(p.WhenScaled).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType), tc.retention)

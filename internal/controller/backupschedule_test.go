@@ -120,8 +120,8 @@ var _ = Describe("ArcadeDBBackupSchedule", func() {
 		restart()
 		cr = &ArcadeDBClusterReconciler{
 			Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme(), Recorder: rec,
-			Arcade:   func(_, _ string) arcade.ArcadeClient { return arcade.NewFake() },
-			Endpoint: func(c *v1alpha1.ArcadeDBCluster, i int32) string { return fmt.Sprintf("%s-%d", c.Name, i) },
+			Arcade:   func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return arcade.NewFake(), nil },
+			Endpoint: testEndpoint,
 			Now:      func() time.Time { return now },
 		}
 	})

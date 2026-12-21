@@ -21,6 +21,7 @@ package e2e
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -113,6 +114,8 @@ func (pf *portForward) addr() string { return fmt.Sprintf("127.0.0.1:%d", pf.loc
 
 func (pf *portForward) url() string { return "http://" + pf.addr() }
 
+func (pf *portForward) httpsURL() string { return "https://" + pf.addr() }
+
 // reconnect kills the running kubectl so the loop starts a new one, which
 // picks a live pod behind a Service.
 func (pf *portForward) reconnect() {
@@ -130,8 +133,12 @@ func (pf *portForward) stop() {
 
 func newArcadeServer(t *testing.T, url, password string) *arcadedb.Server {
 	t.Helper()
-	srv, err := arcadedb.NewServer(url, arcadedb.WithBasicAuth("root", password),
-		arcadedb.WithHTTPClient(&http.Client{Timeout: writeTimeout}))
+	return newArcadeServerWith(t, url, password, &http.Client{Timeout: writeTimeout})
+}
+
+func newArcadeServerWith(t *testing.T, url, password string, hc *http.Client) *arcadedb.Server {
+	t.Helper()
+	srv, err := arcadedb.NewServer(url, arcadedb.WithBasicAuth("root", password), arcadedb.WithHTTPClient(hc))
 	if err != nil {
 		t.Fatalf("arcadedb client: %v", err)
 	}
@@ -157,7 +164,20 @@ type WriteLoad struct {
 func StartWriteLoad(t *testing.T, ns, name, password string) *WriteLoad {
 	t.Helper()
 	pf := startPortForward(t, ns, "svc/"+name)
-	srv := newArcadeServer(t, pf.url(), password)
+	return startWriteLoad(t, pf, newArcadeServer(t, pf.url(), password))
+}
+
+// StartWriteLoadHTTPS is StartWriteLoad over the HTTPS port of the client Service, which is verified by its name with
+// the CAs of pool.
+func StartWriteLoadHTTPS(t *testing.T, ns, name, password string, pool *x509.CertPool) *WriteLoad {
+	t.Helper()
+	pf := startPortForwardTo(t, ns, "svc/"+name, httpsPort)
+	hc := httpsClient(pool, name+"."+ns+".svc", writeTimeout)
+	return startWriteLoad(t, pf, newArcadeServerWith(t, pf.httpsURL(), password, hc))
+}
+
+func startWriteLoad(t *testing.T, pf *portForward, srv *arcadedb.Server) *WriteLoad {
+	t.Helper()
 	w := &WriteLoad{t: t, pf: pf, srv: srv, done: make(chan struct{})}
 
 	setup := []string{

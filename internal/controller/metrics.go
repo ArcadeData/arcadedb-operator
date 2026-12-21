@@ -25,6 +25,8 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
 
+const namespaceLabel = "namespace"
+
 var (
 	actionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "arcadedb_operator_actions_total",
@@ -42,6 +44,11 @@ var (
 		Buckets: prometheus.ExponentialBuckets(1, 2, 12),
 	}, []string{"step"})
 
+	certificateExpiry = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "arcadedb_operator_certificate_expiry_timestamp_seconds",
+		Help: "When the first certificate that a member of the cluster runs on expires, as a Unix time. Without TLS there is no series.",
+	}, []string{namespaceLabel, "cluster"})
+
 	// The results of the scheduled backups, taken from the status of the schedules. There is no label for the database: the
 	// status of the backups has the details.
 	backupLastSuccess = backupGauge("last_success_timestamp_seconds", "End of the last scheduled backup that succeeded, as a Unix time. "+
@@ -53,13 +60,22 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(actionsTotal, reconcileErrorsTotal, upgradeStepSeconds,
+	metrics.Registry.MustRegister(actionsTotal, reconcileErrorsTotal, upgradeStepSeconds, certificateExpiry,
 		backupLastSuccess, backupDuration, backupBytes, backupFailed)
+}
+
+// setExpiryMetric publishes the expiry, or removes the series when it is zero.
+func setExpiryMetric(namespace, cluster string, expiry time.Time) {
+	if expiry.IsZero() {
+		certificateExpiry.DeleteLabelValues(namespace, cluster)
+		return
+	}
+	certificateExpiry.WithLabelValues(namespace, cluster).Set(float64(expiry.Unix()))
 }
 
 func backupGauge(name, help string) *prometheus.GaugeVec {
 	return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "arcadedb_operator_backup_" + name, Help: help},
-		[]string{"namespace", "cluster", "schedule"})
+		[]string{namespaceLabel, "cluster", "schedule"})
 }
 
 // setBackupMetrics publishes the results in the status of a schedule. Before the first finished backup there is no series.
@@ -81,6 +97,6 @@ func setBackupMetrics(s *v1alpha1.ArcadeDBBackupSchedule, now time.Time) {
 // dropBackupMetrics removes the series of a schedule, for every cluster it had.
 func dropBackupMetrics(namespace, schedule string) {
 	for _, g := range []*prometheus.GaugeVec{backupLastSuccess, backupDuration, backupBytes, backupFailed} {
-		g.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "schedule": schedule})
+		g.DeletePartialMatch(prometheus.Labels{namespaceLabel: namespace, "schedule": schedule})
 	}
 }

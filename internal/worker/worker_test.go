@@ -18,13 +18,17 @@ package worker
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
+	stdlog "log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +36,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial/tlstest"
 )
 
 func writeConfig(t *testing.T, cfg Config) string {
@@ -206,5 +211,62 @@ func TestSecretsReachNeitherTheLogNorTheReport(t *testing.T) {
 		if strings.Contains(all, secret) {
 			t.Errorf("%q leaked:\n%s", secret, all)
 		}
+	}
+}
+
+// The members are asked over verified HTTPS with the bundle of the configuration, and not at all with another one.
+func TestWorkerTrustsTheBundleOfItsConfiguration(t *testing.T) {
+	ca := tlstest.NewCA(t, "ca")
+	pair := ca.Issue(tlstest.Options{DNSNames: []string{"localhost"}})
+	cert, err := tls.X509KeyPair(pair.CertPEM, pair.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked atomic.Int32
+	db := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	db.Config.ErrorLog = stdlog.New(io.Discard, "", 0)
+	db.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	db.StartTLS()
+	defer db.Close()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "password"), []byte("pw"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := newEnv(t, "orders").cfg
+	cfg.Members = map[string]string{db0: strings.Replace(db.URL, "127.0.0.1", "localhost", 1)}
+	cfg.PasswordFile = filepath.Join(dir, "password")
+	cfg.S3.Bucket, cfg.S3.Region = "b", "eu-west-1"
+	for _, c := range []struct {
+		name, ca string
+		asked    bool
+	}{
+		{"its CA", string(ca.PEM()), true},
+		{"another CA", string(tlstest.NewCA(t, "other").PEM()), false},
+		{"no bundle", "", false},
+		{"not a bundle", "x", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			asked.Store(0)
+			cfg.CA = c.ca
+			// The refusal is not a leader, so the run only ends here by its deadline.
+			cfg.Deadline = time.Now().Add(2 * time.Second)
+			rep := runMain(t, logr.Discard(), cfg)
+			if len(rep.Items) != 1 || rep.Items[0].Result != v1alpha1.ResultFailed || (asked.Load() > 0) != c.asked {
+				t.Fatalf("%d requests, report %+v", asked.Load(), rep)
+			}
+			if c.ca == "x" && !strings.Contains(rep.Items[0].Message, "no PEM certificate") {
+				t.Fatalf("message %q", rep.Items[0].Message)
+			}
+		})
+	}
+}
+
+func TestConfigWithoutBundleHasNoField(t *testing.T) {
+	b, err := json.Marshal(Config{})
+	if err != nil || strings.Contains(string(b), `"ca"`) {
+		t.Fatalf("%s, %v", b, err)
 	}
 }

@@ -18,11 +18,13 @@ package v1alpha1
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,8 +36,18 @@ import (
 )
 
 const (
-	testVersion = "26.12.1"
-	testImage   = "reg.example.com/arcadedb:x"
+	keySecretName    = "secretName"
+	testIssuer       = "my-ca"
+	keyTLS           = "tls"
+	testCredentials  = "arcadedb-root"
+	testTLSSecret    = "demo-tls"
+	testKindTLS      = "TLS"
+	keyIssuerRef     = "issuerRef"
+	keyExtraDNSNames = "extraDnsNames"
+	keyClusterToken  = "clusterToken"
+	keyExtraArgs     = "extraArgs"
+	testVersion      = "26.12.1"
+	testImage        = "reg.example.com/arcadedb:x"
 )
 
 var k8sClient client.Client
@@ -88,7 +100,7 @@ func newCluster(mutateSpec func(spec map[string]any)) *unstructured.Unstructured
 	spec := map[string]any{
 		"version":           testVersion,
 		"replicas":          int64(3),
-		"credentialsSecret": "arcadedb-root",
+		"credentialsSecret": testCredentials,
 	}
 	if mutateSpec != nil {
 		mutateSpec(spec)
@@ -197,7 +209,7 @@ func TestExplicitFalsePauseOnFailureSurvivesTypedCreate(t *testing.T) {
 		Spec: ArcadeDBClusterSpec{
 			Version:           testVersion,
 			Replicas:          3,
-			CredentialsSecret: "arcadedb-root",
+			CredentialsSecret: testCredentials,
 			UpgradePolicy:     UpgradePolicy{PauseOnFailure: &no},
 		},
 	}
@@ -246,17 +258,98 @@ func TestEffectiveImage(t *testing.T) {
 	}
 }
 
-func TestRejectsTLSInPhase1(t *testing.T) {
+func createWith(spec map[string]any) error {
+	return k8sClient.Create(context.Background(), newCluster(func(s map[string]any) {
+		maps.Copy(s, spec)
+	}))
+}
+
+func TestAcceptsTLSAndClusterToken(t *testing.T) {
+	cases := map[string]map[string]any{
+		"secretName alone": {keyTLS: map[string]any{keySecretName: testTLSSecret}},
+		"issuerRef alone":  {keyTLS: map[string]any{keyIssuerRef: map[string]any{nameKey: testIssuer}}},
+		"issuerRef with extraDnsNames and replication off": {keyTLS: map[string]any{
+			keyIssuerRef: map[string]any{nameKey: testIssuer, "kind": "ClusterIssuer"}, keyExtraDNSNames: []any{"db.example.com"}, "replication": false}},
+		"empty clusterToken":                   {"ha": map[string]any{keyClusterToken: map[string]any{}}},
+		"clusterToken secret":                  {"ha": map[string]any{keyClusterToken: map[string]any{keySecretName: "demo-token"}}},
+		"ssl arguments without tls":            {"ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ssl.enabled=false", "-Darcadedb.ha.tls.mutualAuth=false"}}},
+		"token arguments without clusterToken": {"ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ha.clusterToken=x", "-Darcadedb.ha.clusterTokenPath=x"}}},
+		"other arguments with both": {
+			keyTLS: map[string]any{keySecretName: testTLSSecret},
+			"ha":   map[string]any{keyClusterToken: map[string]any{}, keyExtraArgs: []any{"-Darcadedb.ha.quorum=majority"}}},
+	}
+	for name, spec := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := createWith(spec); err != nil {
+				t.Fatalf("must be accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestTLSDefaults(t *testing.T) {
+	ctx := context.Background()
 	u := newCluster(func(spec map[string]any) {
-		spec["tls"] = map[string]any{"secretName": "arcadedb-tls"}
+		spec["tls"] = map[string]any{keyIssuerRef: map[string]any{nameKey: testIssuer}}
 	})
-	err := k8sClient.Create(context.Background(), u)
-	if err == nil || !errors.IsInvalid(err) {
-		t.Fatalf("expected an invalid error, got %v", err)
+	if err := k8sClient.Create(ctx, u); err != nil {
+		t.Fatalf("create: %v", err)
 	}
-	if want := "TLS arrives in a later phase; operator-to-pod traffic is plain HTTP in phase 1"; !strings.Contains(err.Error(), want) {
-		t.Fatalf("error %q does not say %q", err, want)
+	got := &ArcadeDBCluster{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(u), got); err != nil {
+		t.Fatalf("get: %v", err)
 	}
+	ref := got.Spec.TLS.IssuerRef
+	if ref.Kind != "Issuer" || ref.Group != "cert-manager.io" {
+		t.Errorf("issuerRef = %+v, want kind Issuer and group cert-manager.io", ref)
+	}
+	if got.Spec.TLS.Replication == nil || !*got.Spec.TLS.Replication {
+		t.Errorf("tls.replication = %v, want true", got.Spec.TLS.Replication)
+	}
+}
+
+func TestRejectsBadTLSAndClusterToken(t *testing.T) {
+	issuer := map[string]any{nameKey: testIssuer}
+	cases := map[string]struct {
+		spec map[string]any
+		want string
+	}{
+		"both secretName and issuerRef": {
+			map[string]any{keyTLS: map[string]any{keySecretName: "s", keyIssuerRef: issuer}}, "set exactly one of secretName"},
+		"neither secretName nor issuerRef": {
+			map[string]any{keyTLS: map[string]any{"replication": true}}, "set exactly one of secretName"},
+		"extraDnsNames with secretName": {
+			map[string]any{keyTLS: map[string]any{keySecretName: "s", keyExtraDNSNames: []any{"a.example.com"}}}, "extraDnsNames only applies with issuerRef"},
+		"ssl argument with tls": {
+			map[string]any{keyTLS: map[string]any{keySecretName: "s"}, "ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ssl.enabled=false"}}},
+			"ha.extraArgs may not set arcadedb.ssl.*"},
+		"ha.tls argument with tls": {
+			map[string]any{keyTLS: map[string]any{keySecretName: "s"}, "ha": map[string]any{keyExtraArgs: []any{"-Darcadedb.ha.tls.mutualAuth=false"}}},
+			"spec.tls.replication"},
+		"token argument with clusterToken": {
+			map[string]any{"ha": map[string]any{keyClusterToken: map[string]any{}, keyExtraArgs: []any{"-Darcadedb.ha.clusterToken=x"}}},
+			"use spec.ha.clusterToken.secretName"},
+		"token path argument with clusterToken": {
+			map[string]any{"ha": map[string]any{keyClusterToken: map[string]any{}, keyExtraArgs: []any{"-Darcadedb.ha.clusterTokenPath=x"}}},
+			"use spec.ha.clusterToken.secretName"},
+		"empty clusterToken secretName": {
+			map[string]any{"ha": map[string]any{keyClusterToken: map[string]any{keySecretName: ""}}}, keySecretName},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) { expectInvalid(t, createWith(tc.spec), tc.want) })
+	}
+}
+
+func TestRejectsTooManyExtraArgsAndDNSNames(t *testing.T) {
+	many := func(n int) []any {
+		out := make([]any, n)
+		for i := range out {
+			out[i] = "a"
+		}
+		return out
+	}
+	expectInvalid(t, createWith(map[string]any{"ha": map[string]any{keyExtraArgs: many(257)}}), keyExtraArgs)
+	expectInvalid(t, createWith(map[string]any{keyTLS: map[string]any{keyIssuerRef: map[string]any{nameKey: "x"}, keyExtraDNSNames: many(65)}}), keyExtraDNSNames)
 }
 
 const (
@@ -350,9 +443,101 @@ func TestImmutableFieldsAreFreeAtCreationAndOtherFieldsStayMutable(t *testing.T)
 		},
 		func(spec map[string]any) {
 			spec["replicas"] = int64(5)
-			spec["ha"].(map[string]any)["extraArgs"] = []any{"-Dfoo=bar"}
+			spec["ha"].(map[string]any)[keyExtraArgs] = []any{"-Dfoo=bar"}
 		})
 	if err != nil {
 		t.Fatalf("changing replicas and ha.extraArgs must be accepted: %v", err)
+	}
+}
+
+// createTyped creates a minimal cluster through the typed client and returns it.
+func createTyped(t *testing.T) *ArcadeDBCluster {
+	t.Helper()
+	c := &ArcadeDBCluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", GenerateName: "status-"},
+		Spec:       ArcadeDBClusterSpec{Version: testVersion, Replicas: 3, CredentialsSecret: testCredentials},
+	}
+	if err := k8sClient.Create(context.Background(), c); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	return c
+}
+
+// updateStatus writes st and returns the status the API server stores.
+func updateStatus(t *testing.T, st ArcadeDBClusterStatus) (ArcadeDBClusterStatus, error) {
+	t.Helper()
+	ctx := context.Background()
+	c := createTyped(t)
+	c.Status = st
+	if err := k8sClient.Status().Update(ctx, c); err != nil {
+		return ArcadeDBClusterStatus{}, err
+	}
+	got := &ArcadeDBCluster{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(c), got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	return got.Status, nil
+}
+
+func TestStatusTLSFieldsRoundTrip(t *testing.T) {
+	no := false
+	yes := true
+	notAfter := metav1.NewTime(metav1.Now().Rfc3339Copy().Time)
+	issuerSource := TLSSpec{
+		IssuerRef:     &IssuerRef{Name: testIssuer, Kind: "ClusterIssuer", Group: "cert-manager.io"},
+		ExtraDNSNames: []string{"db.example.com"},
+		Replication:   &no,
+	}
+	secretSource := TLSSpec{SecretName: testTLSSecret, Replication: &yes}
+	tlsSecret := &TLSStatus{Source: secretSource, SecretName: "demo-tls-abc", NotAfter: notAfter, HTTPS: true, Replication: true}
+	tlsIssuer := &TLSStatus{Source: issuerSource, SecretName: "demo-tls-def", NotAfter: notAfter, HTTPS: true}
+	token := &ClusterTokenStatus{Source: TokenSecret, SecretName: "demo-cluster-token-x"}
+
+	cases := map[string]ArcadeDBClusterStatus{
+		"tls from a secret":                 {TLS: tlsSecret},
+		"tls from an issuer":                {TLS: tlsIssuer},
+		"token derived":                     {ClusterToken: &ClusterTokenStatus{Source: TokenDerived}},
+		"token generated":                   {ClusterToken: &ClusterTokenStatus{Source: TokenGenerated, SecretName: "demo-cluster-token"}},
+		"token secret":                      {ClusterToken: token},
+		"token extra args":                  {ClusterToken: &ClusterTokenStatus{Source: TokenExtraArgs}},
+		"roll":                              {SecurityRoll: &SecurityRoll{Kind: "Renewal", Revision: "rev-1"}},
+		"roll without revision":             {SecurityRoll: &SecurityRoll{Kind: "Renewal"}},
+		"full restart plain":                {FullRestart: &FullRestartState{Kind: testKindTLS, Step: FullRestartStopping}},
+		"full restart stopping":             {FullRestart: &FullRestartState{Kind: testKindTLS, Step: FullRestartStopping, PreviousTLS: tlsSecret, PreviousToken: token, StartedAt: notAfter}},
+		"full restart starting":             {FullRestart: &FullRestartState{Kind: "Token", Step: FullRestartStarting, PreviousTLS: tlsIssuer, PreviousToken: token, StartedAt: notAfter, Failed: true}},
+		"full restart starting, not failed": {FullRestart: &FullRestartState{Kind: "Token", Step: FullRestartStarting, PreviousToken: token}},
+		"retired secrets":                   {RetiredSecrets: []string{"demo-tls-old", "demo-cluster-token-old"}},
+		"member https":                      {Members: []MemberStatus{{Pod: "demo-0", Ready: true, HTTPS: true}, {Pod: "demo-1"}}},
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := updateStatus(t, want)
+			if err != nil {
+				t.Fatalf("must be accepted: %v", err)
+			}
+			// Semantic equality compares a metav1.Time by its instant: a time read back from the API server is in
+			// the local zone, so a plain DeepEqual fails wherever the local zone is UTC.
+			eq := equality.Semantic.DeepEqual
+			if !eq(got.TLS, want.TLS) || !eq(got.ClusterToken, want.ClusterToken) ||
+				!eq(got.SecurityRoll, want.SecurityRoll) || !eq(got.FullRestart, want.FullRestart) ||
+				!eq(got.RetiredSecrets, want.RetiredSecrets) || !eq(got.Members, want.Members) {
+				t.Fatalf("read back %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestStatusRejectsUnknownTokenSourceAndStep(t *testing.T) {
+	_, err := updateStatus(t, ArcadeDBClusterStatus{ClusterToken: &ClusterTokenStatus{Source: "Magic"}})
+	expectInvalid(t, err, "source")
+	_, err = updateStatus(t, ArcadeDBClusterStatus{FullRestart: &FullRestartState{Kind: testKindTLS, Step: "Sideways"}})
+	expectInvalid(t, err, "step")
+}
+
+func TestRejectsLongItems(t *testing.T) {
+	expectInvalid(t, createWith(map[string]any{"ha": map[string]any{keyExtraArgs: []any{strings.Repeat("a", 4097)}}}), keyExtraArgs)
+	expectInvalid(t, createWith(map[string]any{keyTLS: map[string]any{keyIssuerRef: map[string]any{nameKey: testIssuer}, keyExtraDNSNames: []any{strings.Repeat("a", 254)}}}), keyExtraDNSNames)
+	if err := createWith(map[string]any{"ha": map[string]any{keyExtraArgs: []any{strings.Repeat("a", 4096)}}}); err != nil {
+		t.Fatalf("4096 characters must be accepted: %v", err)
 	}
 }

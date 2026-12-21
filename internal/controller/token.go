@@ -1,0 +1,368 @@
+/*
+Copyright 2026 Arcade Data Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/resources"
+	"github.com/ArcadeData/arcadedb-operator/internal/security"
+)
+
+const (
+	// Why the token of the spec cannot be used: reasons of Progressing.
+	reasonTokenSecretMissing  = "TokenSecretMissing"
+	reasonTokenInvalid        = "TokenInvalid"
+	reasonTokenSecretConflict = "TokenSecretConflict"
+
+	// minTokenLength is the shortest token accepted, after trimming as the server does.
+	minTokenLength = 32
+	// tokenBytes are the random bytes of a generated token, which is twice as long in hex.
+	tokenBytes = 32
+
+	keepsToken = "; the members keep the token they have"
+)
+
+// tokenReasons are the Progressing reasons of the token. The scale leaves them alone, and the token clears them.
+var tokenReasons = map[string]bool{
+	reasonTokenSecretMissing: true, reasonTokenInvalid: true, reasonTokenSecretConflict: true, reasonRestartRequired: true,
+}
+
+// freshToken reports whether the cluster has never been given a token: no initial peers either. One with initial peers and
+// without a token is from before the operator gave clusters a token of their own, and keeps the derived one.
+func freshToken(c *v1alpha1.ArcadeDBCluster) bool {
+	return c.Status.ClusterToken == nil && c.Status.InitialPeers == 0
+}
+
+// token returns the token the spec asks for, as the status records it. reason and msg say why it cannot be used, and then
+// st is empty. A token that no copy holds yet gets a new copy, written only when fresh is true: until then st names the copy
+// that would be written. Its suffix comes from the uid and the resourceVersion of the cluster, so the status write that
+// records it succeeds once, and a reconcile that stopped before it writes the same copy again.
+func (r *ArcadeDBClusterReconciler) token(ctx context.Context, c *v1alpha1.ArcadeDBCluster, fresh bool) (
+	st v1alpha1.ClusterTokenStatus, reason, msg string, err error,
+) {
+	inUse, spec := c.Status.ClusterToken, c.Spec.HA.ClusterToken
+	value := ""
+	switch {
+	case spec != nil && spec.SecretName != "":
+		if value, reason, msg, err = r.userToken(ctx, c, spec.SecretName); reason != "" || err != nil {
+			return st, reason, msg, err
+		}
+		return r.tokenCopy(ctx, c, v1alpha1.TokenSecret, value, fresh)
+	case spec == nil && len(resources.TokenArgs(c.Spec.HA.ExtraArgs)) > 0:
+		return v1alpha1.ClusterTokenStatus{Source: v1alpha1.TokenExtraArgs}, "", "", nil
+	case spec == nil && !freshToken(c):
+		if undo, ok := undoneToken(c); ok {
+			return undo, "", "", nil
+		}
+		if inUse == nil || inUse.Source != v1alpha1.TokenGenerated {
+			// Once the cluster runs on an explicit token, going back to the derived one has no use.
+			if inUse != nil && inUse.Source == v1alpha1.TokenSecret {
+				return *inUse, "", "", nil
+			}
+			return v1alpha1.ClusterTokenStatus{Source: v1alpha1.TokenDerived}, "", "", nil
+		}
+	}
+	if value, reason, msg, err = r.generatedToken(ctx, c); reason != "" || err != nil {
+		return st, reason, msg, err
+	}
+	return r.tokenCopy(ctx, c, v1alpha1.TokenGenerated, value, fresh)
+}
+
+// undoneToken is the token to go back to after a failed full restart, when the spec no longer asks for one.
+func undoneToken(c *v1alpha1.ArcadeDBCluster) (v1alpha1.ClusterTokenStatus, bool) {
+	f := c.Status.FullRestart
+	if f == nil || !f.Failed {
+		return v1alpha1.ClusterTokenStatus{}, false
+	}
+	if p := f.PreviousToken; p != nil && p.Source != v1alpha1.TokenExtraArgs {
+		return *p, true
+	}
+	// The arguments are those of the spec, which has none any more.
+	return v1alpha1.ClusterTokenStatus{Source: v1alpha1.TokenDerived}, true
+}
+
+// userToken reads the token of the Secret the spec names.
+func (r *ArcadeDBClusterReconciler) userToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, name string) (value, reason, msg string, err error) {
+	secret := &corev1.Secret{}
+	err = r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, secret)
+	switch {
+	case apierrors.IsNotFound(err):
+		return "", reasonTokenSecretMissing, fmt.Sprintf("the Secret %q of the cluster token does not exist", name), nil
+	case err != nil:
+		return "", "", "", fmt.Errorf("read the Secret %q of the cluster token: %w", name, err)
+	}
+	data, ok := secret.Data[resources.ClusterTokenKey]
+	if !ok {
+		return "", reasonTokenSecretMissing, fmt.Sprintf("the Secret %q of the cluster token has no key %q", name, resources.ClusterTokenKey), nil
+	}
+	return checkedToken(name, data)
+}
+
+// checkedToken trims the token as the server does, and refuses one that is too short.
+func checkedToken(name string, data []byte) (value, reason, msg string, err error) {
+	value = strings.TrimSpace(string(data))
+	if len(value) < minTokenLength {
+		return "", reasonTokenInvalid, fmt.Sprintf("the cluster token in Secret %q is shorter than %d characters", name, minTokenLength), nil
+	}
+	return value, "", "", nil
+}
+
+// generatedToken reads the generated token, and generates it when it is missing. A Secret deleted by somebody gets the
+// token of the copy the members run on back, so that nothing has to restart.
+func (r *ArcadeDBClusterReconciler) generatedToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (value, reason, msg string, err error) {
+	name := resources.GeneratedTokenName(c)
+	secret := &corev1.Secret{}
+	err = r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, secret)
+	switch {
+	case err == nil && !metav1.IsControlledBy(secret, c):
+		return "", reasonTokenSecretConflict, fmt.Sprintf("Secret %q exists and does not belong to this cluster; it has the name of the "+
+			"token the operator generates: delete it, or name it in ha.clusterToken.secretName", name), nil
+	case err == nil:
+		return checkedToken(name, secret.Data[resources.ClusterTokenKey])
+	case !apierrors.IsNotFound(err):
+		return "", "", "", fmt.Errorf("read the Secret %q of the cluster token: %w", name, err)
+	}
+	if in := c.Status.ClusterToken; in != nil && in.Source == v1alpha1.TokenGenerated {
+		value, _ = r.copiedToken(ctx, c, in.SecretName)
+	}
+	if value == "" {
+		random := make([]byte, tokenBytes)
+		if _, err := rand.Read(random); err != nil {
+			return "", "", "", fmt.Errorf("generate the cluster token: %w", err)
+		}
+		value = hex.EncodeToString(random)
+	}
+	secret = resources.GeneratedToken(c, value)
+	if err := controllerutil.SetControllerReference(c, secret, r.Scheme); err != nil {
+		return "", "", "", err
+	}
+	if err := r.Create(ctx, secret); err != nil {
+		return "", "", "", fmt.Errorf("create the Secret %q of the cluster token: %w", name, err)
+	}
+	return value, "", "", nil
+}
+
+// tokenCopy returns the copy that holds the token: the one in use, the one of before a full restart, or a new one.
+func (r *ArcadeDBClusterReconciler) tokenCopy(ctx context.Context, c *v1alpha1.ArcadeDBCluster, source, value string, fresh bool) (
+	st v1alpha1.ClusterTokenStatus, reason, msg string, err error,
+) {
+	known := []*v1alpha1.ClusterTokenStatus{c.Status.ClusterToken}
+	if f := c.Status.FullRestart; f != nil {
+		known = append(known, f.PreviousToken)
+	}
+	for _, k := range known {
+		if k == nil || k.SecretName == "" {
+			continue
+		}
+		if have, err := r.copiedToken(ctx, c, k.SecretName); err != nil || have == value {
+			return v1alpha1.ClusterTokenStatus{Source: source, SecretName: k.SecretName}, "", "", err
+		}
+	}
+	sum := sha256.Sum256([]byte(string(c.UID) + "/" + c.ResourceVersion))
+	cp := resources.TokenCopy(c, value, hex.EncodeToString(sum[:])[:nameHashLength])
+	st = v1alpha1.ClusterTokenStatus{Source: source, SecretName: cp.Name}
+	if !fresh {
+		return st, "", "", nil
+	}
+	have, err := r.copiedToken(ctx, c, cp.Name)
+	switch {
+	case err != nil:
+		return st, "", "", err
+	case have == value:
+		// Written by a reconcile that stopped before the status.
+		return st, "", "", nil
+	case have != "":
+		return v1alpha1.ClusterTokenStatus{}, reasonTokenSecretConflict, fmt.Sprintf("Secret %q exists and is not the copy of this "+
+			"cluster token: delete it", cp.Name), nil
+	}
+	if err := controllerutil.SetControllerReference(c, cp, r.Scheme); err != nil {
+		return st, "", "", err
+	}
+	if err := r.Create(ctx, cp); err != nil {
+		return st, "", "", fmt.Errorf("create the copy %q of the cluster token: %w", cp.Name, err)
+	}
+	return st, "", "", nil
+}
+
+// copiedToken is the token of a copy, "" when it is missing or not one of the cluster's.
+func (r *ArcadeDBClusterReconciler) copiedToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, name string) (string, error) {
+	secret := &corev1.Secret{}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, secret)
+	switch {
+	case apierrors.IsNotFound(err):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("read the copy %q of the cluster token: %w", name, err)
+	case !metav1.IsControlledBy(secret, c):
+		return "", nil
+	}
+	return strings.TrimSpace(string(secret.Data[resources.ClusterTokenKey])), nil
+}
+
+// wantToken puts the token the spec asks for into s.want. A token that cannot be used leaves the one in use, with a note.
+// A cluster from before the operator gave clusters a token gets the one it runs on into the status first.
+func (r *ArcadeDBClusterReconciler) wantToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState) error {
+	if c.Status.ClusterToken == nil {
+		source := v1alpha1.TokenDerived
+		if len(s.inUse.TokenArgs) > 0 {
+			source = v1alpha1.TokenExtraArgs
+		}
+		c.Status.ClusterToken = &v1alpha1.ClusterTokenStatus{Source: source}
+	}
+	s.wantSecret, s.wantArgs = s.inUse.TokenSecret, s.inUse.TokenArgs
+	st, reason, msg, err := r.token(ctx, c, false)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		s.tokenNote = &restartNote{reason: reason, msg: msg + keepsToken}
+		return nil
+	}
+	s.wantSecret, s.wantArgs = st.SecretName, recordedTokenArgs(c, st.Source)
+	if !tokenChanges(s.inUse, s.withToken(s.inUse)) {
+		// The same token from another source, such as the generated one named in secretName.
+		c.Status.ClusterToken = &st
+	}
+	return nil
+}
+
+// recordedTokenArgs are the token arguments that go with a source: those of the spec for ExtraArgs, none for the others.
+func recordedTokenArgs(c *v1alpha1.ArcadeDBCluster, source string) []string {
+	if source != v1alpha1.TokenExtraArgs {
+		return nil
+	}
+	return resources.TokenArgs(c.Spec.HA.ExtraArgs)
+}
+
+// statusTokenArgs are the token arguments of the token that the status records.
+func statusTokenArgs(c *v1alpha1.ArcadeDBCluster) []string {
+	if t := c.Status.ClusterToken; t != nil {
+		return recordedTokenArgs(c, t.Source)
+	}
+	return nil
+}
+
+// withToken is the settings with the token the spec asks for.
+func (s *securityState) withToken(settings resources.Settings) resources.Settings {
+	settings.TokenSecret, settings.TokenArgs = s.wantSecret, s.wantArgs
+	return settings
+}
+
+func tokenChanges(a, b resources.Settings) bool {
+	return a.TokenSecret != b.TokenSecret || !slices.Equal(a.TokenArgs, b.TokenArgs)
+}
+
+// recordToken writes the copy of the token of the settings and puts the token into the status, which the caller stores.
+func (r *ArcadeDBClusterReconciler) recordToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, settings resources.Settings) error {
+	if !tokenChanges(s.inUse, settings) {
+		return nil
+	}
+	st, reason, msg, err := r.token(ctx, c, true)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return fmt.Errorf("the cluster token cannot be used: %s", msg)
+	}
+	old := ""
+	if c.Status.ClusterToken != nil {
+		old = c.Status.ClusterToken.SecretName
+	}
+	retire(c, old, st.SecretName)
+	c.Status.ClusterToken = &st
+	s.inUse.TokenSecret, s.inUse.TokenArgs = st.SecretName, recordedTokenArgs(c, st.Source)
+	return nil
+}
+
+// noteTokenStep notes a change of the token that waits for the annotation or the cluster, for Progressing.
+func noteTokenStep(s *securityState, in security.Input, step security.Step) {
+	if step.Mode == security.Blocked && s.tokenNote == nil && tokenChanges(in.InUse, in.Want) {
+		s.tokenNote = &restartNote{reason: reasonRestartRequired, msg: step.Message}
+	}
+}
+
+// tlsStep is the step as far as TLS goes: TLSReady says nothing of a change of the token alone.
+func tlsStep(in security.Input, step security.Step) security.Step {
+	if step.Mode != security.Blocked || !tokenChanges(in.InUse, in.Want) {
+		return step
+	}
+	in.Want.TokenSecret, in.Want.TokenArgs = in.InUse.TokenSecret, in.InUse.TokenArgs
+	if only := security.Plan(in); only.Mode == security.Blocked {
+		return only
+	}
+	return security.Step{}
+}
+
+// reportToken sets Progressing for the token, unless a scale has something to say there. A reason of the token that has gone
+// is cleared.
+func (r *ArcadeDBClusterReconciler) reportToken(c *v1alpha1.ArcadeDBCluster, note *restartNote) {
+	prog := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionProgressing)
+	switch {
+	case prog != nil && scaleReasons[prog.Reason]:
+	case note != nil:
+		if prog == nil || prog.Reason != note.reason {
+			r.event(c, corev1.EventTypeWarning, note.reason, bounded(note.msg, maxEventMessage))
+		}
+		setProgressing(c, metav1.ConditionFalse, note.reason, bounded(note.msg, maxConditionMessage))
+	case prog != nil && tokenReasons[prog.Reason]:
+		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "no scaling in progress")
+	}
+}
+
+// firstToken gives a new cluster its token, for the write of the initial peers: later, a cluster with initial peers and
+// without a token is one from before tokens. wait is true, with the result to return, while the token cannot be used.
+func (r *ArcadeDBClusterReconciler) firstToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (
+	wait bool, res ctrl.Result, err error,
+) {
+	if !freshToken(c) {
+		return false, res, nil
+	}
+	st, reason, msg, err := r.token(ctx, c, true)
+	if err != nil {
+		return true, res, err
+	}
+	if reason != "" {
+		res, err = r.waitForToken(ctx, c, orig, reason, msg)
+		return true, res, err
+	}
+	c.Status.ClusterToken = &st
+	return false, res, nil
+}
+
+// waitForToken stores the status of a new cluster whose token cannot be used. It starts once it can.
+func (r *ArcadeDBClusterReconciler) waitForToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus, reason, msg string) (
+	ctrl.Result, error,
+) {
+	r.reportToken(c, &restartNote{reason: reason, msg: msg + "; the members start once the token is good"})
+	return r.waitForCertificate(ctx, c, orig)
+}

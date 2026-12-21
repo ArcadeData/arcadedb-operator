@@ -65,7 +65,7 @@ const (
 // scaleReasons are the Progressing reasons this state machine owns; it leaves any other reason alone.
 var scaleReasons = map[string]bool{
 	reasonScalingUp: true, reasonScalingDown: true, reasonWaitingForQuorum: true, reasonWaitingForLeader: true, reasonScaleDeferred: true,
-	reasonWaitingForRun: true,
+	reasonWaitingForRun: true, reasonCertificateNameMissing: true,
 }
 
 // reconcileScale moves the StatefulSet replica count towards spec.replicas.
@@ -103,6 +103,14 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down finished")
 	}
 	if want > cur {
+		why, err := r.uncoveredMembers(ctx, c, cur, want)
+		if err != nil {
+			return false, err
+		}
+		if why != "" {
+			setProgressing(c, metav1.ConditionFalse, reasonCertificateNameMissing, fmt.Sprintf("the scale-up to %d members waits: %s", want, why))
+			return false, nil
+		}
 		if err := r.setReplicas(ctx, sts, want); err != nil {
 			return false, err
 		}
@@ -133,6 +141,13 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 	return true
 }
 
+// scaleDownAccepted reports whether the spec asks for fewer members than the current number, and not for less than a
+// majority of them without the annotation that forces it.
+func scaleDownAccepted(c *v1alpha1.ArcadeDBCluster, cur int32) bool {
+	want := c.Spec.Replicas
+	return want < cur && (want >= cur/2+1 || c.Annotations[AnnotationForceScaleDown] == annotationOn)
+}
+
 // startRemoval picks the highest ordinal as the next member to remove. It
 // only records the choice: nothing is called until a later reconcile, so the
 // decision to remove a member is never acted on before the status write that
@@ -140,7 +155,7 @@ func (r *ArcadeDBClusterReconciler) settle(c *v1alpha1.ArcadeDBCluster, want int
 // The same write excludes a backup or restore that claims the cluster meanwhile;
 // one that holds the claim already is waited for.
 func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, cur, want int32) {
-	if majority := cur/2 + 1; want < majority && c.Annotations[AnnotationForceScaleDown] != annotationOn {
+	if !scaleDownAccepted(c, cur) {
 		c.Status.ScaleDown = nil
 		setScaleDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")
@@ -223,7 +238,7 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 	}
 	cctx, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
-	if err := cl.TransferLeadership(cctx, r.Endpoint(c, ord), target.PeerID, transferTimeout); err != nil {
+	if err := cl.TransferLeadership(cctx, memberEndpoint(r.Endpoint, c, ord), target.PeerID, transferTimeout); err != nil {
 		return false, fmt.Errorf("transfer leadership from %s to %s: %w", sd.Removing, target.Pod, err)
 	}
 	if sd.Step != stepTransferLeader || sd.TransferTarget != target.Pod {
@@ -259,7 +274,7 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("%s leads again; moving the leadership before removing it", leader))
 		return false, nil
 	}
-	leaderEndpoint := r.Endpoint(c, ordinalOf(leader))
+	leaderEndpoint := memberEndpoint(r.Endpoint, c, ordinalOf(leader))
 
 	peerID, gone, lookupErr := r.resolvePeerID(ctx, c, cl, leaderEndpoint)
 	if gone {

@@ -1,0 +1,56 @@
+# Port 2480 stays open on every member, also with spec.tls: the server has no setting to close it yet. This policy lets
+# only the members, the operator and the Jobs of backups and restores reach it, and lets the namespace and the operator
+# reach HTTPS (2490). Replace demo with the name of the cluster. The operator needs 2490 for members that serve HTTPS and
+# 2480 for those that do not yet: adjust the namespace and the pod labels of the operator to your install (the ones below
+# are those of the chart installed as arcadedb-operator in the namespace arcadedb-operator).
+#
+# Clients that must keep using plain HTTP have to be added to the second rule. A backup or restore Job that was created
+# before a member got HTTPS keeps using port 2480 for it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-close-plain-http
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: arcadedb
+      app.kubernetes.io/instance: demo
+  policyTypes: [Ingress]
+  ingress:
+    # HTTPS from the namespace and from the operator.
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: arcadedb-operator
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcadedb-operator
+      ports:
+        - {port: 2490, protocol: TCP}
+    # The replication between members (the Raft port).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcadedb
+              app.kubernetes.io/instance: demo
+      ports:
+        - {port: 2434, protocol: TCP}
+    # Plain HTTP: members forward requests to the leader on it; the operator and the Jobs use it for a member without HTTPS.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcadedb
+              app.kubernetes.io/instance: demo
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcadedb-worker
+              app.kubernetes.io/managed-by: arcadedb-operator
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: arcadedb-operator
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcadedb-operator
+      ports:
+        - {port: 2480, protocol: TCP}

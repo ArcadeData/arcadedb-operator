@@ -81,7 +81,9 @@ type Config struct {
 	Mode string `json:"mode"`
 	// Members is the base URL of every member by pod name, which is also the server's name.
 	Members map[string]string `json:"members"`
-	User    string            `json:"user"`
+	// CA is the CA bundle that the members with an https URL are verified with, in PEM. A cluster without TLS has none.
+	CA   string `json:"ca,omitempty"`
+	User string `json:"user"`
 	// PasswordFile is the path of the file with the password, used byte for byte.
 	PasswordFile string             `json:"passwordFile"`
 	S3           objectstore.Config `json:"s3"`
@@ -252,7 +254,16 @@ func execute(ctx context.Context, cfg Config) Report {
 		log.Error(err, "Cannot use the object store")
 		return cfg.failAll("cannot use the object store: " + err.Error())
 	}
-	deps := Deps{Client: arcade.NewDriversClient(cfg.User, string(password), nil), Store: store, Log: log}
+	var ca []byte
+	if cfg.CA != "" {
+		ca = []byte(cfg.CA)
+	}
+	httpClient, err := arcade.HTTPClient(ca)
+	if err != nil {
+		log.Error(err, "Cannot verify the members")
+		return cfg.failAll("cannot verify the members: " + err.Error())
+	}
+	deps := Deps{Client: arcade.NewDriversClient(cfg.User, string(password), httpClient), Store: store, Log: log}
 	if cfg.Mode == ModeRestore {
 		return RunRestore(ctx, cfg, deps)
 	}

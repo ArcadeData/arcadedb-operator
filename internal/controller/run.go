@@ -86,6 +86,8 @@ const (
 	forceDelete = "; if its node is lost, force-deleting the pod ends the wait"
 	// namedDatabases is how many failed databases a message names; the status has all of them.
 	namedDatabases = 5
+	// andMore ends a list that does not name everything.
+	andMore = ", ..."
 
 	// The API server refuses longer messages.
 	maxEventMessage     = 1024
@@ -126,10 +128,11 @@ type RunReconciler struct {
 	// APIReader reads from the API server, bypassing the cache: every decision is made on it.
 	APIReader client.Reader
 	Recorder  record.EventRecorder
-	// Arcade builds the client that asks the leader for its version and databases.
-	Arcade func(user, password string) arcade.BackupClient
-	// Endpoint is the HTTP base URL of the member with the given ordinal.
-	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32) string
+	// Arcade builds the client that asks the leader for its version and databases. caPEM is the bundle to verify it with,
+	// nil without TLS.
+	Arcade func(user, password string, caPEM []byte) (arcade.BackupClient, error)
+	// Endpoint is the HTTP or HTTPS base URL of the member with the given ordinal.
+	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32, https bool) string
 	// Now is the clock; tests fix it.
 	Now func() time.Time
 	// WorkerImage is the image of the Jobs: the one of the operator.
@@ -234,9 +237,20 @@ func (r *RunReconciler) start(ctx context.Context, run Run, c *v1alpha1.ArcadeDB
 	if credErr != nil {
 		return r.wait(ctx, run, c, reasonCredentialsMissing, credErr.Error())
 	}
+	cl, err := memberClient(ctx, r.APIReader, r.Arcade, c, password)
+	if isCopyError(err) {
+		return r.wait(ctx, run, c, reasonCertificateCopyUnusable, err.Error())
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	asking, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
-	dbs, err := run.Databases(asking, r.Arcade(rootUser, password), r.Endpoint(c, ordinalOf(c.Status.Leader)))
+	endpoint, err := r.podEndpoints(asking, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	dbs, err := run.Databases(asking, cl, endpoint(ordinalOf(c.Status.Leader)))
 	if err != nil {
 		return r.failStart(ctx, run, c, err)
 	}
@@ -478,7 +492,7 @@ func (r *RunReconciler) conclude(ctx context.Context, run Run) (ctrl.Result, err
 	if len(failed) > 0 {
 		text := fmt.Sprintf("%d of %d databases failed: %s", len(failed), total, strings.Join(failed[:min(len(failed), namedDatabases)], ", "))
 		if len(failed) > namedDatabases {
-			text += ", ..."
+			text += andMore
 		}
 		parts = append(parts, text)
 	}

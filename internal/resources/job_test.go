@@ -232,11 +232,11 @@ func TestWorkerJobWithAServiceAccountHasNoCredentialFiles(t *testing.T) {
 
 func TestBackupSettingLeavesThePodTemplateAlone(t *testing.T) {
 	g := NewWithT(t)
-	before, err := json.Marshal(StatefulSet(cluster(3)).Spec.Template)
+	before, err := json.Marshal(StatefulSet(cluster(3), Settings{}).Spec.Template)
 	g.Expect(err).NotTo(HaveOccurred())
 	c := cluster(3)
 	c.Spec.Backup = &v1alpha1.BackupDefaults{Destination: v1alpha1.S3Destination{Bucket: "b", CredentialsSecretRef: "s3"}}
-	after, err := json.Marshal(StatefulSet(c).Spec.Template)
+	after, err := json.Marshal(StatefulSet(c, Settings{}).Spec.Template)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(string(after)).To(Equal(string(before)))
 }
