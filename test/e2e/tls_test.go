@@ -40,6 +40,12 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/worker"
 )
 
+// replicationTLSImage runs the tests with encrypted replication. It cannot be 26.12.1 (startImage): on amd64 that
+// image hangs when Raft loads its TLS library (netty-tcnative 2.0.84), elects no leader and is never Ready. The fix is
+// in 27.1.1 (netty-tcnative 2.0.85).
+// TODO: use arcadedata/arcadedb:27.1.1 once it is released.
+var replicationTLSImage = backupImage
+
 // TestTLSFromCertManager: a new three-member cluster with a certificate of cert-manager serves HTTPS on every member
 // and refuses Raft in clear. A fourth member is covered by the same certificate. A backup and a restore reach the
 // members over HTTPS only.
@@ -88,7 +94,7 @@ func TestTLSFromCertManager(t *testing.T) {
 func TestRenewalAndNewCA(t *testing.T) {
 	ns := newNamespace(t, "e2e-renewal")
 	a, b := newCA(t, ns, "ca-a"), newCA(t, ns, "ca-b")
-	newClusterIn(t, ns, startImage, 3, withIssuer(a))
+	newClusterIn(t, ns, replicationTLSImage, 3, withIssuer(a))
 	c := waitTLS(t, ns, 3, "a cluster with TLS", func(c *v1alpha1.ArcadeDBCluster) bool {
 		return c.Status.TLS.HTTPS && c.Status.TLS.Replication
 	})
@@ -154,7 +160,7 @@ func TestTurnOnTLSAndToken(t *testing.T) {
 	ca := newCA(t, ns, "ca-a")
 	// The operator before this one gave no cluster a token: its status has the initial peers and no clusterToken.
 	startOperator := stopOperator(t)
-	newClusterIn(t, ns, startImage, 3)
+	newClusterIn(t, ns, replicationTLSImage, 3)
 	mustKubectl(t, "-n", ns, "patch", "arcadedbcluster", clusterName, "--subresource=status", "--type=merge",
 		"-p", `{"status":{"initialPeers":3}}`)
 	startOperator()
@@ -251,7 +257,7 @@ func TestTurnOnTLSAndToken(t *testing.T) {
 func TestOneMemberRenews(t *testing.T) {
 	ns := newNamespace(t, "e2e-one-renews")
 	ca := newCA(t, ns, "ca-a")
-	newClusterIn(t, ns, startImage, 1, withIssuer(ca))
+	newClusterIn(t, ns, replicationTLSImage, 1, withIssuer(ca))
 	c := waitTLS(t, ns, 1, "a member with TLS", func(c *v1alpha1.ArcadeDBCluster) bool { return c.Status.TLS.HTTPS })
 	firstCopy, before := c.Status.TLS.SecretName, podIdentities(t, ns)
 	createDatabase(t, ns, orders, 50, 100)
