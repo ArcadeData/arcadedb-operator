@@ -35,7 +35,7 @@ kind: ArcadeDBCluster
 metadata:
   name: demo
 spec:
-  version: "26.12.1"
+  version: "27.1.1"   # encrypted replication needs 27.1.1 or later (see the README)
   replicas: 3
   credentialsSecret: arcadedb-root
   tls:

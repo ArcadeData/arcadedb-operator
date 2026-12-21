@@ -206,7 +206,11 @@ It does not depend on TLS. The README says that without TLS the token crosses th
 
 ## Versions
 
-ArcadeDB 26.12.1, the minimum today, has every setting used here.
+ArcadeDB 26.12.1, the minimum today, has every setting used here. Encrypted replication (`spec.tls.replication`, on by
+default) needs 27.1.1 or later: on amd64, 26.12.1 hangs when Raft starts TLS, while it loads its TLS library
+(netty-tcnative 2.0.84, fixed in 2.0.85 in 27.1.1), so no leader is elected. 26.12.1 works with `replication: false` or
+without TLS. The operator does not block it but emits the Warning Event `ReplicationTLSNeedsNewerServer`, once per change
+of the spec, when the image tag is a version older than 27.1.1.
 
 ## Testing
 

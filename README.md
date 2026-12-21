@@ -39,7 +39,8 @@ For each `ArcadeDBCluster` the operator:
 It never execs into pods, never restarts a member to change the peer list, and never acts without a healthy
 majority of the old and the new configuration.
 
-Minimum ArcadeDB version: **26.12.1** for clusters and restores, **27.1.1** for backups.
+Minimum ArcadeDB version: **26.12.1** for clusters and restores, **27.1.1** for backups and for
+[encrypted replication](#tls-and-cluster-token).
 
 ## Install
 
@@ -191,6 +192,11 @@ the operator restarts no pod while the cluster has never been available.
 verify each other with certificates (mutual authentication). `spec.ha.clusterToken` gives the cluster a token of its own,
 which the members use to authenticate each other, instead of one derived from the root password. The two do not depend
 on each other. The design is in [the TLS and cluster token design](docs/superpowers/specs/2026-12-20-tls-cluster-token-design.md).
+
+Encrypted replication (`tls.replication`, on by default) needs ArcadeDB **27.1.1** or later. On amd64, 26.12.1 hangs when
+Raft starts TLS: no leader is elected and no member becomes Ready. On 26.12.1, set `tls.replication: false` (HTTPS only)
+or leave out `spec.tls`. The operator does not block such a cluster, but says so with a Warning Event
+(`ReplicationTLSNeedsNewerServer`) when the image tag is a version older than 27.1.1.
 
 ### The certificate
 
@@ -899,7 +905,9 @@ Conditions:
 
 Events of TLS and the token: `SecurityRollStarted`, `FullRestartStarted`, `FullRestartPods` (the pods deleted to start
 them on the new template), `FullRestartComplete`, `ServiceNameNotCovered` (the certificate lacks the name of a Service: a
-warning only), and a Warning Event with the reason of each new problem condition above.
+warning only), `ReplicationTLSNeedsNewerServer` (encrypted replication on an image whose tag is a version older than
+27.1.1, once per change of the spec: a warning only), and a Warning Event with the reason of each new problem condition
+above.
 
 ## Known limits
 
