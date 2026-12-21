@@ -79,11 +79,12 @@ func TestTLSFromCertManager(t *testing.T) {
 	wantPhase(t, r, v1alpha1.PhaseSucceeded, "1 databases")
 	checkWorkerConfig(t, r, 4)
 	checkRecords(t, ns, podNames(4), map[string]int{orders: 200, "restored": 200})
-	noSecretShown(t, ns)
+	noSecretShown(t, ns, generatedToken(t, ns))
 }
 
 // TestRenewalAndNewCA: under the write load over HTTPS, cert-manager issues the certificate again, and then the cluster
-// moves to another CA. Every acknowledged write is there, and never were two members not Ready at once.
+// moves to another CA. Every acknowledged write is there, and never were two members not Ready at once. The operator
+// cannot reach the HTTP port of the members, so it does the three rolls over HTTPS.
 func TestRenewalAndNewCA(t *testing.T) {
 	ns := newNamespace(t, "e2e-renewal")
 	a, b := newCA(t, ns, "ca-a"), newCA(t, ns, "ca-b")
@@ -92,6 +93,7 @@ func TestRenewalAndNewCA(t *testing.T) {
 		return c.Status.TLS.HTTPS && c.Status.TLS.Replication
 	})
 	first, firstCopy := copyCertificate(t, ns, c), c.Status.TLS.SecretName
+	defer closePlainHTTP(t, ns)()
 
 	load := StartWriteLoadHTTPS(t, ns, clusterName, rootPassword, pool(a, b))
 	defer func() {
@@ -140,6 +142,7 @@ func TestRenewalAndNewCA(t *testing.T) {
 		t.Errorf("%d members were not Ready at once, at %s", worst, when)
 	}
 	t.Logf("at most %d member was not Ready at once", worst)
+	noSecretShown(t, ns, generatedToken(t, ns))
 }
 
 // TestTurnOnTLSAndToken: a plain cluster with data and the derived token, as the operator before this one made it,
@@ -163,6 +166,14 @@ func TestTurnOnTLSAndToken(t *testing.T) {
 	if ok, said := raftAnswers(t, ns, podNames(3)[0], nil); !ok {
 		t.Fatalf("the Raft port of a plain cluster does not answer in clear: %s", said)
 	}
+	// The control of the NetworkPolicy below: without HTTPS it locks the operator out.
+	open := closePlainHTTP(t, ns)
+	waitFor(t, 3*time.Minute, "the operator locked out of the members in clear", func() (bool, string) {
+		c := getCluster(t, ns)
+		return meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionAvailable), describe(c)
+	})
+	open()
+	waitAvailable(t, ns, 3)
 
 	since := time.Now()
 	patchCluster(t, ns, fmt.Sprintf(`{"spec":{"tls":{"issuerRef":{"name":%q}}}}`, ca.name))
@@ -188,6 +199,9 @@ func TestTurnOnTLSAndToken(t *testing.T) {
 		t.Errorf("the replication is no longer in clear before the full restart: %s", said)
 	}
 
+	// From here on the operator has HTTPS only: the full restart starts from an Available cluster, and its end needs
+	// every member to answer the operator.
+	defer closePlainHTTP(t, ns)()
 	since, before := time.Now(), podIdentities(t, ns)
 	patchCluster(t, ns, fmt.Sprintf(`{"metadata":{"annotations":{%q:"true"}},"spec":{"ha":{"clusterToken":{}}}}`,
 		security.AnnotationAllowFullRestart))
@@ -222,9 +236,15 @@ func TestTurnOnTLSAndToken(t *testing.T) {
 			break
 		}
 	}
+	// The member says itself that it is a follower, right before the write that it has to forward.
+	for _, p := range clusterPeers(t, ns, follower) {
+		if strings.HasPrefix(p.ID, follower+".") && p.Role == "LEADER" {
+			t.Fatalf("%s is the leader now: the write would not be forwarded", follower)
+		}
+	}
 	insertOverHTTPS(t, ns, follower, ca, orders, "CREATE VERTEX "+recordType+" SET n = 100")
 	checkRecords(t, ns, podNames(3), map[string]int{orders: 101})
-	noSecretShown(t, ns)
+	noSecretShown(t, ns, generatedToken(t, ns))
 }
 
 // TestOneMemberRenews: a one-member cluster restarts for a renewal by itself, without the annotation.
@@ -235,20 +255,23 @@ func TestOneMemberRenews(t *testing.T) {
 	c := waitTLS(t, ns, 1, "a member with TLS", func(c *v1alpha1.ArcadeDBCluster) bool { return c.Status.TLS.HTTPS })
 	firstCopy, before := c.Status.TLS.SecretName, podIdentities(t, ns)
 	createDatabase(t, ns, orders, 50, 100)
+	defer closePlainHTTP(t, ns)()
 
-	deleteSource(t, ns)
+	since := deleteSource(t, ns)
 	c = waitTLS(t, ns, 1, "the renewed certificate", func(c *v1alpha1.ArcadeDBCluster) bool {
 		return c.Status.TLS.SecretName != firstCopy
 	})
 	if after := podIdentities(t, ns); maps.Equal(before, after) {
 		t.Errorf("the member did not restart: %v", after)
 	}
-	if _, ok := c.Annotations[security.AnnotationAllowFullRestart]; ok {
-		t.Error("the cluster has the annotation")
+	// A restart that waited for the annotation says so with an Event.
+	if n := eventCount(t, ns, since, "RestartRequired"); n != 0 {
+		t.Errorf("the renewal waited %d times for the annotation", n)
 	}
 	renewed := copyCertificate(t, ns, c)
 	checkMemberTLS(t, ns, podNames(1)[0], ca, renewed.SerialNumber.String())
 	checkRecords(t, ns, podNames(1), map[string]int{orders: 50})
+	noSecretShown(t, ns, generatedToken(t, ns))
 }
 
 // checkMemberTLS checks that pod serves HTTPS with a certificate of ca, the one with serial unless that is empty, and

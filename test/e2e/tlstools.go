@@ -28,14 +28,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -374,6 +377,82 @@ func describeTLS(c *v1alpha1.ArcadeDBCluster) string {
 		fmt.Fprintf(&b, " fullRestart={kind=%s step=%s failed=%v}", s.Kind, s.Step, s.Failed)
 	}
 	return b.String()
+}
+
+// closePlainHTTP keeps the operator off the HTTP port of the members with a NetworkPolicy, and returns what removes it.
+// Everything else stays open: the HTTPS and Raft ports for anybody, and the HTTP port for the nodes (the probes of the
+// kubelet) and every pod outside the namespace of the operator, such as the workers of a backup.
+func closePlainHTTP(t *testing.T, ns string) (open func()) {
+	t.Helper()
+	ctx := context.Background()
+	nodes := &corev1.NodeList{}
+	if err := k8s.List(ctx, nodes); err != nil {
+		t.Fatal(err)
+	}
+	notOperator := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+		Key: corev1.LabelMetadataName, Operator: metav1.LabelSelectorOpNotIn, Values: []string{operatorNS},
+	}}}
+	plain := []networkingv1.NetworkPolicyPeer{{NamespaceSelector: notOperator}}
+	for _, n := range nodes.Items {
+		for _, a := range n.Status.Addresses {
+			if a.Type != corev1.NodeInternalIP {
+				continue
+			}
+			bits := "/32"
+			if strings.Contains(a.Address, ":") {
+				bits = "/128"
+			}
+			plain = append(plain, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: a.Address + bits}})
+		}
+	}
+	policy := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "e2e-close-plain-http-to-the-operator"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{
+				"app.kubernetes.io/name": "arcadedb", "app.kubernetes.io/instance": clusterName,
+			}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{
+				{Ports: tcpPorts(httpsPort, raftPort)},
+				{Ports: tcpPorts(resources.HTTPPort), From: plain},
+			},
+		},
+	}
+	if err := k8s.Create(ctx, policy); err != nil {
+		t.Fatalf("create the NetworkPolicy: %v", err)
+	}
+	t.Logf("the operator can no longer reach port %d of the members", resources.HTTPPort)
+	return func() {
+		t.Helper()
+		if err := k8s.Delete(ctx, policy); client.IgnoreNotFound(err) != nil {
+			t.Fatalf("delete the NetworkPolicy: %v", err)
+		}
+	}
+}
+
+func tcpPorts(numbers ...int32) []networkingv1.NetworkPolicyPort {
+	tcp := corev1.ProtocolTCP
+	ports := make([]networkingv1.NetworkPolicyPort, len(numbers))
+	for i, n := range numbers {
+		port := intstr.FromInt32(n)
+		ports[i] = networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &port}
+	}
+	return ports
+}
+
+// generatedToken returns the token the operator generated for the cluster.
+func generatedToken(t *testing.T, ns string) string {
+	t.Helper()
+	secret := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: ns, Name: clusterName + "-cluster-token"}
+	if err := k8s.Get(context.Background(), key, secret); err != nil {
+		t.Fatalf("read the generated token: %v", err)
+	}
+	token := strings.TrimSpace(string(secret.Data[resources.ClusterTokenKey]))
+	if len(token) < 32 {
+		t.Fatalf("the generated token has %d characters", len(token))
+	}
+	return token
 }
 
 // deleteSource deletes the Secret cert-manager wrote, so that it issues the certificate again, and returns when.
