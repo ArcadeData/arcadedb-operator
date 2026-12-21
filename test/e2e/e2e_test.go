@@ -750,17 +750,28 @@ func mustKubectl(t *testing.T, args ...string) {
 	}
 }
 
-// dumpDiagnostics logs the cluster, its pods, the Events and the operator log tail.
+// dumpDiagnostics logs the cluster, its pods, the Events, the log tails of the members and the operator, and the log
+// tail of a member container before its last restart.
 func dumpDiagnostics(t *testing.T, ns string) {
+	const logs, tail = "logs", "--tail=200"
 	for _, args := range [][]string{
 		{"-n", ns, kubectlGet, "arcadedbcluster", "-o", "yaml"},
 		{"-n", ns, kubectlGet, "arcadedbbackups,arcadedbrestores,arcadedbbackupschedules", "-o", "yaml"},
-		{"-n", ns, "logs", "-l", workerSelector, "--tail=200", "--prefix"},
+		{"-n", ns, logs, "-l", workerSelector, tail, "--prefix"},
 		{"-n", ns, kubectlGet, "pods", "-o", "wide"},
 		{"-n", ns, kubectlGet, "events", "--sort-by=.lastTimestamp"},
-		{"-n", operatorNS, "logs", "deploy/arcadedb-operator", "--tail=200"},
+		{"-n", ns, logs, "-l", memberSelector, tail, "--prefix"},
+		{"-n", operatorNS, logs, "deploy/arcadedb-operator", tail},
 	} {
 		out, err := kubectl(args...)
 		t.Logf("kubectl %s (err=%v):\n%s", strings.Join(args, " "), err, strings.Join(lines(out), "\n"))
+	}
+	// One pod at a time: a member that never restarted has no previous log, and kubectl fails for it.
+	pods, _ := kubectl("-n", ns, kubectlGet, "pods", "-l", memberSelector, "-o", "name")
+	for _, pod := range lines(pods) {
+		args := []string{"-n", ns, logs, pod, "--previous", tail}
+		if out, err := kubectl(args...); err == nil {
+			t.Logf("kubectl %s:\n%s", strings.Join(args, " "), strings.Join(lines(out), "\n"))
+		}
 	}
 }
