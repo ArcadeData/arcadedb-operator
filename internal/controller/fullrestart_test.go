@@ -167,7 +167,9 @@ var _ = Describe("Full restart", func() {
 		up := e.condition("Upgrading")
 		Expect(up.Reason).To(Equal("FullRestartWaitingForRun"))
 		Expect(up.Message).To(ContainSubstring(name))
-		Expect(e.events()).NotTo(ContainSubstring("Warning"))
+		// The only Warning is the one about encrypted replication on testVersion.
+		ev := e.events()
+		Expect(strings.Count(ev, "Warning")).To(Equal(strings.Count(ev, "Warning ReplicationTLSNeedsNewerServer")), ev)
 		Expect(e.deletes()).To(BeEmpty())
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(e.get().Annotations).To(HaveKey(allowFullRestart), "it waits for the run")

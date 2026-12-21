@@ -209,14 +209,14 @@ func podReady(p corev1.Pod) bool {
 func podVersion(p corev1.Pod) string {
 	for _, ct := range p.Spec.Containers {
 		if ct.Name == resources.ContainerName {
-			return imageVersion(ct.Image)
+			return ImageVersion(ct.Image)
 		}
 	}
 	return ""
 }
 
-// imageVersion returns the digest of a digest-pinned image, else the tag, else "latest".
-func imageVersion(image string) string {
+// ImageVersion returns the digest of a digest-pinned image, else the tag, else "latest".
+func ImageVersion(image string) string {
 	if _, digest, ok := strings.Cut(image, "@"); ok {
 		return digest
 	}

@@ -868,6 +868,56 @@ var _ = Describe("Certificates of a cluster", func() {
 		})
 	})
 
+	Context("encrypted replication on a server older than 27.1.1", func() {
+		const needsNewer = "Warning ReplicationTLSNeedsNewerServer"
+
+		It("says so once per change of the spec, with the version and the way out, and changes nothing", func() {
+			e.setSource(e.issue(e.ca, 3))
+			e.create(3, e.withTLS)
+			e.settle()
+			e.expectAvailable()
+			e.expectTLSReady("AsExpected", "")
+			https, replication := servesTLS(e.sts().Spec.Template.Spec)
+			Expect([]bool{https, replication}).To(Equal([]bool{true, true}))
+			ev := e.events()
+			Expect(strings.Count(ev, needsNewer)).To(Equal(1), ev)
+			Expect(ev).To(And(ContainSubstring(testVersion), ContainSubstring("27.1.1 or later"), ContainSubstring("tls.replication: false")))
+			for range 3 {
+				e.tick()
+			}
+			Expect(strings.Count(e.events(), needsNewer)).To(Equal(1))
+
+			// spec.version names the same image: nothing rolls, and the new generation is said again.
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image, c.Spec.Version = "", testVersion })
+			e.settle()
+			Expect(strings.Count(e.events(), needsNewer)).To(Equal(2))
+		})
+
+		DescribeTable("is silent", func(image string, tls string) {
+			e.setSource(e.issue(e.ca, 3))
+			e.create(3, func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.Image = image
+				switch tls {
+				case "all":
+					e.withTLS(c)
+				case "https":
+					e.withHTTPSOnly(c)
+				}
+			})
+			e.settle()
+			e.expectAvailable()
+			Expect(e.events()).NotTo(ContainSubstring(needsNewer))
+		},
+			Entry("without encrypted replication", testImage, "https"),
+			Entry("without TLS", testImage, ""),
+			Entry("on 27.1.1", "arcadedata/arcadedb:27.1.1", "all"),
+			Entry("on 27.1.1-SNAPSHOT", "arcadedata/arcadedb:27.1.1-SNAPSHOT", "all"),
+			Entry("on a tag that is no version", "registry.example.com/arcadedb:custom", "all"),
+			Entry("on an image without a tag", "arcadedata/arcadedb", "all"),
+			Entry("on a digest", "arcadedata/arcadedb@sha256:"+strings.Repeat("0", 64), "all"),
+		)
+	})
+
 	Context("running in clear", func() {
 		It("writes the copy, then the status, then the template, and rolls HTTPS only", func() {
 			e.running(3)

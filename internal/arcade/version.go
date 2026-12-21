@@ -28,6 +28,15 @@ const MinBackupVersion = "27.1.1"
 // MinRestoreVersion is the first server version the operator restores into.
 const MinRestoreVersion = "26.12.1"
 
+// MinReplicationTLSVersion is the first server version whose encrypted replication starts on every platform. On amd64,
+// 26.12.1 hangs when Raft loads its TLS library (netty-tcnative 2.0.84), and elects no leader.
+const MinReplicationTLSVersion = "27.1.1"
+
+// ReplicationTLSSupported is BackupSupported for encrypted replication.
+func ReplicationTLSSupported(version string) error {
+	return supported(version, "encrypted replication", MinReplicationTLSVersion)
+}
+
 // RestoreSupported is BackupSupported for a restore.
 func RestoreSupported(version string) error {
 	return supported(version, "restore", MinRestoreVersion)

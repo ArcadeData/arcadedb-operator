@@ -61,6 +61,8 @@ const (
 	reasonCredentialsMissing = "CredentialsMissing"
 	reasonUnauthorized       = "Unauthorized"
 	reasonAsExpected         = "AsExpected"
+	// reasonReplicationTLSNeedsNewerServer: encrypted replication on a server too old to start it on every platform.
+	reasonReplicationTLSNeedsNewerServer = "ReplicationTLSNeedsNewerServer"
 )
 
 // ArcadeDBClusterReconciler reconciles a ArcadeDBCluster object
@@ -133,6 +135,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 	orig := c.Status.DeepCopy()
+	r.warnAboutReplicationTLS(c)
 
 	// The initial peer list is fixed before the StatefulSet is first built, and never changes after that.
 	follows, err := r.initialPeersFollow(ctx, c)
@@ -440,6 +443,22 @@ func (r *ArcadeDBClusterReconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+// warnAboutReplicationTLS says, once for each generation of the spec, that the image of a cluster with encrypted
+// replication is older than the first version on which it starts everywhere. It changes nothing. A tag that is no
+// version (a digest, latest, a custom tag) says nothing.
+func (r *ArcadeDBClusterReconciler) warnAboutReplicationTLS(c *v1alpha1.ArcadeDBCluster) {
+	if c.Spec.TLS == nil || !replicationWanted(c) || c.Status.ObservedGeneration == c.Generation {
+		return
+	}
+	version := status.ImageVersion(c.EffectiveImage())
+	if err := arcade.ReplicationTLSSupported(version); errors.Is(err, arcade.ErrUnsupported) {
+		r.event(c, corev1.EventTypeWarning, reasonReplicationTLSNeedsNewerServer, fmt.Sprintf(
+			"Encrypted replication (spec.tls.replication) needs ArcadeDB %s or later; on amd64, %s hangs when Raft starts "+
+				"TLS and elects no leader. Use %s or later, or set tls.replication: false",
+			arcade.MinReplicationTLSVersion, version, arcade.MinReplicationTLSVersion))
+	}
 }
 
 func (r *ArcadeDBClusterReconciler) event(c *v1alpha1.ArcadeDBCluster, eventType, reason, msg string) {

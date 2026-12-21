@@ -173,7 +173,7 @@ func TestVersionFromImage(t *testing.T) {
 	}
 	for image, want := range tests {
 		t.Run(image, func(t *testing.T) {
-			NewWithT(t).Expect(imageVersion(image)).To(Equal(want))
+			NewWithT(t).Expect(ImageVersion(image)).To(Equal(want))
 		})
 	}
 }
