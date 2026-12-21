@@ -435,7 +435,8 @@ metadata:
 - Nothing needs `s3:DeleteObject`: the operator never deletes from the bucket.
 - With a customer managed KMS key on the bucket, add `kms:GenerateDataKey` and `kms:Decrypt` for that key.
 
-**Network.** The Jobs must reach port 2480 of the database pods and the S3 endpoint. For a restore the **database pods**
+**Network.** The Jobs must reach the HTTP port of the database pods and the S3 endpoint: port 2490 (HTTPS) of a member
+that serves HTTPS, port 2480 of one that does not (see [TLS and cluster token](#tls-and-cluster-token)). For a restore the **database pods**
 must reach the S3 endpoint too: they download the archive themselves, through a signed URL that ends with the run.
 
 ### Back up once
