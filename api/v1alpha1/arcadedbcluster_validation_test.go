@@ -21,10 +21,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -515,9 +515,12 @@ func TestStatusTLSFieldsRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("must be accepted: %v", err)
 			}
-			if !reflect.DeepEqual(got.TLS, want.TLS) || !reflect.DeepEqual(got.ClusterToken, want.ClusterToken) ||
-				!reflect.DeepEqual(got.SecurityRoll, want.SecurityRoll) || !reflect.DeepEqual(got.FullRestart, want.FullRestart) ||
-				!reflect.DeepEqual(got.RetiredSecrets, want.RetiredSecrets) || !reflect.DeepEqual(got.Members, want.Members) {
+			// Semantic equality compares a metav1.Time by its instant: a time read back from the API server is in
+			// the local zone, so a plain DeepEqual fails wherever the local zone is UTC.
+			eq := equality.Semantic.DeepEqual
+			if !eq(got.TLS, want.TLS) || !eq(got.ClusterToken, want.ClusterToken) ||
+				!eq(got.SecurityRoll, want.SecurityRoll) || !eq(got.FullRestart, want.FullRestart) ||
+				!eq(got.RetiredSecrets, want.RetiredSecrets) || !eq(got.Members, want.Members) {
 				t.Fatalf("read back %+v, want %+v", got, want)
 			}
 		})
