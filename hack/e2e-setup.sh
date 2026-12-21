@@ -16,12 +16,12 @@
 #
 # Prepares the e2e environment: a kind cluster (one control plane, three workers
 # in three zones) with its own kubeconfig, the locally built operator image and
-# the ArcadeDB images loaded into it, the S3 store of the backup tests, and the
+# the ArcadeDB images loaded into it, the S3 store of the backup tests, cert-manager, and the
 # operator installed from the chart.
 # Re-running it reuses the cluster and rolls the operator onto the rebuilt image.
 #
 # Environment: KIND, KIND_CLUSTER, E2E_KUBECONFIG, E2E_IMG, E2E_START_IMAGE, E2E_UPGRADE_IMAGE,
-# E2E_BACKUP_IMAGE, E2E_BACKUP_UPGRADE_IMAGE.
+# E2E_BACKUP_IMAGE, E2E_BACKUP_UPGRADE_IMAGE, CERT_MANAGER_VERSION.
 set -eu
 
 KIND=${KIND:-kind}
@@ -32,6 +32,7 @@ E2E_START_IMAGE=${E2E_START_IMAGE:-arcadedata/arcadedb:26.12.1}
 E2E_UPGRADE_IMAGE=${E2E_UPGRADE_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT}
 E2E_BACKUP_IMAGE=${E2E_BACKUP_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT}
 E2E_BACKUP_UPGRADE_IMAGE=${E2E_BACKUP_UPGRADE_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT-e2e}
+CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.22.0}
 
 cd "$(dirname "$0")/.."
 mkdir -p "$(dirname "$E2E_KUBECONFIG")"
@@ -81,6 +82,13 @@ fi
 load "$E2E_BACKUP_UPGRADE_IMAGE"
 
 kubectl apply -f test/e2e/s3.yaml
+
+# cert-manager for the TLS tests, from its release manifest. 1.22 supports Kubernetes 1.34 to 1.37, the node of kind 0.33.
+kubectl apply --server-side --force-conflicts -f \
+  "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+for deployment in cert-manager cert-manager-cainjector cert-manager-webhook; do
+  kubectl -n cert-manager rollout status "deployment/$deployment" --timeout 5m
+done
 
 repo=${E2E_IMG%:*}
 tag=${E2E_IMG##*:}

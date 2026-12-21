@@ -413,8 +413,14 @@ func newCluster(t *testing.T, ns, image string) string {
 // newClusterOf is newCluster with the given number of members, and with the changes of the spec that edits make.
 func newClusterOf(t *testing.T, ns, image string, replicas int32, edits ...func(*v1alpha1.ArcadeDBClusterSpec)) string {
 	t.Helper()
-	ctx := context.Background()
-	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+	newNamespace(t, ns)
+	return newClusterIn(t, ns, image, replicas, edits...)
+}
+
+// newNamespace creates namespace ns, and deletes it when the test ends.
+func newNamespace(t *testing.T, ns string) string {
+	t.Helper()
+	if err := k8s.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 		t.Fatalf("create namespace %s: %v", ns, err)
 	}
 	t.Cleanup(func() {
@@ -426,6 +432,13 @@ func newClusterOf(t *testing.T, ns, image string, replicas int32, edits ...func(
 		}
 		deleteNamespace(t, ns)
 	})
+	return ns
+}
+
+// newClusterIn is newClusterOf in a namespace that exists.
+func newClusterIn(t *testing.T, ns, image string, replicas int32, edits ...func(*v1alpha1.ArcadeDBClusterSpec)) string {
+	t.Helper()
+	ctx := context.Background()
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: secretName},
 		StringData: map[string]string{"rootPassword": rootPassword},
