@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request cancels the run of the head it replaced. Every push to main has a group of its own, so each
+# commit there gets a full run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   ci:
     name: Lint, test and license headers
