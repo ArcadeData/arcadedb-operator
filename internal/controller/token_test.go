@@ -787,8 +787,11 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartTemplateChanged"))
 	})
 
-	It("names the token arguments of the spec when they change after a restart failed before its revision was recorded", func() {
+	// failUnobserved lets a full restart from argA to argB fail before its revision is recorded, and returns the template of before.
+	failUnobserved := func() corev1.PodTemplateSpec {
+		GinkgoHelper()
 		running(withArg(argA))
+		before := *e.sts().Spec.Template.DeepCopy()
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
 			withArg(argB)(c)
 			c.Annotations[allowFullRestart] = annotationOn
@@ -800,7 +803,19 @@ var _ = Describe("Cluster token", func() {
 		f := e.get().Status.FullRestart
 		Expect(f.Failed).To(BeTrue())
 		Expect(f.Revision).To(BeEmpty())
+		return before
+	}
+	setTemplate := func(t corev1.PodTemplateSpec) {
+		GinkgoHelper()
+		Eventually(func() error {
+			sts := e.sts()
+			sts.Spec.Template = t
+			return k8sClient.Update(ctx, sts)
+		}).Should(Succeed())
+	}
 
+	It("names the token arguments of the spec when they change after a restart failed before its revision was recorded", func() {
+		failUnobserved()
 		e.edit(withArg(argA))
 		for range 4 {
 			e.tick()
@@ -811,6 +826,7 @@ var _ = Describe("Cluster token", func() {
 			cond := e.condition(t)
 			Expect(cond.Reason).To(Equal("FullRestartFailed"), t)
 			Expect(cond.Message).To(And(ContainSubstring("ha.extraArgs"), ContainSubstring(allowFullRestart),
+				ContainSubstring("back to those that this restart was started with"), Not(ContainSubstring("ha.clusterToken")),
 				Not(ContainSubstring("the pod template was changed"))), t)
 			Expect(cond.Message).NotTo(Or(ContainSubstring(argA), ContainSubstring(argB)), t)
 		}
@@ -821,5 +837,77 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(e.deletes()).To(HaveLen(3))
 		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("starts another restart with the annotation when the token was set back after such a failure, and stops nobody", func() {
+		failUnobserved()
+		e.edit(withArg(argA))
+		for range 2 {
+			e.tick()
+		}
+		e.annotate(allowFullRestart)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(BeEmpty(), "every member still runs the token of before")
+		expectPodsMount("", []string{argA})
+		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("points to Progressing when the token that replaces the arguments after such a failure cannot be used", func() {
+		failUnobserved()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+		})
+		for range 3 {
+			e.tick()
+		}
+		expectProgressing("TokenSecretMissing", userName())
+		for _, t := range []string{"Upgrading", "Degraded"} {
+			cond := e.condition(t)
+			Expect(cond.Reason).To(Equal("FullRestartFailed"), t)
+			Expect(cond.Message).To(And(ContainSubstring("Progressing"), ContainSubstring("TokenSecretMissing"),
+				ContainSubstring("remove ha.clusterToken")), t)
+		}
+
+		By("the annotation set too early starts nothing")
+		e.annotate(allowFullRestart)
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.deletes()).To(BeEmpty())
+
+		By("the Secret made: the message asks for the annotation, which works")
+		setUserToken(userTokenA)
+		for range 2 {
+			e.tick()
+		}
+		Expect(e.condition("Upgrading").Message).To(And(ContainSubstring(allowFullRestart), Not(ContainSubstring("Progressing"))))
+		e.annotate(allowFullRestart)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceSecret))
+		Expect(e.deletes()).To(HaveLen(3))
+		expectHidden(userTokenA, argA, argB)
+	})
+
+	It("goes on when the token arguments that somebody else changed in the template after such a failure are put back", func() {
+		before := failUnobserved()
+		restart := *e.sts().Spec.Template.DeepCopy()
+		setTemplate(before)
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartFailed"))
+		Expect(e.condition("Degraded").Message).To(ContainSubstring("or those in the pod template"))
+		Expect(e.deletes()).To(BeEmpty())
+
+		setTemplate(restart)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		expectPodsMount("", []string{argB})
 	})
 })

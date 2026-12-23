@@ -58,6 +58,18 @@ var tokenReasons = map[string]bool{
 	reasonFullRestartWaits: true,
 }
 
+// tokenUnusable reports whether the note says that the token of the spec cannot be used, and not that it waits for a restart.
+func tokenUnusable(note *restartNote) bool {
+	if note == nil {
+		return false
+	}
+	switch note.reason {
+	case reasonTokenSecretMissing, reasonTokenInvalid, reasonTokenSecretConflict:
+		return true
+	}
+	return false
+}
+
 // freshToken reports whether the cluster has never been given a token: no initial peers either. One with initial peers and
 // without a token is from before the operator gave clusters a token of their own, and keeps the derived one.
 func freshToken(c *v1alpha1.ArcadeDBCluster) bool {

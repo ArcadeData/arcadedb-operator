@@ -295,8 +295,11 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 // reconcileFullRestart takes the members through a full restart, in place of the scale and the upgrade. The revision is
 // recorded before a member stops, and the template stays from then on: a restarted operator stops no member that runs
 // it already, and every member that starts, also one that restarts by itself, starts on it. The StatefulSet keeps its
-// replicas: members that still stop while others start cannot form a second majority.
-func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (done bool, err error) {
+// replicas: members that still stop while others start cannot form a second majority. token is why the token of the spec is
+// not used yet, nil when it is.
+func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, token *restartNote) (
+	done bool, err error,
+) {
 	f := c.Status.FullRestart
 	target := sts.Status.UpdateRevision
 	switch {
@@ -306,7 +309,7 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		return false, nil
 	case target != f.Revision && !restartCarried(c, sts):
 		if tokenArgsChanged(c, sts, f) {
-			reportTokenArgsChanged(c, f)
+			reportTokenArgsChanged(c, f, token)
 		} else {
 			r.reportTemplateChanged(c, f, target)
 		}
@@ -394,11 +397,23 @@ func tokenArgsChanged(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, f *v
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 
-// reportTokenArgsChanged says how to go on after tokenArgsChanged. It names no argument, as they hold the token.
-func reportTokenArgsChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState) {
+// reportTokenArgsChanged says how to go on after tokenArgsChanged. It names no argument, as they hold the token. note is why
+// the token of the spec is not used yet: the annotation does nothing for one that cannot be used.
+func reportTokenArgsChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState, note *restartNote) {
+	another := "To start another full restart, with the token that the spec asks for, set the annotation " +
+		security.AnnotationAllowFullRestart + ": \"true\""
+	if tokenUnusable(note) {
+		another = "The token that the spec asks for cannot be used, see " + v1alpha1.ConditionProgressing + " (" + note.reason +
+			"): once it can, the annotation " + security.AnnotationAllowFullRestart + ": \"true\" starts another full restart with it"
+	}
+	remove := ""
+	if c.Spec.HA.ClusterToken != nil {
+		remove = "remove ha.clusterToken and "
+	}
 	msg := "the full restart for " + changeName(f.Kind) + " failed before it stopped a member, and the token arguments in the pod template " +
-		"are not those in ha.extraArgs, which may have changed since. Set the annotation " + security.AnnotationAllowFullRestart +
-		": \"true\" to start another full restart with those in ha.extraArgs, or set the earlier ones back to go on with this one"
+		"are not those of the spec: ha.extraArgs or the pod template may have changed since. " + another +
+		". To go on with this one instead, " + remove + "set the token arguments in ha.extraArgs, or those in the pod template, " +
+		"back to those that this restart was started with"
 	setUpgrading(c, metav1.ConditionTrue, reasonFullRestartFailed, msg)
 	setScaleDegraded(c, reasonFullRestartFailed, msg)
 }

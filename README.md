@@ -320,9 +320,14 @@ template**, with the annotation, starts another full restart; setting the spec b
 settings. A one-member cluster whose restart failed needs no annotation. If somebody changes the pod template during a
 restart (for example `kubectl rollout undo`), the change is adopted only when it carries the settings of the restart.
 Otherwise nothing is stopped, `Degraded` has the reason `FullRestartTemplateChanged`, and after the step timeout the restart
-has failed. Set the annotation only then: one that is set earlier is removed. If a restart for a token in `ha.extraArgs` failed
-before it stopped a member and you then edit that token, the restart does not go on by itself (`FullRestartFailed` says so):
-set the annotation to start another one, or set the earlier token back.
+has failed. Set the annotation only then: one that is set earlier is removed.
+
+There is one exception to that reason: a restart for a token in `ha.extraArgs` that failed before it stopped a member. If you
+then edit or remove that token, or somebody changes only the token arguments in the pod template, the reason is
+`FullRestartFailed`, and the restart does not go on by itself. Set the annotation to start another one with the token that the
+spec asks for; if that token cannot be used, `Progressing` says why, and the annotation does nothing until it can. To go on
+with the failed restart instead, set the token arguments, in `ha.extraArgs` or in the pod template, back to those it was started
+with. If you have set `ha.clusterToken` meanwhile, remove it first.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
