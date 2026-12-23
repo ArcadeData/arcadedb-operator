@@ -66,6 +66,28 @@ helm install arcadedb-operator ./charts/arcadedb-operator -n team-a --set watchN
 In this mode the metrics endpoint is plain, unauthenticated HTTP (the authenticated filter needs a ClusterRole):
 restrict it with a NetworkPolicy. See `values.yaml` for every option.
 
+### Snapshots
+
+Before a release, and to test what is on `main`, use a snapshot image. Each push to `main` publishes one, for amd64 and arm64,
+with three tags:
+
+| Tag | Image |
+| --- | --- |
+| `main-<commit>`, with the first 7 characters of the commit | Of that commit; it never changes. Of several pushes in a row, only the last may have one. |
+| `latest`, `<version>-SNAPSHOT` | Of the newest commit that was published. |
+
+Install the chart from a checkout of the same commit, as the CRDs and the RBAC rules belong to it:
+
+```sh
+helm install arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator --create-namespace \
+  --set image.tag="main-$(git rev-parse HEAD | cut -c1-7)"
+```
+
+Prefer this tag to the ones that move. The Jobs of backups and restores run the image of the operator too, so with `latest`
+they can get a newer one than the operator that started them, and with `<version>-SNAPSHOT` an older one that a node still
+has. With either, also set `image.pullPolicy=Always`, or a node keeps the operator image that it has. Snapshots are not for
+production.
+
 ### CRDs
 
 - The CRDs are cluster-scoped. Installing them needs cluster-admin **once**. A team without that right asks an admin to
