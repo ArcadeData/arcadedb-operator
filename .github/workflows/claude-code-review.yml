@@ -1,0 +1,68 @@
+name: Claude Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A push cancels the review of the head it replaced.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  claude-review:
+    name: Review
+    # Skipped, not failed, where it cannot work: runs for forks and Dependabot get no secrets, and the action refuses
+    # bot actors. Drafts are reviewed when they become ready.
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !endsWith(github.actor, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      # Exchanged for the token of the Claude GitHub App, which posts the comment.
+      id-token: write
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Review the pull request
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request. Read the diff with `gh pr diff`, and the code around it in the checkout, before you
+            judge it. Report bugs, security problems, and missing tests for changed behaviour. CLAUDE.md has the
+            architecture and the invariants of this repository.
+
+            Check in particular:
+            - The invariants in CLAUDE.md. The worst bug here is one that restarts or stops database pods when nobody
+              asked for it: look at every change of the pod template, and at any edit of
+              `internal/resources/testdata/template-plain.json`.
+            - Reconcile steps: progress is recorded in the status before the action, every step can be repeated after a
+              crash or a conflict, and nothing is decided on a stale cached read.
+            - Upgrades, scale-downs, full restarts, backups and restores exclude each other through `status.activeRun`.
+            - No secret, signed URL or password in a log, Event, condition or status.
+            - RBAC: a new verb has a caller and a reason in the comment above the markers.
+            - API changes: existing objects stay valid, and the README describes the new behaviour.
+
+            CI already checks lint, formatting, license headers and the drift of generated files: do not report those.
+            Do not praise or summarize the change at length. For each finding give the file and line, what goes wrong and
+            when, and how to fix it, the most severe first. If you find nothing, say so in one line.
+
+            Post the review as one comment on the pull request with `gh pr comment`.
+          claude_args: >-
+            --model claude-sonnet-5-6
+            --allowed-tools "Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh issue view:*)"
