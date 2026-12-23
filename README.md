@@ -247,6 +247,10 @@ now (a certificate that is not valid yet is refused, and used once it is, withou
 restarts a pod: `TLSReady` is `False` (`CertificateInvalid`), the members keep running on the material they have, and the
 operator recovers by itself when the source is good. Replacing `tls.crt` and `tls.key` in two edits is therefore safe.
 
+A PEM block that cannot be decoded is refused too, and `TLSReady` names the file and the block, as in `PEM block 2 in ca.crt`.
+The usual cause is two files joined without a newline between them (`cat a.crt b.crt` when `a.crt` does not end with one).
+Text around the blocks, such as comments or the `subject=` lines of openssl, is fine.
+
 The operator reads the source on every reconcile, at least once a minute, and writes an immutable copy of its own,
 `<name>-tls-<hash>`, which the pods mount (the PEM files and both PKCS12 stores with a random password). A copy that no pod
 uses any more is deleted.
@@ -257,7 +261,9 @@ uses any more is deleted.
   `clusterToken`. If that Secret is deleted, the operator restores it from the copy in use.
 - With `ha.clusterToken.secretName` the token comes from your Secret, under the key `clusterToken`.
 - A token from a Secret must have at least 32 characters. A token in `ha.extraArgs` (`-Darcadedb.ha.clusterToken=...`) is
-  passed through as written: the minimum applies only to tokens from Secrets, generated or `secretName`.
+  passed through as written: the minimum applies only to tokens from Secrets, generated or `secretName`. The API server can
+  quote these arguments when it refuses the StatefulSet, so with any `extraArgs` the operator logs only the
+  reason and the code of its answer, and without them the full message.
 - Members read the token from a file of an immutable copy, `<name>-cluster-token-<suffix>`, so editing your Secret in
   place cannot split the cluster: the change shows as `RestartRequired`.
 - A cluster that exists without a token **keeps the derived one**. `ha.clusterToken: {}` or a `secretName` asks for the

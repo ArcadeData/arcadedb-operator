@@ -111,7 +111,7 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 			setProgressing(c, metav1.ConditionFalse, reasonCertificateNameMissing, fmt.Sprintf("the scale-up to %d members waits: %s", want, why))
 			return false, nil
 		}
-		if err := r.setReplicas(ctx, sts, want); err != nil {
+		if err := r.setReplicas(ctx, c, sts, want); err != nil {
 			return false, err
 		}
 		actionsTotal.WithLabelValues("scale_up").Inc()
@@ -193,7 +193,7 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 		fallthrough
 	case stepShrinkStatefulSet:
 		if replicasOf(sts) > ord {
-			if err := r.setReplicas(ctx, sts, ord); err != nil {
+			if err := r.setReplicas(ctx, c, sts, ord); err != nil {
 				return false, err
 			}
 			actionsTotal.WithLabelValues("shrink_statefulset").Inc()
@@ -473,11 +473,11 @@ func (r *ArcadeDBClusterReconciler) podGone(ctx context.Context, namespace, name
 }
 
 // setReplicas patches only the StatefulSet's replica count.
-func (r *ArcadeDBClusterReconciler) setReplicas(ctx context.Context, sts *appsv1.StatefulSet, n int32) error {
+func (r *ArcadeDBClusterReconciler) setReplicas(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, n int32) error {
 	patch := client.MergeFrom(sts.DeepCopy())
 	sts.Spec.Replicas = &n
 	if err := r.Patch(ctx, sts, patch); err != nil {
-		return fmt.Errorf("set StatefulSet %s replicas to %d: %w", sts.Name, n, err)
+		return fmt.Errorf("set StatefulSet %s replicas to %d: %w", sts.Name, n, statefulSetError(c, err, sts))
 	}
 	return nil
 }

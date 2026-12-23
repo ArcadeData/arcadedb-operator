@@ -18,6 +18,7 @@ package tlsmaterial
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -119,6 +120,91 @@ func TestParse(t *testing.T) {
 			assertNoKey(t, err.Error(), good.KeyPEM)
 		})
 	}
+}
+
+func TestParseNamesTheBlockItCannotDecode(t *testing.T) {
+	const firstCA = "PEM block 1 in ca.crt cannot be decoded"
+	a, b := tlstest.NewCA(t, "a"), tlstest.NewCA(t, "b")
+	pair := a.Issue(tlstest.Options{})
+	aPEM, bPEM := string(a.PEM()), string(b.PEM())
+	glued := strings.TrimSpace(aPEM) + bPEM
+	// One character of its base64 text is gone.
+	lines := strings.SplitAfter(bPEM, "\n")
+	damaged := strings.Join(lines[:2], "") + lines[2][1:] + strings.Join(lines[3:], "")
+	truncated := strings.Join(lines[:3], "")
+	params := string(pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: []byte{6, 0}}))
+	key := string(pair.KeyPEM)
+	keyLines := strings.SplitAfter(key, "\n")
+	damagedKey := keyLines[0] + keyLines[1][1:] + strings.Join(keyLines[2:], "")
+
+	for name, tc := range map[string]struct {
+		cert, key, ca string
+		want          string
+	}{
+		"two CAs without a newline":           {ca: glued, want: "PEM block 2 in ca.crt cannot be decoded: its BEGIN line must start on a new line"},
+		"the same with a third CA":            {ca: glued + aPEM, want: "PEM block 2 in ca.crt"},
+		"the same after another one":          {ca: bPEM + glued, want: "PEM block 3 in ca.crt"},
+		"an intermediate without a newline":   {cert: strings.TrimSpace(string(pair.CertPEM)) + aPEM, want: "PEM block 2 in tls.crt"},
+		"an indented block":                   {ca: aPEM + "  " + bPEM, want: "PEM block 2 in ca.crt"},
+		"a byte order mark":                   {ca: "\ufeff" + aPEM + bPEM, want: "PEM block 1 in ca.crt"},
+		"a damaged block at the end":          {ca: aPEM + damaged, want: "PEM block 2 in ca.crt cannot be decoded"},
+		"a damaged block before a good one":   {ca: damaged + aPEM, want: firstCA},
+		"a truncated block at the end":        {ca: aPEM + truncated, want: "PEM block 2 in ca.crt cannot be decoded"},
+		"a truncated block before a good one": {ca: truncated + aPEM, want: firstCA},
+		"text after the END line":             {ca: strings.TrimSpace(aPEM) + " # a\n" + bPEM, want: firstCA},
+		"a damaged BEGIN line":                {ca: aPEM + bPEM[1:], want: "PEM block 2 in ca.crt cannot be decoded: it has no good BEGIN line"},
+		"a damaged key":                       {key: damagedKey, want: "PEM block 1 in tls.key cannot be decoded"},
+		"a truncated key":                     {key: strings.Join(keyLines[:2], ""), want: "PEM block 1 in tls.key cannot be decoded"},
+		"a key without a newline before it":   {key: strings.TrimSpace(params) + key, want: "PEM block 2 in tls.key cannot be decoded"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte(cmp.Or(tc.cert, string(pair.CertPEM))), []byte(cmp.Or(tc.key, key)), []byte(cmp.Or(tc.ca, aPEM)))
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%q does not contain %q", err, tc.want)
+			}
+			assertNoKey(t, err.Error(), pair.KeyPEM)
+			if strings.Contains(err.Error(), strings.TrimSpace(keyLines[1][1:])) {
+				t.Error("the error contains the damaged line of the key")
+			}
+		})
+	}
+}
+
+func TestParseAcceptsTextAroundBlocks(t *testing.T) {
+	a, b := tlstest.NewCA(t, "a"), tlstest.NewCA(t, "b")
+	pair := a.Issue(tlstest.Options{})
+	aPEM, bPEM := string(a.PEM()), string(b.PEM())
+	const text = "subject=O = Example, CN = a\nissuer=O = Example, CN = a\n"
+
+	for name, bundle := range map[string]string{
+		"as written":            aPEM + bPEM,
+		"no newline at the end": aPEM + strings.TrimSpace(bPEM),
+		"blank lines":           "\n\n" + aPEM + "\n \n" + bPEM + "\n\n",
+		"openssl -subj":         text + aPEM + "\n" + text + bPEM + text,
+		"openssl -text":         "Certificate:\n    Data:\n        Version: 3 (0x2)\n" + aPEM + bPEM,
+		"comments":              "# the old CA\n" + aPEM + "# the new CA -----\n----------\n" + bPEM + "# end",
+		"a commented block":     "# " + strings.ReplaceAll(strings.TrimSpace(aPEM), "\n", "\n# ") + "\n" + aPEM + bPEM,
+		"CRLF":                  strings.ReplaceAll("# the CAs\n"+aPEM+"\n"+bPEM, "\n", "\r\n"),
+		"spaces after the END":  strings.TrimSpace(aPEM) + "  \n" + bPEM,
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, err := Parse(pair.CertPEM, pair.KeyPEM, []byte(bundle))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(m.CAs) != 2 {
+				t.Errorf("%d CAs, want 2", len(m.CAs))
+			}
+		})
+	}
+	t.Run("in tls.crt and tls.key", func(t *testing.T) {
+		if _, err := Parse([]byte(text+string(pair.CertPEM)), []byte("Bag Attributes\n    localKeyID: 01\n"+string(pair.KeyPEM)+text), a.PEM()); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // assertNoKey fails when the text has a line of the PEM key, or its raw bytes.

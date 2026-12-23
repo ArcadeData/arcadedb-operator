@@ -488,23 +488,42 @@ func (r *ArcadeDBClusterReconciler) templateMoves(ctx context.Context, c *v1alph
 	would := s.live.DeepCopy()
 	would.Spec.Template = resources.StatefulSet(c, s.inUse).Spec.Template
 	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
-		return false, fmt.Errorf("compare the pod template: %w", apiErrorSummary(err))
+		return false, fmt.Errorf("compare the pod template: %w", statefulSetError(c, err, s.live, would))
 	}
 	return !apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
 }
 
-// apiErrorSummary keeps the reason and the code of an error of the API server and drops its message and details: they can
-// quote the container arguments, and with them a token of extraArgs.
+// statefulSetError is the error of a write of the StatefulSet as it may be logged. The API server can quote the container
+// arguments, so it is a summary when the spec has extraArgs, or when one of the StatefulSets still has a token of them.
+func statefulSetError(c *v1alpha1.ArcadeDBCluster, err error, written ...*appsv1.StatefulSet) error {
+	if len(c.Spec.HA.ExtraArgs) > 0 || slices.ContainsFunc(written, func(sts *appsv1.StatefulSet) bool {
+		return len(resources.TemplateSettings(&sts.Spec.Template.Spec).TokenArgs) > 0
+	}) {
+		return apiErrorSummary(err)
+	}
+	return err
+}
+
+// apiErrorSummary keeps the reason and the code of an error of the API server, and the types of its causes, such as that of
+// a namespace that is terminating. It drops the messages and the other details: they can quote the container arguments, and
+// with them a token of extraArgs.
 func apiErrorSummary(err error) error {
 	var status apierrors.APIStatus
 	if !errors.As(err, &status) {
 		return err
 	}
 	st := status.Status()
-	return &apierrors.StatusError{ErrStatus: metav1.Status{
+	summary := metav1.Status{
 		Status: st.Status, Code: st.Code, Reason: st.Reason,
-		Message: fmt.Sprintf("the API server refused the dry run: %s (%d)", st.Reason, st.Code),
-	}}
+		Message: fmt.Sprintf("the API server answered %s (%d)", st.Reason, st.Code),
+	}
+	if st.Details != nil && len(st.Details.Causes) > 0 {
+		summary.Details = &metav1.StatusDetails{}
+		for _, cause := range st.Details.Causes {
+			summary.Details.Causes = append(summary.Details.Causes, metav1.StatusCause{Type: cause.Type})
+		}
+	}
+	return &apierrors.StatusError{ErrStatus: summary}
 }
 
 // startRoll writes the copy, and then the settings of the step with the roll in one write of the status. rest is what is
@@ -539,7 +558,8 @@ func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alp
 	old := st.SecretName
 	if settings.TLSSecret != "" {
 		to = s.known[settings.TLSSecret]
-		if to == nil && settings.TLSSecret == old {
+		kept := to == nil && settings.TLSSecret == old
+		if kept {
 			// The copy in use passed the checks when it was recorded. A full restart keeps it while the source is not good.
 			to = s.copies[old]
 		}
@@ -550,7 +570,8 @@ func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alp
 			return nil, err
 		}
 		st.SecretName, st.NotAfter = settings.TLSSecret, notAfter(to)
-		if c.Spec.TLS != nil {
+		if c.Spec.TLS != nil && !kept {
+			// A copy that is kept did not come from the source of the spec: it can only be renewed from its own.
 			st.Source = *c.Spec.TLS.DeepCopy()
 		}
 	}

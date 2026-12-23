@@ -27,6 +27,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -59,11 +60,72 @@ func Parse(certPEM, keyPEM, caPEM []byte) (*Material, error) {
 	return &Material{Chain: chain, Key: key, CAs: union(nil, cas)}, nil
 }
 
+const beginMark = "-----BEGIN "
+
+var (
+	// beginLine also finds the BEGIN lines that pem.Decode does not see: indented, after a byte order mark, or right behind
+	// the END line of a file that was joined without a newline. Elsewhere in a line, such as in a comment, it is text.
+	beginLine = regexp.MustCompile(`(?m)(?:^[ \t\x{FEFF}]*|-----END [^\r\n]*-----[ \t]*)` + beginMark)
+	endLine   = regexp.MustCompile(`(?m)^[ \t\x{FEFF}]*-----END `)
+)
+
+// blocks reads the PEM blocks of a file one by one. pem.Decode skips those it cannot decode as if they were text; here they
+// are errors, without anything of their content: it can be a key.
+type blocks struct {
+	file string
+	data []byte
+	// at is where the rest of the data starts, and n the number of blocks before it.
+	at, n int
+}
+
+// next returns the next block, nil after the last one. Text between the blocks is skipped.
+func (b *blocks) next() (*pem.Block, error) {
+	text, begin := b.data[b.at:], nextBegin(b.data[b.at:])
+	if begin >= 0 {
+		text = text[:begin]
+	}
+	if endLine.Match(text) {
+		return nil, fmt.Errorf("PEM block %d in %s cannot be decoded: it has no good BEGIN line", b.n+1, b.file)
+	}
+	if begin < 0 {
+		return nil, nil
+	}
+	b.n++
+	begin += b.at
+	if begin > 0 && b.data[begin-1] != '\n' {
+		return nil, fmt.Errorf("PEM block %d in %s cannot be decoded: its BEGIN line must start on a new line, with nothing before it", b.n, b.file)
+	}
+	// Only up to the next BEGIN line, or a broken block would be skipped for the one after it.
+	end := len(b.data)
+	if next := nextBegin(b.data[begin+len(beginMark):]); next >= 0 {
+		end = begin + len(beginMark) + next
+	}
+	block, rest := pem.Decode(b.data[begin:end])
+	if block == nil {
+		return nil, fmt.Errorf("PEM block %d in %s cannot be decoded: it is damaged or not complete, or has text after its END line", b.n, b.file)
+	}
+	b.at = end - len(rest)
+	return block, nil
+}
+
+// nextBegin is where the next BEGIN line starts, -1 without one.
+func nextBegin(data []byte) int {
+	found := beginLine.FindIndex(data)
+	if found == nil {
+		return -1
+	}
+	return found[1] - len(beginMark)
+}
+
 func parseCertificates(file string, data []byte) ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
+	in := blocks{file: file, data: data}
 	for {
-		var block *pem.Block
-		if block, data = pem.Decode(data); block == nil {
+		block, err := in.next()
+		if err != nil {
+			return nil, err
+		}
+		if block == nil {
 			break
 		}
 		if block.Type != "CERTIFICATE" {
@@ -83,9 +145,13 @@ func parseCertificates(file string, data []byte) ([]*x509.Certificate, error) {
 
 // parseKey keeps the errors of the parsers to itself: no part of a key may reach a condition.
 func parseKey(data []byte) (crypto.Signer, error) {
+	in := blocks{file: "tls.key", data: data}
 	for {
-		var block *pem.Block
-		if block, data = pem.Decode(data); block == nil {
+		block, err := in.next()
+		if err != nil {
+			return nil, err
+		}
+		if block == nil {
 			return nil, errors.New("tls.key has no PEM private key")
 		}
 		if !strings.HasSuffix(block.Type, "PRIVATE KEY") {
