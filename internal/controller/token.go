@@ -296,6 +296,12 @@ func restartTokenArgs(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) []s
 	return resources.TemplateSettings(&live.Spec.Template.Spec).TokenArgs
 }
 
+// tokenArgsLost reports whether the members run a token of ha.extraArgs that is neither in the spec nor in the pod template any
+// more. A template rendered now would have no token at all, and its members would use the derived one.
+func tokenArgsLost(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) bool {
+	return runsTokenArgs(c) && len(restartTokenArgs(c, live)) == 0
+}
+
 // runsTokenArgs reports whether the token that the status records is one of ha.extraArgs.
 func runsTokenArgs(c *v1alpha1.ArcadeDBCluster) bool {
 	return c.Status.ClusterToken != nil && c.Status.ClusterToken.Source == v1alpha1.TokenExtraArgs

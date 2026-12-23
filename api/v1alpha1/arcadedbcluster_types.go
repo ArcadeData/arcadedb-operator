@@ -349,6 +349,11 @@ type FullRestartState struct {
 	// complete the restart; until then any change of the spec, with the annotation, starts another one.
 	// +optional
 	Failed bool `json:"failed,omitempty"`
+
+	// keptTokenArgs is true when the restart keeps the token arguments of ha.extraArgs that the pod template has, because the
+	// spec has none any more. It is about the time before the revision is recorded.
+	// +optional
+	KeptTokenArgs bool `json:"keptTokenArgs,omitempty"`
 }
 
 // UpgradePolicy configures rolling upgrades.

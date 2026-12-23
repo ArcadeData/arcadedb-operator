@@ -822,7 +822,7 @@ var _ = Describe("Cluster token", func() {
 		}
 		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
 		Expect(e.deletes()).To(BeEmpty())
-		for _, t := range []string{"Upgrading", "Degraded"} {
+		for _, t := range []string{v1alpha1.ConditionUpgrading, v1alpha1.ConditionDegraded} {
 			cond := e.condition(t)
 			Expect(cond.Reason).To(Equal("FullRestartFailed"), t)
 			Expect(cond.Message).To(And(ContainSubstring("ha.extraArgs"), ContainSubstring(allowFullRestart),
@@ -863,7 +863,7 @@ var _ = Describe("Cluster token", func() {
 			e.tick()
 		}
 		expectProgressing("TokenSecretMissing", userName())
-		for _, t := range []string{"Upgrading", "Degraded"} {
+		for _, t := range []string{v1alpha1.ConditionUpgrading, v1alpha1.ConditionDegraded} {
 			cond := e.condition(t)
 			Expect(cond.Reason).To(Equal("FullRestartFailed"), t)
 			Expect(cond.Message).To(And(ContainSubstring("Progressing"), ContainSubstring("TokenSecretMissing"),
@@ -1002,7 +1002,7 @@ var _ = Describe("Cluster token", func() {
 		}
 		Expect(e.get().Status.FullRestart).NotTo(BeNil(), "not complete")
 		Expect(e.deletes()).To(HaveLen(3), "nobody stopped")
-		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartTemplateChanged"))
+		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartTokenMissing"))
 	})
 
 	It("starts another restart to the derived token when the argument is removed after such a failure", func() {
@@ -1021,5 +1021,122 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.deletes()).To(HaveLen(3))
 		expectPodsMount("", nil)
 		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceDerived))
+	})
+
+	It("goes on when the StatefulSet controller is late with a restart that kept the token of the pod template", func() {
+		e.running(3, func(c *v1alpha1.ArcadeDBCluster) {
+			e.withHTTPSOnly(c)
+			withArg(argA)(c)
+		})
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+			e.withTLS(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.reconcile()
+		e.reconcile()
+		Expect(e.get().Status.FullRestart).NotTo(BeNil())
+		e.now = e.now.Add(11 * time.Minute)
+		e.reconcile()
+		f := e.get().Status.FullRestart
+		Expect(f.Failed).To(BeTrue())
+		Expect(f.Revision).To(BeEmpty())
+		Expect(f.KeptTokenArgs).To(BeTrue())
+
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		expectPodsMount("", []string{argA})
+	})
+
+	// startUnwritten starts a restart from the generated token to argB, whose template is not written: the operator stopped, or
+	// the write was refused. It returns the template that is still there.
+	startUnwritten := func() corev1.PodTemplateSpec {
+		GinkgoHelper()
+		running(withGenerated)
+		before := *e.sts().Spec.Template.DeepCopy()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ClusterToken = nil
+			withArg(argB)(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		for e.get().Status.FullRestart == nil {
+			e.reconcile()
+		}
+		setTemplate(before)
+		return *e.sts().Spec.Template.DeepCopy()
+	}
+
+	It("does not replace the template by one without a token when the argument of a restart left the spec before it was written", func() {
+		before := startUnwritten()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGenerated(c)
+		})
+		for range 4 {
+			e.tick()
+			Expect(e.sts().Spec.Template).To(Equal(before))
+		}
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartTokenMissing"))
+		Expect(e.condition("Degraded").Message).To(And(ContainSubstring("ha.extraArgs"), ContainSubstring("step timeout"),
+			Not(ContainSubstring("was changed"))))
+
+		By("after the step timeout another restart uses the token of the spec")
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.condition("Degraded").Message).To(ContainSubstring(allowFullRestart))
+		e.annotate(allowFullRestart)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceGenerated))
+		expectPodsMount(tokenMount(before.Spec), []string{tokenPathArg})
+	})
+
+	It("goes on when the argument that left the spec before the template was written is put back", func() {
+		startUnwritten()
+		e.edit(withArg(""))
+		for range 2 {
+			e.tick()
+		}
+		e.edit(withArg(argB))
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		expectPodsMount("", []string{argB})
+	})
+
+	It("starts no restart without a token for a new image while the token of the spec cannot be used", func() {
+		failUnobserved()
+		bare := *e.sts().Spec.Template.DeepCopy()
+		bare.Spec.Containers[0].Command = slices.DeleteFunc(bare.Spec.Containers[0].Command, func(a string) bool { return a == argB })
+		setTemplate(bare)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+			c.Spec.Image = otherImage
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		for range 4 {
+			e.tick()
+		}
+		Expect(templateImage(e.sts())).To(Equal(testImage))
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartTokenMissing"))
+		for _, t := range []string{v1alpha1.ConditionUpgrading, v1alpha1.ConditionDegraded} {
+			Expect(e.condition(t).Message).To(And(ContainSubstring("ha.extraArgs"), ContainSubstring("Progressing")), t)
+		}
+
+		By("the Secret made: one restart for the token and the image")
+		setUserToken(userTokenA)
+		e.annotate(allowFullRestart)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceSecret))
+		Expect(templateImage(e.sts())).To(Equal(otherImage))
+		expectPodsMount(e.get().Status.ClusterToken.SecretName, []string{tokenPathArg})
 	})
 })

@@ -57,7 +57,8 @@ type securityOutcome struct {
 	expiry time.Time
 	// stored is the status as it was written, nil when it was not.
 	stored *v1alpha1.ArcadeDBClusterStatus
-	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision, or failed.
+	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision, or
+	// failed, or its token is lost, see tokenArgsLost.
 	keepTemplate bool
 	// writeTemplate writes the pod template of a full restart that just started, also behind a closed gate, which then lets
 	// only the settings through.
@@ -114,7 +115,12 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	case f.Revision != "" || f.Failed:
 		// Every member starts on the revision of the restart, also one that restarts by itself.
 		out.keepTemplate = true
+	case tokenArgsLost(c, live):
+		// Better the template of before than one without a token.
+		out.keepTemplate = true
 	default:
+		// Recorded, as a template that was changed after the restart failed looks the same.
+		f.KeptTokenArgs = runsTokenArgs(c) && len(statusTokenArgs(c)) == 0
 		// The live template may not have the token arguments of the restart yet, if the operator stopped after its start.
 		out.settings.TokenArgs = restartTokenArgs(c, live)
 		out.writeTemplate = true

@@ -352,6 +352,11 @@ the token arguments of the pod template, and the token changes later, by a resta
 instead, make the token arguments in `ha.extraArgs` and in the pod template both those it was started with. If you have set
 `ha.clusterToken` meanwhile, remove it first.
 
+If the token arguments that the members run on are neither in `ha.extraArgs` nor in the pod template any more, `Degraded` has the
+reason `FullRestartTokenMissing`: a full restart would start the members on the derived token. The pod template stays as it is
+and no member is stopped, until you put the arguments back into `ha.extraArgs`, or the spec asks for a token that can be used. The
+message says how to go on; after a failure that takes the annotation too.
+
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
 pods: the image and every other change follow with the upgrade. If somebody else changed the template so that the operator
@@ -957,7 +962,7 @@ Conditions:
 | `QuorumLost` | The opposite of `Available` (detection only: the operator does not recover a lost quorum). | same as `Available` |
 | `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
 | `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
-| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
+| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
 
