@@ -488,9 +488,20 @@ func (r *ArcadeDBClusterReconciler) templateMoves(ctx context.Context, c *v1alph
 	would := s.live.DeepCopy()
 	would.Spec.Template = resources.StatefulSet(c, s.inUse).Spec.Template
 	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
-		return false, fmt.Errorf("compare the pod template: %w", apiErrorSummary(err))
+		return false, fmt.Errorf("compare the pod template: %w", statefulSetError(c, err, s.live, would))
 	}
 	return !apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
+}
+
+// statefulSetError is the error of a write of the StatefulSet as it may be logged. The API server can quote the container
+// arguments, so it is a summary when the spec has extraArgs, or when one of the StatefulSets still has a token of them.
+func statefulSetError(c *v1alpha1.ArcadeDBCluster, err error, written ...*appsv1.StatefulSet) error {
+	if len(c.Spec.HA.ExtraArgs) > 0 || slices.ContainsFunc(written, func(sts *appsv1.StatefulSet) bool {
+		return len(resources.TemplateSettings(&sts.Spec.Template.Spec).TokenArgs) > 0
+	}) {
+		return apiErrorSummary(err)
+	}
+	return err
 }
 
 // apiErrorSummary keeps the reason and the code of an error of the API server, and the types of its causes, such as that of

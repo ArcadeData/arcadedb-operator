@@ -655,7 +655,7 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 }
 
 // applyStatefulSet writes from the read that the settings were decided on: a change of the StatefulSet since is a conflict.
-// The errors of the API server are summaries, see apiErrorSummary: the template has the arguments of extraArgs.
+// The errors of the API server do not show the arguments of extraArgs, see statefulSetError.
 func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, desired *appsv1.StatefulSet, keepImage string) (
 	*appsv1.StatefulSet, error,
 ) {
@@ -669,7 +669,7 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 			return nil, err
 		}
 		if err := r.Create(ctx, sts); err != nil {
-			return nil, apiErrorSummary(err)
+			return nil, statefulSetError(c, err, sts)
 		}
 		actionsTotal.WithLabelValues("create_statefulset").Inc()
 		r.event(c, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created StatefulSet %s with %d replicas", sts.Name, *sts.Spec.Replicas))
@@ -689,7 +689,7 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 		return sts, nil
 	}
 	if err := r.Update(ctx, sts); err != nil {
-		return nil, apiErrorSummary(err)
+		return nil, statefulSetError(c, err, live, sts)
 	}
 	return sts, nil
 }

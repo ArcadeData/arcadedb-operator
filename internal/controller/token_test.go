@@ -30,6 +30,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -409,11 +410,12 @@ var _ = Describe("Cluster token", func() {
 			"the type of a cause and nothing else")
 	})
 
+	const applying = "apply StatefulSet"
 	DescribeTable("keeps a token of extraArgs that the API server quotes out of the error of a write of the StatefulSet, and its kind in",
-		func(update bool) {
-			if update {
+		func(doing string, change func(c *v1alpha1.ArcadeDBCluster)) {
+			if change != nil {
 				running(withArg(argA))
-				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+				e.edit(change)
 			} else {
 				e.create(3, withArg(argA))
 			}
@@ -432,10 +434,17 @@ var _ = Describe("Cluster token", func() {
 					return cl.Create(ctx, obj, opts...)
 				},
 				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					if err := refused(obj); err != nil {
+					// It comes before every patch.
+					if err := refused(obj); err != nil && doing == applying {
 						return err
 					}
 					return cl.Update(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if err := refused(obj); err != nil {
+						return err
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
 				},
 			})
 
@@ -449,8 +458,11 @@ var _ = Describe("Cluster token", func() {
 			raw, jsonErr := json.Marshal(refusalOf(err))
 			Expect(jsonErr).NotTo(HaveOccurred())
 			Expect(err.Error() + string(raw)).NotTo(ContainSubstring(argTokenA))
-			Expect(err.Error()).To(And(ContainSubstring("apply StatefulSet"), ContainSubstring("Invalid (422)"), Not(ContainSubstring("dry run"))))
+			Expect(err.Error()).To(And(ContainSubstring(doing), ContainSubstring("Invalid (422)"), Not(ContainSubstring("dry run"))))
 			expectHidden(argTokenA)
+			if doing != applying {
+				return
+			}
 
 			By("a conflict is tried again")
 			refusal = apierrors.NewConflict(statefulSets, e.name, errors.New(argA))
@@ -465,9 +477,34 @@ var _ = Describe("Cluster token", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res).To(BeZero())
 		},
-		Entry("the first one", false),
-		Entry("an update", true),
+		Entry("the first one", applying, nil),
+		Entry("an update", applying, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage }),
+		Entry("a scale-up", "replicas to 5", func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 }),
 	)
+
+	It("says why the API server refuses the StatefulSet when there is no argument of the user to hide", func() {
+		e.create(3, func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Resources = corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
+				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			}
+		})
+		_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("must be less than or equal to memory limit"))
+	})
+
+	It("hides the arguments that a pod template still has after they left the spec", func() {
+		c := &v1alpha1.ArcadeDBCluster{}
+		c.Name = e.name
+		quoting := apierrors.NewConflict(statefulSets, e.name, errors.New(argA))
+		clean := resources.StatefulSet(c, resources.Settings{})
+		old := resources.StatefulSet(c, resources.Settings{TokenArgs: []string{argA}})
+		Expect(statefulSetError(c, quoting, clean)).To(BeIdenticalTo(error(quoting)))
+		Expect(statefulSetError(c, quoting, clean, old).Error()).NotTo(ContainSubstring(argTokenA))
+		c.Spec.HA.ExtraArgs = []string{"-Dother=1"}
+		Expect(statefulSetError(c, quoting, clean).Error()).NotTo(ContainSubstring(argTokenA))
+	})
 
 	// withTLSGone runs a cluster with TLS whose source Secret is then deleted, and returns the copy in use.
 	withTLSGone := func(members int32) string {
