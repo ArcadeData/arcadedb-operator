@@ -349,12 +349,6 @@ type FullRestartState struct {
 	// complete the restart; until then any change of the spec, with the annotation, starts another one.
 	// +optional
 	Failed bool `json:"failed,omitempty"`
-
-	// keptGeneration is set while the restart keeps the token arguments of ha.extraArgs that the pod template has, because the
-	// spec has none any more, and until the revision is recorded. It is the generation of the StatefulSet that the operator
-	// wrote with them: after a failure the restart goes on by itself only with that one.
-	// +optional
-	KeptGeneration int64 `json:"keptGeneration,omitempty"`
 }
 
 // UpgradePolicy configures rolling upgrades.

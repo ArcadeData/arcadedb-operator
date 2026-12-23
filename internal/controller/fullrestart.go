@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -27,6 +28,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
@@ -334,7 +336,7 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		return false, nil
 	case f.Revision == "":
 		// Under way again if it had failed: the write that says so excludes a run, and only a later reconcile stops anybody.
-		f.Failed, f.KeptGeneration = false, 0
+		f.Failed = false
 		f.Revision, f.Step, f.StartedAt = target, v1alpha1.FullRestartStopping, r.metaNow()
 		r.reportRestart(c, f, "stopping every member to start it on revision "+target)
 		return false, nil
@@ -480,14 +482,36 @@ func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 
-// recordKeptGeneration records the StatefulSet whose template this reconcile rendered with token arguments that the full restart
-// keeps, see KeptGeneration.
-func recordKeptGeneration(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) {
+// annotationKeptToken is on the StatefulSet while a full restart keeps the token arguments that its template has, because the spec
+// has none any more. The value is the generation that the operator wrote them, or anything after them, with: it goes with that
+// write, so none can be lost without the other, and a template that somebody else changed since has another generation.
+const annotationKeptToken = "arcadedb.com/kept-token-generation"
+
+// markKeptToken sets annotationKeptToken for the update of live to sts, and removes it once the restart does not need it.
+func (r *ArcadeDBClusterReconciler) markKeptToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, sts *appsv1.StatefulSet, forRestart bool) error {
 	f := c.Status.FullRestart
-	f.KeptGeneration = 0
-	if runsTokenArgs(c) && len(statusTokenArgs(c)) == 0 {
-		f.KeptGeneration = sts.Generation
+	keeps := f != nil && f.Revision == "" && runsTokenArgs(c) &&
+		(forRestart && len(statusTokenArgs(c)) == 0 || !forRestart && keptToken(live))
+	if !keeps {
+		delete(sts.Annotations, annotationKeptToken)
+		return nil
 	}
+	// Only the API server knows whether the update makes a new generation: the defaults it fills in are no change. The real update
+	// is made from the same resourceVersion, so it gets the generation of the dry run or a conflict.
+	would := sts.DeepCopy()
+	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
+		return fmt.Errorf("find the next generation: %w", statefulSetError(c, err, live, sts))
+	}
+	if sts.Annotations == nil {
+		sts.Annotations = map[string]string{}
+	}
+	sts.Annotations[annotationKeptToken] = strconv.FormatInt(would.Generation, 10)
+	return nil
+}
+
+// keptToken reports whether the template is the one that a full restart wrote with the token arguments it keeps.
+func keptToken(sts *appsv1.StatefulSet) bool {
+	return sts.Annotations[annotationKeptToken] == strconv.FormatInt(sts.Generation, 10)
 }
 
 // restartSettings returns the settings that the template of a full restart has to have, and those that it has.
@@ -497,7 +521,7 @@ func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want
 		want.TLSSecret = ""
 	}
 	want.TokenArgs = statusTokenArgs(c)
-	if f := c.Status.FullRestart; f != nil && f.Revision == "" && (!f.Failed || f.KeptGeneration == sts.Generation) {
+	if f := c.Status.FullRestart; f != nil && f.Revision == "" && (!f.Failed || keptToken(sts)) {
 		// As reconcileSecurity renders it, or rendered it before the restart failed. Nobody has stopped yet, so every member starts
 		// on this template.
 		want.TokenArgs = restartTokenArgs(c, sts)

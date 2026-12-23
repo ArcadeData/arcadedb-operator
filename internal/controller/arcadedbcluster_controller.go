@@ -349,9 +349,6 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		// The step timeout is for the StatefulSet controller, not for an operator that was down before this write.
 		c.Status.FullRestart.StartedAt = r.metaNow()
 	}
-	if err == nil && sec.writeTemplate {
-		recordKeptGeneration(c, sts)
-	}
 	return sts, gate, sec, stored, err
 }
 
@@ -666,10 +663,7 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 				"the spec, and only the image waits for the backup before the upgrade")
 		}
 	}
-	if sec.keepSpec {
-		desired.Spec = live.Spec
-	}
-	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage)
+	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage, sec.writeTemplate)
 	if err != nil {
 		return nil, fmt.Errorf("apply StatefulSet: %w", err)
 	}
@@ -680,8 +674,9 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 }
 
 // applyStatefulSet writes from the read that the settings were decided on: a change of the StatefulSet since is a conflict.
-// The errors of the API server do not show the arguments of extraArgs, see statefulSetError.
-func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, desired *appsv1.StatefulSet, keepImage string) (
+// The errors of the API server do not show the arguments of extraArgs, see statefulSetError. forRestart is whether the template
+// is written for a full restart.
+func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, desired *appsv1.StatefulSet, keepImage string, forRestart bool) (
 	*appsv1.StatefulSet, error,
 ) {
 	if live == nil {
@@ -708,6 +703,9 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 	sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
 	sts.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
 	if err := controllerutil.SetControllerReference(c, sts, r.Scheme); err != nil {
+		return nil, err
+	}
+	if err := r.markKeptToken(ctx, c, live, sts, forRestart); err != nil {
 		return nil, err
 	}
 	if apiequality.Semantic.DeepEqual(live, sts) {

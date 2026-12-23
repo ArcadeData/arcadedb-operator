@@ -1074,18 +1074,22 @@ var _ = Describe("Cluster token", func() {
 
 	It("goes on when the StatefulSet controller is late with a restart that kept the token of the pod template", func() {
 		failKept()
-		By("an edit that is not about the template, and an operator that stops after its first write")
-		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = "Delete" })
-		e.stopAfterWrite = true
-		e.reconcile()
-		e.stopAfterWrite = false
+		By("edits that are not about the template, and an operator that stops after its first write")
+		for _, policy := range []string{"Delete", "Retain"} {
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = policy })
+			e.stopAfterWrite = true
+			e.reconcile()
+			e.stopAfterWrite = false
+			e.reconcile()
+			Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+			Expect(string(e.sts().Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)).To(Equal(policy), "at once: the cluster may be deleted next")
+		}
 		e.kube()
 		e.settle()
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(e.deletes()).To(HaveLen(3))
 		expectPodsMount("", []string{argA})
-		Expect(e.sts().Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted).To(Equal(appsv1.DeletePersistentVolumeClaimRetentionPolicyType),
-			"it follows the restart")
+		Expect(e.sts().Annotations).NotTo(HaveKey("arcadedb.com/kept-token-generation"))
 	})
 
 	It("does not go on with a token argument that somebody put into the template after such a restart failed", func() {
