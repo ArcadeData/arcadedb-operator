@@ -306,19 +306,29 @@ cannot work together:
 A full restart needs the annotation `arcadedb.com/allow-full-restart: "true"` (a one-member cluster needs none: every change is
 one restart). Until it is set, `TLSReady` (for the token, `Progressing`) has the reason `RestartRequired` and says what will
 be unavailable. The operator removes the annotation once the restart has started, and removes one that is set while no
-change waits for it. Do not keep it in Git. The restart waits for a running backup, restore, upgrade or scale-down
-(`Upgrading` has the reason `FullRestartWaitingForRun`), and holds back new ones (a waiting backup or restore says
-`WaitingForFullRestart`). Its progress is in `status.fullRestart`, so a
+change waits for it. Do not keep it in Git. The restart waits for a running backup or restore (`Upgrading` has the reason
+`FullRestartWaitingForRun`) and holds back new ones (a waiting backup or restore says `WaitingForFullRestart`). It also waits
+for an upgrade, with its backup, and for a scale-down: `TLSReady` says so. For the token of a cluster without TLS the reason is
+`FullRestartWaiting`, on `Progressing` or, during a scale-down, on `Upgrading`. Its progress is in `status.fullRestart`, so a
 restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
 
 It starts only from an `Available` cluster, with two exceptions: the certificate in use has expired, or the last full restart
-failed. A restart has failed when the members are not back within `upgradePolicy.stepTimeout`. The cluster is then `Degraded`
+failed. A restart has failed when the members are not back within `upgradePolicy.stepTimeout`, or when the StatefulSet
+controller has not observed the new pod template by then, and no member was stopped yet. The cluster is then `Degraded`
 (`FullRestartFailed`) and `status.fullRestart` stays open with the settings used before. **Any further change of the pod
 template**, with the annotation, starts another full restart; setting the spec back, with the annotation, restores the earlier
 settings. A one-member cluster whose restart failed needs no annotation. If somebody changes the pod template during a
 restart (for example `kubectl rollout undo`), the change is adopted only when it carries the settings of the restart.
 Otherwise nothing is stopped, `Degraded` has the reason `FullRestartTemplateChanged`, and after the step timeout the restart
-has failed.
+has failed. Set the annotation only then: one that is set earlier is removed.
+
+After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
+neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
+pods: the image and every other change follow with the upgrade. If somebody else changed the template so that the operator
+does not recognise it, only the image waits, and a Warning Event `PodTemplateReplaced` says so. The scale-down follows the
+restart. After a failed restart, another one still waits for the backup (`Upgrading` has the reason `FullRestartWaiting`). If
+the backup cannot run on the broken cluster, set the image back, or set `upgradePolicy.preUpgradeBackup` to `false` to go on
+without a backup.
 
 So adding `tls` to a running cluster turns HTTPS on by a roll, and replication TLS waits for the annotation; with the
 annotation set together, one full restart does both. Removing `tls` while the replication is encrypted waits for it too, and
@@ -915,8 +925,8 @@ Conditions:
 |---|---|---|
 | `Available` | A leader is known and a majority is Ready. `Unknown` when no member could be observed. | `LeaderElected`, `NoLeader`, `MajorityUnreachable`, `NoMembers`, `CannotObserve` |
 | `QuorumLost` | The opposite of `Available` (detection only: the operator does not recover a lost quorum). | same as `Available` |
-| `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
-| `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun` |
+| `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
+| `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
 | `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |

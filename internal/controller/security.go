@@ -57,8 +57,13 @@ type securityOutcome struct {
 	expiry time.Time
 	// stored is the status as it was written, nil when it was not.
 	stored *v1alpha1.ArcadeDBClusterStatus
-	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision.
+	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision, or failed.
 	keepTemplate bool
+	// writeTemplate writes the pod template of a full restart that just started, also behind a closed gate, which then lets
+	// only the settings through.
+	writeTemplate bool
+	// settingsOnly keeps everything of the live pod template but the settings.
+	settingsOnly bool
 	// dropAllowance removes the annotation that allows a full restart, once the status is stored: nothing waits for it.
 	dropAllowance bool
 	// restart is what a full restart that has not started waits for, nil when nothing.
@@ -106,12 +111,13 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	out, err := r.decideSecurity(ctx, c, live, gate)
 	switch f := c.Status.FullRestart; {
 	case f == nil || live == nil:
-	case f.Revision != "":
+	case f.Revision != "" || f.Failed:
 		// Every member starts on the revision of the restart, also one that restarts by itself.
 		out.keepTemplate = true
-	case !f.Failed:
+	default:
 		// The live template may not have the token arguments of the restart yet, if the operator stopped after its start.
 		out.settings.TokenArgs = statusTokenArgs(c)
+		out.writeTemplate = true
 	}
 	return out, err
 }
@@ -163,7 +169,7 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 	waits := ""
 	switch step.Mode {
 	case security.FullRestart:
-		started, err := r.fullRestart(ctx, c, s, gate, step, in.Expired || in.Failed)
+		started, err := r.fullRestart(ctx, c, s, gate, step, in)
 		if isCopyError(err) {
 			r.setTLSReady(c, reasonCertificateInvalid, err.Error())
 			break
@@ -393,7 +399,7 @@ func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.A
 		return "the full restart", true, nil
 	case c.Status.ScaleDown != nil, c.Status.Upgrade == nil && scaleDownAccepted(c, s.replicas()):
 		// Also one that is not recorded yet. During an upgrade it would itself wait for the upgrade.
-		return "the scale-down", true, nil
+		return waitsForScaleDown, true, nil
 	case c.Status.ActiveRun != nil:
 		// The URLs of the members must not change under a Job.
 		return describeRun(c.Status.ActiveRun), true, nil

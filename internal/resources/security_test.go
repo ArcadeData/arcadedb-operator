@@ -397,3 +397,42 @@ func TestNamesFitTheLongestClusterName(t *testing.T) {
 		}
 	}
 }
+
+// Whatever the settings before and after, the result is the template that is rendered with the new ones.
+func TestWithSettingsChangesOnlyTheSettings(t *testing.T) {
+	const copyA, copyB = "tls-a", "tls-b"
+	const argA, argB = "-Darcadedb.ha.clusterToken=a", "-Darcadedb.ha.clusterToken=b"
+	all := map[string]Settings{
+		"plain":          plainSettings(),
+		"HTTPS":          {TLSSecret: copyA, HTTPS: true},
+		"replication":    {TLSSecret: copyA, Replication: true},
+		"both":           {TLSSecret: copyA, HTTPS: true, Replication: true},
+		"another copy":   {TLSSecret: copyB, HTTPS: true, Replication: true},
+		"token":          {TokenSecret: "token-a"},
+		"everything":     {TLSSecret: copyB, HTTPS: true, Replication: true, TokenSecret: "token-b"},
+		"token argument": {TokenArgs: []string{argA}},
+		"another one":    {TokenArgs: []string{argB}, TLSSecret: copyA, HTTPS: true},
+	}
+	for from, before := range all {
+		for to, after := range all {
+			t.Run(from+" to "+to, func(t *testing.T) {
+				g := NewWithT(t)
+				c := plainCluster()
+				c.Spec.HA.ExtraArgs = []string{"-Dfirst=1", "-Dlast=2"}
+				live := StatefulSet(c, before).Spec.Template
+				unchanged := *live.DeepCopy()
+				got, ok := WithSettings(live, after)
+				g.Expect(ok).To(BeTrue())
+				g.Expect(got).To(Equal(StatefulSet(c, after).Spec.Template))
+				g.Expect(live).To(Equal(unchanged), "the input stays")
+			})
+		}
+	}
+	t.Run("a template of somebody else", func(t *testing.T) {
+		live := StatefulSet(plainCluster(), plainSettings()).Spec.Template
+		live.Spec.Containers[0].Command = []string{"sleep"}
+		if _, ok := WithSettings(live, plainSettings()); ok {
+			t.Error("accepted")
+		}
+	})
+}

@@ -54,6 +54,13 @@ const (
 	tokenVolume    = "cluster-token"
 )
 
+const (
+	keyStoreEnv   = "arcadedb.ssl.keyStorePassword"
+	trustStoreEnv = "arcadedb.ssl.trustStorePassword"
+	// clusterNameArg is the last argument before those of the settings, see serverArgs.
+	clusterNameArg = "-Darcadedb.ha.clusterName="
+)
+
 // Settings are the TLS and token settings a pod template is rendered with. They are not always those of the spec: a
 // change waits for its turn while everything else follows the spec.
 type Settings struct {
@@ -115,6 +122,32 @@ func TokenArgs(extraArgs []string) []string {
 // isTokenArg follows the validation rule of spec.ha.clusterToken.
 func isTokenArg(arg string) bool { return strings.HasPrefix(arg, "-Darcadedb.ha.clusterToken") }
 
+// WithSettings returns a pod template that StatefulSet rendered with its settings replaced, and everything else as it is.
+// ok is false for a template that does not look like one of those.
+func WithSettings(live corev1.PodTemplateSpec, s Settings) (template corev1.PodTemplateSpec, ok bool) {
+	template = *live.DeepCopy()
+	pod := &template.Spec
+	if len(pod.Containers) == 0 || pod.Containers[0].Name != ContainerName {
+		return live, false
+	}
+	container, before := &pod.Containers[0], TemplateSettings(pod).args()
+	// The arguments of the settings are between those of every cluster, which end with the cluster name, and extraArgs.
+	at := slices.IndexFunc(container.Command, func(arg string) bool { return strings.HasPrefix(arg, clusterNameArg) }) + 1
+	if at == 0 || len(container.Command) < at+len(before) || !slices.Equal(container.Command[at:at+len(before)], before) {
+		return live, false
+	}
+	container.Command = slices.Concat(container.Command[:at], s.args(), s.extraArgs(container.Command[at+len(before):]))
+	container.Ports = slices.DeleteFunc(container.Ports, func(p corev1.ContainerPort) bool { return p.Name == httpsPortName })
+	container.Env = slices.DeleteFunc(container.Env, func(e corev1.EnvVar) bool { return e.Name == keyStoreEnv || e.Name == trustStoreEnv })
+	container.VolumeMounts = slices.DeleteFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool { return ofSettings(m.Name) })
+	pod.Volumes = slices.DeleteFunc(pod.Volumes, func(v corev1.Volume) bool { return ofSettings(v.Name) })
+	s.addTo(pod)
+	return template, true
+}
+
+// ofSettings reports whether a volume is one that the settings add.
+func ofSettings(volume string) bool { return volume == tlsVolume || volume == tokenVolume }
+
 // args are the server arguments the settings add.
 func (s Settings) args() []string {
 	var args []string
@@ -162,7 +195,7 @@ func (s Settings) addTo(pod *corev1.PodSpec) {
 	if s.HTTPS {
 		container.Ports = append(container.Ports, corev1.ContainerPort{Name: httpsPortName, ContainerPort: HTTPSPort, Protocol: corev1.ProtocolTCP})
 		// The server has no file setting for these. It reads a variable that is named like the setting.
-		container.Env = append(container.Env, s.storePassword("arcadedb.ssl.keyStorePassword"), s.storePassword("arcadedb.ssl.trustStorePassword"))
+		container.Env = append(container.Env, s.storePassword(keyStoreEnv), s.storePassword(trustStoreEnv))
 	}
 	if s.UsesTLS() {
 		mountSecret(pod, tlsVolume, s.TLSSecret, tlsDir)

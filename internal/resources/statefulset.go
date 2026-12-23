@@ -89,7 +89,8 @@ func serverArgs(c *v1alpha1.ArcadeDBCluster, s Settings) []string {
 		"-Darcadedb.ha.serverList=" + serverList(c),
 		fmt.Sprintf("-Darcadedb.ha.raftPort=%d", RaftPort),
 		"-Darcadedb.ha.raftStorageDirectory=" + dataDir + "/raft",
-		"-Darcadedb.ha.clusterName=" + clusterName,
+		// The last one: WithSettings finds the arguments of the settings behind it.
+		clusterNameArg + clusterName,
 	}
 	return slices.Concat(base, s.args(), s.extraArgs(c.Spec.HA.ExtraArgs))
 }

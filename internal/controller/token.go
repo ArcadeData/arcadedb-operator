@@ -55,6 +55,7 @@ const (
 // tokenReasons are the Progressing reasons of the token. The scale leaves them alone, and the token clears them.
 var tokenReasons = map[string]bool{
 	reasonTokenSecretMissing: true, reasonTokenInvalid: true, reasonTokenSecretConflict: true, reasonRestartRequired: true,
+	reasonFullRestartWaits: true,
 }
 
 // freshToken reports whether the cluster has never been given a token: no initial peers either. One with initial peers and
@@ -330,7 +331,7 @@ func (r *ArcadeDBClusterReconciler) reportToken(c *v1alpha1.ArcadeDBCluster, not
 	switch {
 	case prog != nil && scaleReasons[prog.Reason]:
 	case note != nil:
-		if prog == nil || prog.Reason != note.reason {
+		if note.reason != reasonFullRestartWaits && (prog == nil || prog.Reason != note.reason) {
 			r.event(c, corev1.EventTypeWarning, note.reason, bounded(note.msg, maxEventMessage))
 		}
 		setProgressing(c, metav1.ConditionFalse, note.reason, bounded(note.msg, maxConditionMessage))

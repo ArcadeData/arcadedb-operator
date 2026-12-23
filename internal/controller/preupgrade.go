@@ -324,12 +324,13 @@ func (r *ArcadeDBClusterReconciler) awaitStart(ctx context.Context, c *v1alpha1.
 // clusterAtWork reports whether the time the backup has waited does not count, because the cluster is busy:
 //   - A run holds the claim. Another one ends by its timeout. When it is the backup itself, it has started, and only the
 //     record of that is missing.
+//   - A full restart is under way, which holds every run back.
 //   - A scale-down is in progress. It has no timeout: a stuck one shows in its own condition, and the backup waits with it.
 //   - A pod restarts for another change. This counts as long as no step of that restart timed out, also with pauseOnFailure
 //     false, where a stuck one goes on looking for something to do and never pauses.
 func (r *ArcadeDBClusterReconciler) clusterAtWork(c *v1alpha1.ArcadeDBCluster) bool {
 	u := c.Status.Upgrade
-	return c.Status.ActiveRun != nil || c.Status.ScaleDown != nil ||
+	return c.Status.ActiveRun != nil || c.Status.ScaleDown != nil || restartRuns(c) ||
 		(u != nil && u.CurrentPod != "" && len(u.TimedOut) == 0 && !paused(c) && !r.stepTimedOut(c, u))
 }
 

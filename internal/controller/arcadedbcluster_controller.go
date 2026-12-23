@@ -208,10 +208,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if n := sec.restart; n != nil && c.Status.Upgrade == nil {
-		// A full restart that waits is the next change of the pods. A recorded upgrade keeps its own condition.
-		setUpgrading(c, metav1.ConditionFalse, n.reason, n.msg)
-	}
+	reportWaitingRestart(c, sec.restart)
 	r.reportToken(c, sec.token)
 	if sec.hold {
 		reportHeldImage(c)
@@ -297,6 +294,11 @@ func (r *ArcadeDBClusterReconciler) nextLook(c *v1alpha1.ArcadeDBCluster, proble
 // since it was read.
 func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (conflict bool, err error) {
 	stamp(c)
+	up, before := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading), meta.FindStatusCondition(orig.Conditions, v1alpha1.ConditionUpgrading)
+	if up != nil && before != nil && up.Status == before.Status {
+		// Changed and changed back within this reconcile is no transition.
+		up.LastTransitionTime = before.LastTransitionTime
+	}
 	if apiStatusEqual(orig, &c.Status) {
 		return false, nil
 	}
@@ -336,10 +338,17 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		return nil, gate, sec, stored, err
 	}
 	keep := gate.image
-	if sec.keepTemplate {
+	switch {
+	case sec.keepTemplate:
 		keep = templateImage(live)
+	case sec.writeTemplate && gate.closed():
+		keep, sec.settingsOnly = "", true
 	}
 	sts, err = r.applyOwned(ctx, c, live, sec, keep)
+	if err == nil && sec.writeTemplate && sts.Generation != live.Generation {
+		// The step timeout is for the StatefulSet controller, not for an operator that was down before this write.
+		c.Status.FullRestart.StartedAt = r.metaNow()
+	}
 	return sts, gate, sec, stored, err
 }
 
@@ -643,6 +652,16 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 	desired := resources.StatefulSet(c, sec.settings)
 	if sec.hold {
 		setTemplateImage(desired, templateImage(live))
+	}
+	if sec.settingsOnly {
+		if template, ok := resources.WithSettings(live.Spec.Template, sec.settings); ok {
+			desired.Spec.Template = template
+		} else {
+			// Somebody else changed it so much that only the image can be kept. The restart must not get stuck on that.
+			setTemplateImage(desired, templateImage(live))
+			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: the full restart replaces it with that of "+
+				"the spec, and only the image waits for the backup before the upgrade")
+		}
 	}
 	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage)
 	if err != nil {
