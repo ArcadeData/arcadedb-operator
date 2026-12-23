@@ -149,9 +149,10 @@ func notedBlocked(s *securityState, step security.Step) security.Step {
 }
 
 // reportWaitingRestart says that a full restart waits, as the next change of the pods. A recorded upgrade keeps its own
-// condition, and so does a recorded restart that waits for a run: that condition holds back the runs behind it.
+// condition, and so does a restart that is under way, or recorded and waiting for a run: that condition holds back the runs
+// behind it.
 func reportWaitingRestart(c *v1alpha1.ArcadeDBCluster, n *restartNote) {
-	if n == nil || c.Status.Upgrade != nil || c.Status.FullRestart != nil && restartWaitsForRun(c) {
+	if n == nil || c.Status.Upgrade != nil || restartRuns(c) || c.Status.FullRestart != nil && restartWaitsForRun(c) {
 		return
 	}
 	setUpgrading(c, metav1.ConditionFalse, n.reason, n.msg)

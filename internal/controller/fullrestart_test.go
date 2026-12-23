@@ -676,6 +676,20 @@ var _ = Describe("Full restart", func() {
 		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartFailed"))
 		Expect(e.get().Annotations).To(HaveKey(allowFullRestart))
 
+		By("a condition that stays False keeps its time")
+		c := e.get()
+		since := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+		for i := range c.Status.Conditions {
+			if c.Status.Conditions[i].Type == v1alpha1.ConditionUpgrading {
+				c.Status.Conditions[i].LastTransitionTime = since
+			}
+		}
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		e.tick()
+		e.tick()
+		Expect(e.condition("Upgrading").Status).To(Equal(metav1.ConditionFalse))
+		Expect(e.condition("Upgrading").LastTransitionTime.Unix()).To(Equal(since.Unix()))
+
 		By("the image set back")
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = testImage })
 		setDown(false, 3)
@@ -805,6 +819,32 @@ var _ = Describe("Full restart", func() {
 		endRun()
 		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: "next", UID: "next"})
 		Expect(reason).To(Equal("WaitingForFullRestart"))
+
+		By("under way again, which the change does not hide")
+		e.while(func() bool { return e.get().Status.FullRestart.Failed }, e.tick)
+		up = e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("FullRestart"), up.Message)
+		Expect(up.Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("does not count the time that the operator was down before it wrote the template", func() {
+		e.running(3, e.withHTTPSOnly)
+		e.edit(withReplicationAllowed)
+		e.stopAfterWrite = true
+		e.while(func() bool { return e.get().Status.FullRestart == nil }, e.reconcile)
+		_, replication := servesTLS(e.sts().Spec.Template.Spec)
+		Expect(replication).To(BeFalse(), "stopped before the write of the template")
+
+		e.stopAfterWrite = false
+		e.now = e.now.Add(11 * time.Minute)
+		e.reconcile()
+		_, replication = servesTLS(e.sts().Spec.Template.Spec)
+		Expect(replication).To(BeTrue())
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		e.kube()
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsServe(true, true)
 	})
 
 	It("completes with the one member that is left of two", func() {

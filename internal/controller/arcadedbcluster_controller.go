@@ -294,6 +294,11 @@ func (r *ArcadeDBClusterReconciler) nextLook(c *v1alpha1.ArcadeDBCluster, proble
 // since it was read.
 func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (conflict bool, err error) {
 	stamp(c)
+	up, before := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading), meta.FindStatusCondition(orig.Conditions, v1alpha1.ConditionUpgrading)
+	if up != nil && before != nil && up.Status == before.Status {
+		// Changed and changed back within this reconcile is no transition.
+		up.LastTransitionTime = before.LastTransitionTime
+	}
 	if apiStatusEqual(orig, &c.Status) {
 		return false, nil
 	}
@@ -340,6 +345,10 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		keep, sec.settingsOnly = "", true
 	}
 	sts, err = r.applyOwned(ctx, c, live, sec, keep)
+	if err == nil && sec.writeTemplate && sts.Generation != live.Generation {
+		// The step timeout is for the StatefulSet controller, not for an operator that was down before this write.
+		c.Status.FullRestart.StartedAt = r.metaNow()
+	}
 	return sts, gate, sec, stored, err
 }
 
