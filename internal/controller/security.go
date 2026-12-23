@@ -59,9 +59,11 @@ type securityOutcome struct {
 	stored *v1alpha1.ArcadeDBClusterStatus
 	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision, or failed.
 	keepTemplate bool
-	// writeTemplate writes the pod template of a full restart that just started, also behind a closed gate, which then keeps
-	// only the image.
+	// writeTemplate writes the pod template of a full restart that just started, also behind a closed gate, which then lets
+	// only the settings through.
 	writeTemplate bool
+	// settingsOnly keeps everything of the live pod template but the settings.
+	settingsOnly bool
 	// dropAllowance removes the annotation that allows a full restart, once the status is stored: nothing waits for it.
 	dropAllowance bool
 	// restart is what a full restart that has not started waits for, nil when nothing.
@@ -397,7 +399,7 @@ func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.A
 		return "the full restart", true, nil
 	case c.Status.ScaleDown != nil, c.Status.Upgrade == nil && scaleDownAccepted(c, s.replicas()):
 		// Also one that is not recorded yet. During an upgrade it would itself wait for the upgrade.
-		return "the scale-down", true, nil
+		return waitsForScaleDown, true, nil
 	case c.Status.ActiveRun != nil:
 		// The URLs of the members must not change under a Job.
 		return describeRun(c.Status.ActiveRun), true, nil

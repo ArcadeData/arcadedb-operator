@@ -38,6 +38,8 @@ const (
 	// kindTemplate is a full restart for a change of the spec after a failed one, such as another image.
 	kindTemplate = "Template"
 
+	waitsForScaleDown = "the scale-down"
+
 	reasonFullRestart                = "FullRestart"
 	reasonFullRestartFailed          = "FullRestartFailed"
 	reasonFullRestartTemplateChanged = "FullRestartTemplateChanged"
@@ -201,8 +203,13 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 			note.msg += ", which waits itself: " + gate.msg + ". To go on without it, set the image back, or upgradePolicy.preUpgradeBackup to false"
 		}
 		s.note = note
-	case !withTLS && s.tokenNote == nil:
-		// Upgrading says what the image or the scale-down waits for, and there is no TLSReady.
+	case withTLS:
+		// TLSReady says it.
+	case waits == waitsForScaleDown:
+		// Progressing is about the scale-down.
+		s.note = note
+	case s.tokenNote == nil:
+		// Upgrading is about the image or the roll.
 		s.tokenNote = note
 	}
 	if withTLS {
@@ -216,15 +223,15 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 //
 // After an expiry neither the backup before an upgrade nor a scale-down gets anywhere, as nobody can reach the members: the
 // restart goes ahead of both, on the image that the pods have, and they follow. After a failure the backup may still run, and
-// to go past it is up to the user. A cluster that only a full restart repairs does not wait for a roll or an image either.
+// to go past it is up to the user. A scale-down stands still while a full restart is recorded, also a failed one, and follows
+// the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
 func restartWaits(c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, in security.Input) (reason, waits string) {
 	switch {
 	case gate.closed() && !in.Expired:
 		return reasonAsExpected, waitsForImage
-	case in.Expired:
-	case c.Status.ScaleDown != nil, c.Status.FullRestart == nil && c.Status.Upgrade == nil && scaleDownAccepted(c, s.replicas()):
-		// After a failed restart no scale-down starts before the members are back: it follows the next restart.
-		return reasonAsExpected, "the scale-down"
+	case in.Expired || c.Status.FullRestart != nil:
+	case c.Status.ScaleDown != nil, c.Status.Upgrade == nil && scaleDownAccepted(c, s.replicas()):
+		return reasonAsExpected, waitsForScaleDown
 	}
 	switch {
 	case c.Status.ActiveRun != nil:
@@ -289,9 +296,9 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		return false, nil
 	case f.Failed && f.Step == v1alpha1.FullRestartStopping && c.Status.ActiveRun != nil:
 		// Runs may start after a failure. This one has not stopped anybody yet, and must not do so under a run.
-		msg := "the full restart for " + changeName(f.Kind) + " goes on after " + describeRun(c.Status.ActiveRun)
+		msg := "the full restart for " + changeName(f.Kind) + " did not stop the members in time, and goes on after " + describeRun(c.Status.ActiveRun)
 		setUpgrading(c, metav1.ConditionTrue, reasonFullRestartWaitsForRun, msg)
-		setScaleDegraded(c, reasonFullRestartFailed, r.restartFailure(c, f))
+		setScaleDegraded(c, reasonFullRestartFailed, msg)
 		return false, nil
 	case f.Revision == "":
 		// Under way again if it had failed: the write that says so excludes a run, and only a later reconcile stops anybody.
@@ -313,7 +320,11 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 			msg += fmt.Sprintf("The full restart fails after the step timeout of %s. To start another one, which writes the template again, "+
 				"set the annotation %s once it has failed: one that is set earlier is removed", stepTimeout(c), annotation)
 		}
-		r.reportRestart(c, f, msg)
+		reason := reasonFullRestart
+		if f.Failed {
+			reason = reasonFullRestartFailed
+		}
+		setUpgrading(c, metav1.ConditionTrue, reason, "full restart for "+changeName(f.Kind)+": "+msg)
 		setScaleDegraded(c, reasonFullRestartTemplateChanged, msg)
 		return false, nil
 	}
@@ -416,18 +427,18 @@ func (r *ArcadeDBClusterReconciler) reportRestart(c *v1alpha1.ArcadeDBCluster, f
 		setUpgrading(c, metav1.ConditionTrue, reasonFullRestart, "full restart for "+changeName(f.Kind)+": "+msg)
 		return
 	}
-	failed := r.restartFailure(c, f)
+	failed := restartFailure(c, f)
 	setUpgrading(c, metav1.ConditionTrue, reasonFullRestartFailed, failed)
 	setScaleDegraded(c, reasonFullRestartFailed, failed)
 }
 
-// restartFailure says why the restart has failed and how it goes on.
-func (r *ArcadeDBClusterReconciler) restartFailure(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState) string {
+// restartFailure says why the restart has failed and how it goes on. A template that somebody else changed has its own message.
+func restartFailure(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState) string {
 	what := fmt.Sprintf("the members did not start on revision %s within the step timeout of %s; members that come back "+
 		"later complete the full restart", f.Revision, stepTimeout(c))
 	if f.Step == v1alpha1.FullRestartStopping {
-		what = fmt.Sprintf("no member was stopped within the step timeout of %s: the StatefulSet controller has not observed the pod "+
-			"template of the restart; the full restart goes on once it has", stepTimeout(c))
+		what = fmt.Sprintf("the members were not stopped within the step timeout of %s: the StatefulSet controller has not observed "+
+			"the pod template of the restart; the full restart goes on once it has", stepTimeout(c))
 	}
 	return what + fmt.Sprintf(". Any change of the spec, with the annotation %s: \"true\" (not needed with one member), "+
 		"starts another one, also when the cluster is not Available", security.AnnotationAllowFullRestart)

@@ -340,7 +340,7 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	case sec.keepTemplate:
 		keep = templateImage(live)
 	case sec.writeTemplate && gate.closed():
-		keep, sec.hold = "", true
+		keep, sec.settingsOnly = "", true
 	}
 	sts, err = r.applyOwned(ctx, c, live, sec, keep)
 	return sts, gate, sec, stored, err
@@ -646,6 +646,14 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 	desired := resources.StatefulSet(c, sec.settings)
 	if sec.hold {
 		setTemplateImage(desired, templateImage(live))
+	}
+	if sec.settingsOnly {
+		if template, ok := resources.WithSettings(live.Spec.Template, sec.settings); ok {
+			desired.Spec.Template = template
+		} else {
+			// Somebody else changed it so much that only the image can be kept. The restart must not get stuck on that.
+			setTemplateImage(desired, templateImage(live))
+		}
 	}
 	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage)
 	if err != nil {

@@ -302,8 +302,8 @@ one restart). Until it is set, `TLSReady` (for the token, `Progressing`) has the
 be unavailable. The operator removes the annotation once the restart has started, and removes one that is set while no
 change waits for it. Do not keep it in Git. The restart waits for a running backup or restore (`Upgrading` has the reason
 `FullRestartWaitingForRun`) and holds back new ones (a waiting backup or restore says `WaitingForFullRestart`). It also waits
-for an upgrade, with its backup, and for a scale-down: `TLSReady` says so or, for the token of a cluster without TLS,
-`Progressing` with the reason `FullRestartWaiting`. Its progress is in `status.fullRestart`, so a
+for an upgrade, with its backup, and for a scale-down: `TLSReady` says so. For the token of a cluster without TLS the reason is
+`FullRestartWaiting`, on `Progressing` or, during a scale-down, on `Upgrading`. Its progress is in `status.fullRestart`, so a
 restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
 
 It starts only from an `Available` cluster, with two exceptions: the certificate in use has expired, or the last full restart
@@ -317,9 +317,9 @@ Otherwise nothing is stopped, `Degraded` has the reason `FullRestartTemplateChan
 has failed. Set the annotation only then: one that is set earlier is removed.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
-neither gets anywhere while the members cannot be reached. The members keep their image, and the upgrade with its backup and
-the scale-down follow. After a failed restart, another one still waits for both (`Upgrading` has the reason
-`FullRestartWaiting`). If the backup cannot run on the broken cluster, set the image back, or set
+neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
+pods: the image and every other change follow with the upgrade. The scale-down follows the restart. After a failed restart,
+another one still waits for the backup (`Upgrading` has the reason `FullRestartWaiting`). If the backup cannot run on the broken cluster, set the image back, or set
 `upgradePolicy.preUpgradeBackup` to `false` to go on without a backup.
 
 So adding `tls` to a running cluster turns HTTPS on by a roll, and replication TLS waits for the annotation; with the

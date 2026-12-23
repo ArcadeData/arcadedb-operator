@@ -507,7 +507,10 @@ var _ = Describe("Full restart", func() {
 	DescribeTable("replaces an expired certificate ahead of an upgrade whose backup cannot run, on the image of before", func(stops bool) {
 		e.running(3, e.withTLS)
 		expire()
-		e.edit(withGate)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withGate(c)
+			c.Spec.HA.ExtraArgs = []string{"-Donly.for=the-new-image"}
+		})
 		e.settle()
 		Expect(e.get().Status.PreUpgrade).NotTo(BeNil())
 		Expect(e.deletes()).To(BeEmpty())
@@ -527,6 +530,7 @@ var _ = Describe("Full restart", func() {
 		for name, p := range e.pods() {
 			Expect(mounted(p.Spec)).To(Equal(c.Status.TLS.SecretName), name)
 			Expect(p.Spec.Containers[0].Image).To(Equal(testImage), name)
+			Expect(p.Spec.Containers[0].Command).NotTo(ContainElement("-Donly.for=the-new-image"), "it waits with the image")
 		}
 		Expect(c.Status.PreUpgrade).NotTo(BeNil(), "the upgrade still waits for its backup")
 	},
@@ -550,6 +554,87 @@ var _ = Describe("Full restart", func() {
 		Expect(e.get().Status.ScaleDown).To(BeNil())
 		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
 		e.expectAvailable()
+	})
+
+	It("takes another restart after one that went ahead of a scale-down failed", func() {
+		e.running(3, e.withTLS)
+		expire()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+		e.settle()
+		Expect(e.get().Status.ScaleDown).NotTo(BeNil())
+		e.annotate(allowFullRestart)
+		setDown(true, 3)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		reachable()
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Image = otherImage
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse(), e.condition("Upgrading").Message)
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.ScaleDown).To(BeNil())
+		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+		e.expectAvailable()
+	})
+
+	It("does not count the time of a full restart towards the start of the backup before an upgrade", func() {
+		e.running(3, e.withTLS)
+		expire()
+		e.edit(withGate)
+		e.settle()
+		e.now = e.now.Add(4 * time.Minute)
+		e.annotate(allowFullRestart)
+		setDown(true, 3)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		e.now = e.now.Add(7 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		Expect(e.get().Status.PreUpgrade.Phase).To(Equal(v1alpha1.PreUpgradeBackup), "not paused")
+	})
+
+	It("says without TLS that a change of the token waits for a scale-down", func() {
+		e.running(3)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Replicas = 2
+			c.Spec.HA.ExtraArgs = []string{"-Darcadedb.ha.clusterToken=" + strings.Repeat("t", 40)}
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.tick()
+		Expect(e.get().Status.ScaleDown).NotTo(BeNil())
+		Expect(e.condition("Upgrading").Reason).To(Equal("FullRestartWaiting"))
+		Expect(e.condition("Upgrading").Message).To(ContainSubstring("the scale-down"))
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.condition("Upgrading").Reason).To(Equal("AsExpected"))
+		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+	})
+
+	It("gives the cause when the template is changed before anybody was stopped", func() {
+		e.running(3, e.withHTTPSOnly)
+		before := *e.sts().Spec.Template.DeepCopy()
+		e.edit(withReplicationAllowed)
+		e.while(func() bool { f := e.get().Status.FullRestart; return f == nil || f.Revision == "" }, e.tick)
+		Expect(e.deletes()).To(BeEmpty())
+		Eventually(func() error {
+			sts := e.sts()
+			sts.Spec.Template = before
+			return k8sClient.Update(ctx, sts)
+		}).Should(Succeed())
+		e.kube()
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		up := e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("FullRestartFailed"))
+		Expect(up.Message).To(ContainSubstring("the pod template was changed"))
+		Expect(up.Message).NotTo(ContainSubstring("not observed"))
 	})
 
 	It("completes without the member that a scale-down was removing", func() {
@@ -630,7 +715,7 @@ var _ = Describe("Full restart", func() {
 		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
 		deg := e.condition("Degraded")
 		Expect(deg.Reason).To(Equal("FullRestartFailed"))
-		Expect(deg.Message).To(And(ContainSubstring("StatefulSet controller"), ContainSubstring("no member was stopped")))
+		Expect(deg.Message).To(And(ContainSubstring("StatefulSet controller"), ContainSubstring("has not observed")))
 		Expect(e.deletes()).To(BeEmpty())
 
 		By("a run that started meanwhile ends first")
