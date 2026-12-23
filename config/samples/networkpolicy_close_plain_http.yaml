@@ -1,10 +1,12 @@
 # Port 2480 stays open on every member, also with spec.tls: the server has no setting to close it yet. This policy lets
 # only the members, the operator and the Jobs of backups and restores reach it, and lets the namespace and the operator
 # reach HTTPS (2490). Replace demo with the name of the cluster. The operator needs 2490 for members that serve HTTPS and
-# 2480 for those that do not yet: adjust the namespace and the pod labels of the operator to your install (the ones below
-# are those of the chart installed as arcadedb-operator in the namespace arcadedb-operator).
+# 2480 for those that do not yet: adjust the namespace and the pod labels of the operator to your install. The ones below
+# are those of the chart installed in the namespace arcadedb-operator. For another one, put the namespace the operator is
+# installed in (that of the Helm release) into both namespaceSelectors. In namespace mode that is often, but not always, the
+# namespace of the cluster.
 #
-# Clients that must keep using plain HTTP have to be added to the second rule. A backup or restore Job that was created
+# Clients that must keep using plain HTTP have to be added to the last rule. A backup or restore Job that was created
 # before a member got HTTPS keeps using port 2480 for it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -36,7 +38,8 @@ spec:
               app.kubernetes.io/instance: demo
       ports:
         - {port: 2434, protocol: TCP}
-    # Plain HTTP: members forward requests to the leader on it; the operator and the Jobs use it for a member without HTTPS.
+    # Plain HTTP, for members without HTTPS: they forward requests to the leader on it, and the operator and the Jobs use it.
+    # A member with HTTPS forwards over HTTPS only (2490, the first rule).
     - from:
         - podSelector:
             matchLabels:
