@@ -97,9 +97,10 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 128Mi
+              memory: 512Mi
             limits:
-              memory: 1Gi
+              # The archives of TestLeaderChangeDuringABackup, 160 MB each, got it OOMKilled at 1Gi.
+              memory: 2Gi
           volumeMounts:
             - name: config
               mountPath: /etc/seaweedfs
