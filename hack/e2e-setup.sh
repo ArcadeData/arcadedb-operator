@@ -21,7 +21,8 @@
 # Re-running it reuses the cluster and rolls the operator onto the rebuilt image.
 #
 # Environment: KIND, KIND_CLUSTER, E2E_KUBECONFIG, E2E_IMG, E2E_START_IMAGE, E2E_UPGRADE_IMAGE,
-# E2E_BACKUP_IMAGE, E2E_BACKUP_UPGRADE_IMAGE, CERT_MANAGER_VERSION.
+# E2E_BACKUP_IMAGE, E2E_BACKUP_UPGRADE_IMAGE, CERT_MANAGER_VERSION with CERT_MANAGER_SHA256, the SHA-256 of the
+# cert-manager.yaml of that release.
 set -eu
 
 KIND=${KIND:-kind}
@@ -33,6 +34,7 @@ E2E_UPGRADE_IMAGE=${E2E_UPGRADE_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT}
 E2E_BACKUP_IMAGE=${E2E_BACKUP_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT}
 E2E_BACKUP_UPGRADE_IMAGE=${E2E_BACKUP_UPGRADE_IMAGE:-arcadedata/arcadedb:27.1.1-SNAPSHOT-e2e}
 CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.22.0}
+CERT_MANAGER_SHA256=${CERT_MANAGER_SHA256:-31988d40b809e2a07393c3fbcb954601bc262fb50e2c6bfb394f8acf57a348fd}
 
 cd "$(dirname "$0")/.."
 mkdir -p "$(dirname "$E2E_KUBECONFIG")"
@@ -65,6 +67,37 @@ load() {
   rm -f "$archive"
 }
 
+# sha256 FILE prints the digest of a file: Linux has sha256sum, and macOS always has shasum.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum <"$1"
+  else
+    shasum -a 256 <"$1"
+  fi | cut -d ' ' -f 1
+}
+
+# The rollout of the webhook does not mean that the API server trusts it: the cainjector sets its CA later. So wait
+# until the API server accepts an Issuer. Not in the namespace cert-manager, which the webhook does not validate.
+wait_cert_manager_webhook() {
+  deadline=$(($(date +%s) + 120))
+  until error=$(kubectl create --dry-run=server --request-timeout=10s -f - 2>&1 <<EOF
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: webhook-check
+  namespace: default
+spec:
+  selfSigned: {}
+EOF
+  ); do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "The cert-manager webhook does not work after 2 minutes: $error" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+
 make docker-build IMG="$E2E_IMG"
 load "$E2E_IMG"
 s3_image=$(sed -n 's/^ *image: *//p' test/e2e/s3.yaml)
@@ -84,11 +117,21 @@ load "$E2E_BACKUP_UPGRADE_IMAGE"
 kubectl apply -f test/e2e/s3.yaml
 
 # cert-manager for the TLS tests, from its release manifest. 1.22 supports Kubernetes 1.34 to 1.37, the node of kind 0.33.
-kubectl apply --server-side --force-conflicts -f \
+cert_manager=$(mktemp)
+trap 'rm -f "$cert_manager"' EXIT
+curl -fsSL --retry 3 -o "$cert_manager" \
   "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+sum=$(sha256 "$cert_manager")
+if [ "$sum" != "$CERT_MANAGER_SHA256" ]; then
+  echo "cert-manager.yaml $CERT_MANAGER_VERSION has the SHA-256 '$sum', not '$CERT_MANAGER_SHA256'." \
+    "Another CERT_MANAGER_VERSION needs its own CERT_MANAGER_SHA256." >&2
+  exit 1
+fi
+kubectl apply --server-side --force-conflicts -f "$cert_manager"
 for deployment in cert-manager cert-manager-cainjector cert-manager-webhook; do
   kubectl -n cert-manager rollout status "deployment/$deployment" --timeout 5m
 done
+wait_cert_manager_webhook
 
 repo=${E2E_IMG%:*}
 tag=${E2E_IMG##*:}
