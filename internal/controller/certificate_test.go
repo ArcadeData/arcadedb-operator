@@ -951,6 +951,7 @@ var _ = Describe("Certificates of a cluster", func() {
 			e.expectTLSReady("AsExpected", "in use")
 			Expect(e.deletes()).To(ConsistOf("X-0", "X-1", "X-2"))
 			Expect(e.get().Status.TLS.Replication).To(BeTrue())
+			Expect(e.get().Status.TLS.Source).To(Equal(*e.get().Spec.TLS))
 		})
 
 		It("goes on after a stop between any two writes", func() {
@@ -1432,6 +1433,32 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.get().Status.TLS.SecretName).To(Equal(copyName(e, next)))
 			https, replication := servesTLS(e.sts().Spec.Template.Spec)
 			Expect([]bool{https, replication}).To(Equal([]bool{true, true}))
+		})
+
+		It("remembers the source of the certificate in use when a full restart keeps it without the source of the spec", func() {
+			e.running(3, e.withTLS)
+			used := e.get().Status.TLS.SecretName
+			e.setSecret(e.name+"-token", map[string][]byte{tokenKey: []byte(userTokenA)})
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.TLS.SecretName = e.name + "-missing"
+				c.Spec.HA.ClusterToken = &v1alpha1.ClusterTokenSpec{SecretName: e.name + "-token"}
+				c.Annotations = map[string]string{allowFullRestart: annotationOn}
+			})
+			e.settle()
+			Expect(e.deletes()).To(HaveLen(3), "the full restart for the token")
+			Expect(e.get().Status.FullRestart).To(BeNil())
+			e.expectTLSReady("SecretMissing", e.name+"-missing")
+			Expect(e.get().Status.TLS.SecretName).To(Equal(used))
+			Expect(e.get().Status.TLS.Source.SecretName).To(Equal(e.sourceName()))
+
+			By("tls goes while the replication is encrypted: the renewal reads the source the certificate came from")
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.TLS = nil })
+			next := e.issue(e.ca, 3)
+			e.setSource(next)
+			e.settle()
+			e.expectTLSReady("RestartRequired", allowFullRestart)
+			Expect(e.condition("TLSReady").Message).NotTo(ContainSubstring("cannot be renewed"))
+			Expect(e.get().Status.TLS.SecretName).To(Equal(copyName(e, next)))
 		})
 
 		It("remembers the last source, and turns HTTPS off without one", func() {

@@ -539,7 +539,8 @@ func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alp
 	old := st.SecretName
 	if settings.TLSSecret != "" {
 		to = s.known[settings.TLSSecret]
-		if to == nil && settings.TLSSecret == old {
+		kept := to == nil && settings.TLSSecret == old
+		if kept {
 			// The copy in use passed the checks when it was recorded. A full restart keeps it while the source is not good.
 			to = s.copies[old]
 		}
@@ -550,7 +551,8 @@ func (r *ArcadeDBClusterReconciler) recordSettings(ctx context.Context, c *v1alp
 			return nil, err
 		}
 		st.SecretName, st.NotAfter = settings.TLSSecret, notAfter(to)
-		if c.Spec.TLS != nil {
+		if c.Spec.TLS != nil && !kept {
+			// A copy that is kept did not come from the source of the spec: it can only be renewed from its own.
 			st.Source = *c.Spec.TLS.DeepCopy()
 		}
 	}
