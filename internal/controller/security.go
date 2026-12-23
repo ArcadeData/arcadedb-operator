@@ -60,6 +60,9 @@ type securityOutcome struct {
 	// keepTemplate keeps the whole pod template of the live StatefulSet: a full restart has recorded its revision, or
 	// failed, or its token is lost, see tokenArgsLost.
 	keepTemplate bool
+	// keepSpec keeps the rest of the live StatefulSet too, whose generation tells a failed full restart that it is its own, see
+	// KeptGeneration. A new generation could not be recorded safely: the write of the status that follows can fail.
+	keepSpec bool
 	// writeTemplate writes the pod template of a full restart that just started, also behind a closed gate, which then lets
 	// only the settings through.
 	writeTemplate bool
@@ -115,6 +118,7 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	case f.Revision != "" || f.Failed:
 		// Every member starts on the revision of the restart, also one that restarts by itself.
 		out.keepTemplate = true
+		out.keepSpec = f.KeptGeneration != 0
 	case tokenArgsLost(c, live):
 		// Better the template of before than one without a token.
 		out.keepTemplate = true

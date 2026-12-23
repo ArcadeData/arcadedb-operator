@@ -1074,12 +1074,18 @@ var _ = Describe("Cluster token", func() {
 
 	It("goes on when the StatefulSet controller is late with a restart that kept the token of the pod template", func() {
 		failKept()
-		// A write of the operator that is not about the template.
+		By("an edit that is not about the template, and an operator that stops after its first write")
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = "Delete" })
+		e.stopAfterWrite = true
+		e.reconcile()
+		e.stopAfterWrite = false
+		e.kube()
 		e.settle()
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(e.deletes()).To(HaveLen(3))
 		expectPodsMount("", []string{argA})
+		Expect(e.sts().Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted).To(Equal(appsv1.DeletePersistentVolumeClaimRetentionPolicyType),
+			"it follows the restart")
 	})
 
 	It("does not go on with a token argument that somebody put into the template after such a restart failed", func() {
@@ -1219,6 +1225,23 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(e.deletes()).To(HaveLen(3))
 		expectPodsMount("", []string{argB})
+	})
+
+	It("does not blame the backup before an upgrade for a restart that waits for a token", func() {
+		failUnobserved()
+		setTokenArg("")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+			withGate(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		for range 4 {
+			e.tick()
+		}
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.condition("Upgrading").Message).To(And(ContainSubstring("waits for a token"), ContainSubstring("ha.extraArgs"),
+			Not(ContainSubstring("preUpgradeBackup"))))
 	})
 
 	It("starts no restart without a token for a new image while the token of the spec cannot be used", func() {

@@ -352,11 +352,12 @@ the token arguments of the pod template, and the token changes later, by a resta
 instead, make the token arguments in `ha.extraArgs` and in the pod template both those it was started with. If you have set
 `ha.clusterToken` meanwhile, remove it first.
 
-If the token arguments that the members run on are neither in `ha.extraArgs` nor in the pod template any more, `Degraded` has the
-reason `FullRestartTokenMissing`: a full restart would start the members on the derived token. The pod template stays as it is
-and no member is stopped, until you put the arguments back or the spec asks for a token that can be used. The message says how: if
-members were stopped already, the arguments have to go back into the pod template too, and after a failure another restart
-takes the annotation.
+While a full restart is recorded, `Degraded` has the reason `FullRestartTokenMissing` when the token arguments that the members run
+on are neither in `ha.extraArgs` nor in the pod template any more: the restart would start the members on the derived token.
+The pod template stays as it is and no member is stopped, until you put the arguments back or the spec asks for a token that
+can be used. The message says how: if members were stopped already, the arguments have to go back into the pod template too,
+and after a failure another restart takes the annotation. A full restart that has not started yet waits as well, and `TLSReady`
+says so. A rolling upgrade does not wait: do not take the token arguments out of the pod template by hand.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the

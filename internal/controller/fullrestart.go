@@ -480,19 +480,12 @@ func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 
-// recordKeptGeneration records the StatefulSet that has the token arguments a full restart keeps, see KeptGeneration. written is
-// whether this reconcile rendered its template. A later write of the operator, which leaves the template alone, moves the
-// generation along; one of somebody else does not.
-func recordKeptGeneration(c *v1alpha1.ArcadeDBCluster, live, sts *appsv1.StatefulSet, written bool) {
+// recordKeptGeneration records the StatefulSet whose template this reconcile rendered with token arguments that the full restart
+// keeps, see KeptGeneration.
+func recordKeptGeneration(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) {
 	f := c.Status.FullRestart
-	switch {
-	case f == nil || f.Revision != "":
-	case written:
-		f.KeptGeneration = 0
-		if runsTokenArgs(c) && len(statusTokenArgs(c)) == 0 {
-			f.KeptGeneration = sts.Generation
-		}
-	case f.KeptGeneration == live.Generation:
+	f.KeptGeneration = 0
+	if runsTokenArgs(c) && len(statusTokenArgs(c)) == 0 {
 		f.KeptGeneration = sts.Generation
 	}
 }

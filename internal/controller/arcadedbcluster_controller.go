@@ -349,8 +349,8 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		// The step timeout is for the StatefulSet controller, not for an operator that was down before this write.
 		c.Status.FullRestart.StartedAt = r.metaNow()
 	}
-	if err == nil && live != nil {
-		recordKeptGeneration(c, live, sts, sec.writeTemplate)
+	if err == nil && sec.writeTemplate {
+		recordKeptGeneration(c, sts)
 	}
 	return sts, gate, sec, stored, err
 }
@@ -665,6 +665,9 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: the full restart replaces it with that of "+
 				"the spec, and only the image waits for the backup before the upgrade")
 		}
+	}
+	if sec.keepSpec {
+		desired.Spec = live.Spec
 	}
 	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage)
 	if err != nil {
