@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -1305,12 +1306,14 @@ var _ = Describe("Certificates of a cluster", func() {
 			e.running(3, e.withTLS)
 			template := e.sts().Spec.Template
 			good, next := e.secret(e.sourceName()).Data, e.issue(e.ca, 3)
+			glued := slices.Concat(bytes.TrimSpace(tlstest.NewCA(GinkgoTB(), "b").PEM()), e.ca.PEM())
 			for _, bad := range []struct {
 				data    map[string][]byte
 				message string
 			}{
 				{map[string][]byte{certKey: next[certKey], privateKey: good[privateKey], caKey: good[caKey]}, "does not match"},
 				{map[string][]byte{certKey: []byte("x"), privateKey: good[privateKey], caKey: good[caKey]}, certKey},
+				{map[string][]byte{certKey: next[certKey], privateKey: next[privateKey], caKey: glued}, "PEM block 2 in ca.crt"},
 				{e.issue(e.ca, 2), e.pod(2)},
 				{e.issue(e.ca, 3, func(o *tlstest.Options) { o.NotAfter = e.now.Add(-time.Minute) }), "expired"},
 				{nil, ""},

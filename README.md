@@ -247,6 +247,10 @@ now (a certificate that is not valid yet is refused, and used once it is, withou
 restarts a pod: `TLSReady` is `False` (`CertificateInvalid`), the members keep running on the material they have, and the
 operator recovers by itself when the source is good. Replacing `tls.crt` and `tls.key` in two edits is therefore safe.
 
+A PEM block that cannot be decoded is refused too, and `TLSReady` names the file and the block, as in `PEM block 2 in ca.crt`.
+The usual cause is two files joined without a newline between them (`cat a.crt b.crt` when `a.crt` does not end with one).
+Text around the blocks, such as comments or the `subject=` lines of openssl, is fine.
+
 The operator reads the source on every reconcile, at least once a minute, and writes an immutable copy of its own,
 `<name>-tls-<hash>`, which the pods mount (the PEM files and both PKCS12 stores with a random password). A copy that no pod
 uses any more is deleted.
