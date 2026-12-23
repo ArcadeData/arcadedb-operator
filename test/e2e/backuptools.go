@@ -146,7 +146,9 @@ func s3Client(pf *portForward, id, secret string) *s3.Client {
 	})
 }
 
-// openStore connects to the store and creates the bucket if it is not there.
+// openStore connects to the store, creates the bucket if it is not there, and aborts the uploads that an earlier test
+// or run left in it. A test calls it before it starts a backup, and the tests do not run in parallel, so none is
+// in use.
 func openStore(t *testing.T) *store {
 	t.Helper()
 	pf := startPortForwardTo(t, s3Namespace, "svc/seaweedfs", s3Port)
@@ -165,7 +167,37 @@ func openStore(t *testing.T) *store {
 	if err != nil {
 		t.Fatalf("create bucket %s: %v", s3Bucket, err)
 	}
+	s.abortUploads()
 	return s
+}
+
+// abortUploads aborts every multipart upload in the test bucket.
+func (s *store) abortUploads() {
+	s.t.Helper()
+	for _, u := range s.uploads("") {
+		_, err := s.s3.AbortMultipartUpload(context.Background(),
+			&s3.AbortMultipartUploadInput{Bucket: aws.String(s3Bucket), Key: u.Key, UploadId: u.UploadId})
+		if apiErr, ok := errors.AsType[smithy.APIError](err); err != nil && (!ok || apiErr.ErrorCode() != "NoSuchUpload") {
+			s.t.Fatalf("abort the multipart upload of %s: %v", aws.ToString(u.Key), err)
+		}
+		s.t.Logf("aborted the multipart upload of %s, left by an earlier test", aws.ToString(u.Key))
+	}
+}
+
+// uploads lists the multipart uploads under prefix that are neither completed nor aborted.
+func (s *store) uploads(prefix string) []types.MultipartUpload {
+	s.t.Helper()
+	var uploads []types.MultipartUpload
+	pages := s3.NewListMultipartUploadsPaginator(s.s3,
+		&s3.ListMultipartUploadsInput{Bucket: aws.String(s3Bucket), Prefix: &prefix})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(context.Background())
+		if err != nil {
+			s.t.Fatalf("list the multipart uploads: %v", err)
+		}
+		uploads = append(uploads, page.Uploads...)
+	}
+	return uploads
 }
 
 // keys lists the objects under prefix.
@@ -220,12 +252,7 @@ func (s *store) remove(key string) {
 // noUnfinishedUploads checks that every multipart upload under prefix was completed or aborted.
 func (s *store) noUnfinishedUploads(prefix string) {
 	s.t.Helper()
-	out, err := s.s3.ListMultipartUploads(context.Background(),
-		&s3.ListMultipartUploadsInput{Bucket: aws.String(s3Bucket), Prefix: &prefix})
-	if err != nil {
-		s.t.Fatalf("list the multipart uploads: %v", err)
-	}
-	for _, u := range out.Uploads {
+	for _, u := range s.uploads(prefix) {
 		s.t.Errorf("the multipart upload of %s was neither completed nor aborted", aws.ToString(u.Key))
 	}
 }
