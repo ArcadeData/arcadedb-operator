@@ -204,7 +204,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own. A full restart takes their place.
-	scaleDone, upgradeDone, resumed, err := r.restartScaleOrUpgrade(ctx, c, sts, cl, gate)
+	scaleDone, upgradeDone, resumed, err := r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -247,9 +247,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 
 // restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise.
 func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet,
-	cl arcade.ArcadeClient, gate upgradeGate) (scaleDone, upgradeDone, resumed bool, err error) {
+	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote) (scaleDone, upgradeDone, resumed bool, err error) {
 	if c.Status.FullRestart != nil {
-		done, err := r.reconcileFullRestart(ctx, c, sts)
+		done, err := r.reconcileFullRestart(ctx, c, sts, token)
 		return done, true, false, err
 	}
 	if scaleDone, err = r.reconcileScale(ctx, c, sts, cl); err != nil {
