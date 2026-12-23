@@ -2,8 +2,9 @@
 # only the members, the operator and the Jobs of backups and restores reach it, and lets the namespace and the operator
 # reach HTTPS (2490). Replace demo with the name of the cluster. The operator needs 2490 for members that serve HTTPS and
 # 2480 for those that do not yet: adjust the namespace and the pod labels of the operator to your install. The ones below
-# are those of the chart installed in the namespace arcadedb-operator. An operator in namespace mode runs in the namespace
-# of the cluster: put that namespace in both namespaceSelectors.
+# are those of the chart installed in the namespace arcadedb-operator. For another one, put the namespace the operator is
+# installed in (that of the Helm release) into both namespaceSelectors. In namespace mode that is often, but not always, the
+# namespace of the cluster.
 #
 # Clients that must keep using plain HTTP have to be added to the last rule. A backup or restore Job that was created
 # before a member got HTTPS keeps using port 2480 for it.
