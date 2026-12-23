@@ -305,7 +305,11 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		r.reportRestart(c, f, fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", sts.Generation))
 		return false, nil
 	case target != f.Revision && !restartCarried(c, sts):
-		r.reportTemplateChanged(c, f, target)
+		if tokenArgsChanged(c, sts, f) {
+			reportTokenArgsChanged(c, f)
+		} else {
+			r.reportTemplateChanged(c, f, target)
+		}
 		return false, nil
 	case f.Failed && f.Step == v1alpha1.FullRestartStopping && c.Status.ActiveRun != nil:
 		// Runs may start after a failure. This one has not stopped anybody yet, and must not do so under a run.
@@ -378,6 +382,27 @@ func (r *ArcadeDBClusterReconciler) reportTemplateChanged(c *v1alpha1.ArcadeDBCl
 	setScaleDegraded(c, reasonFullRestartTemplateChanged, msg)
 }
 
+// tokenArgsChanged reports whether only the token arguments keep the template of a failed restart from being its own. The status
+// has no copy of them, so they are compared with those of the spec, which may have changed since the restart wrote the
+// template. Once the revision is recorded, the template is recognised by that.
+func tokenArgsChanged(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, f *v1alpha1.FullRestartState) bool {
+	want, have := restartSettings(c, sts)
+	if !f.Failed || f.Revision != "" || len(have.TokenArgs) == 0 || c.Status.ClusterToken == nil || c.Status.ClusterToken.Source != v1alpha1.TokenExtraArgs {
+		return false
+	}
+	have.TokenArgs = want.TokenArgs
+	return apiequality.Semantic.DeepEqual(want, have)
+}
+
+// reportTokenArgsChanged says how to go on after tokenArgsChanged. It names no argument, as they hold the token.
+func reportTokenArgsChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState) {
+	msg := "the full restart for " + changeName(f.Kind) + " failed before it stopped a member, and the token arguments in the pod template " +
+		"are not those in ha.extraArgs, which may have changed since. Set the annotation " + security.AnnotationAllowFullRestart +
+		": \"true\" to start another full restart with those in ha.extraArgs, or set the earlier ones back to go on with this one"
+	setUpgrading(c, metav1.ConditionTrue, reasonFullRestartFailed, msg)
+	setScaleDegraded(c, reasonFullRestartFailed, msg)
+}
+
 // failLate marks the restart as failed once its step has taken longer than the step timeout.
 func (r *ArcadeDBClusterReconciler) failLate(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState) {
 	if r.now().After(f.StartedAt.Add(stepTimeout(c))) {
@@ -388,12 +413,18 @@ func (r *ArcadeDBClusterReconciler) failLate(c *v1alpha1.ArcadeDBCluster, f *v1a
 // restartCarried reports whether the template of the StatefulSet has the TLS and token settings that the status records,
 // with the token arguments that go with its token.
 func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
-	want, have := resources.InUse(c, nil), resources.TemplateSettings(&sts.Spec.Template.Spec)
+	want, have := restartSettings(c, sts)
+	return apiequality.Semantic.DeepEqual(want, have)
+}
+
+// restartSettings returns the settings that the template of a full restart has to have, and those that it has.
+func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want, have resources.Settings) {
+	want, have = resources.InUse(c, nil), resources.TemplateSettings(&sts.Spec.Template.Spec)
 	if !want.UsesTLS() {
 		want.TLSSecret = ""
 	}
 	want.TokenArgs = statusTokenArgs(c)
-	return apiequality.Semantic.DeepEqual(want, have)
+	return want, have
 }
 
 // settledOnAny is settled with any of the revisions as the target.

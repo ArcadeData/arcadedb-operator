@@ -624,6 +624,7 @@ var _ = Describe("Full restart", func() {
 		e.edit(withReplicationAllowed)
 		e.while(func() bool { f := e.get().Status.FullRestart; return f == nil || f.Revision == "" }, e.tick)
 		Expect(e.deletes()).To(BeEmpty())
+		restart := *e.sts().Spec.Template.DeepCopy()
 		Eventually(func() error {
 			sts := e.sts()
 			sts.Spec.Template = before
@@ -637,6 +638,21 @@ var _ = Describe("Full restart", func() {
 		Expect(up.Reason).To(Equal("FullRestartFailed"))
 		Expect(up.Message).To(ContainSubstring("the pod template was changed"))
 		Expect(up.Message).NotTo(ContainSubstring("not observed"))
+
+		By("its template put back: under way again in one write of the status, and nobody stops before a later reconcile")
+		Eventually(func() error {
+			sts := e.sts()
+			sts.Spec.Template = restart
+			return k8sClient.Update(ctx, sts)
+		}).Should(Succeed())
+		e.kube()
+		e.reconcile()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		Expect(e.deletes()).To(BeEmpty())
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		expectPodsServe(true, true)
 	})
 
 	It("completes without the member that a scale-down was removing", func() {
