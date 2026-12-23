@@ -786,4 +786,40 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.deletes()).To(HaveLen(3), "nobody stopped")
 		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartTemplateChanged"))
 	})
+
+	It("names the token arguments of the spec when they change after a restart failed before its revision was recorded", func() {
+		running(withArg(argA))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg(argB)(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.reconcile()
+		e.reconcile()
+		e.now = e.now.Add(11 * time.Minute)
+		e.reconcile()
+		f := e.get().Status.FullRestart
+		Expect(f.Failed).To(BeTrue())
+		Expect(f.Revision).To(BeEmpty())
+
+		e.edit(withArg(argA))
+		for range 4 {
+			e.tick()
+		}
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.deletes()).To(BeEmpty())
+		for _, t := range []string{"Upgrading", "Degraded"} {
+			cond := e.condition(t)
+			Expect(cond.Reason).To(Equal("FullRestartFailed"), t)
+			Expect(cond.Message).To(And(ContainSubstring("ha.extraArgs"), ContainSubstring(allowFullRestart),
+				Not(ContainSubstring("the pod template was changed"))), t)
+			Expect(cond.Message).NotTo(Or(ContainSubstring(argA), ContainSubstring(argB)), t)
+		}
+
+		By("the arguments of the restart set back: it goes on without the annotation")
+		e.edit(withArg(argB))
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+	})
 })
