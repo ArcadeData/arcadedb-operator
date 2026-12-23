@@ -318,9 +318,11 @@ has failed. Set the annotation only then: one that is set earlier is removed.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
-pods: the image and every other change follow with the upgrade. The scale-down follows the restart. After a failed restart,
-another one still waits for the backup (`Upgrading` has the reason `FullRestartWaiting`). If the backup cannot run on the broken cluster, set the image back, or set
-`upgradePolicy.preUpgradeBackup` to `false` to go on without a backup.
+pods: the image and every other change follow with the upgrade. If somebody else changed the template so that the operator
+does not recognise it, only the image waits, and a Warning Event `PodTemplateReplaced` says so. The scale-down follows the
+restart. After a failed restart, another one still waits for the backup (`Upgrading` has the reason `FullRestartWaiting`). If
+the backup cannot run on the broken cluster, set the image back, or set `upgradePolicy.preUpgradeBackup` to `false` to go on
+without a backup.
 
 So adding `tls` to a running cluster turns HTTPS on by a roll, and replication TLS waits for the annotation; with the
 annotation set together, one full restart does both. Removing `tls` while the replication is encrypted waits for it too, and

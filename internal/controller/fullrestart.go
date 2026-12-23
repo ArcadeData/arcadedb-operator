@@ -148,6 +148,15 @@ func notedBlocked(s *securityState, step security.Step) security.Step {
 	return security.Step{}
 }
 
+// reportWaitingRestart says that a full restart waits, as the next change of the pods. A recorded upgrade keeps its own
+// condition, and so does a recorded restart that waits for a run: that condition holds back the runs behind it.
+func reportWaitingRestart(c *v1alpha1.ArcadeDBCluster, n *restartNote) {
+	if n == nil || c.Status.Upgrade != nil || c.Status.FullRestart != nil && restartWaitsForRun(c) {
+		return
+	}
+	setUpgrading(c, metav1.ConditionFalse, n.reason, n.msg)
+}
+
 // restartWaitsForRun reports whether a full restart that has not started waits for a run. The runs queued behind it wait.
 func restartWaitsForRun(c *v1alpha1.ArcadeDBCluster) bool {
 	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
@@ -294,6 +303,9 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		r.failLate(c, f)
 		r.reportRestart(c, f, fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", sts.Generation))
 		return false, nil
+	case target != f.Revision && !restartCarried(c, sts):
+		r.reportTemplateChanged(c, f, target)
+		return false, nil
 	case f.Failed && f.Step == v1alpha1.FullRestartStopping && c.Status.ActiveRun != nil:
 		// Runs may start after a failure. This one has not stopped anybody yet, and must not do so under a run.
 		msg := "the full restart for " + changeName(f.Kind) + " did not stop the members in time, and goes on after " + describeRun(c.Status.ActiveRun)
@@ -305,27 +317,6 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		f.Failed = false
 		f.Revision, f.Step, f.StartedAt = target, v1alpha1.FullRestartStopping, r.metaNow()
 		r.reportRestart(c, f, "stopping every member to start it on revision "+target)
-		return false, nil
-	}
-	if target != f.Revision && !restartCarried(c, sts) {
-		// Somebody else changed the template to other settings, such as with kubectl rollout undo. A member that starts on
-		// it does not work with the others: nothing completes and nobody is stopped. After the step timeout it has failed,
-		// and the annotation allows another full restart, which writes the template again.
-		r.failLate(c, f)
-		msg := fmt.Sprintf("the pod template was changed to settings of TLS or token other than those of the full restart, "+
-			"revision %s instead of %s. ", target, f.Revision)
-		if annotation := security.AnnotationAllowFullRestart + ": \"true\""; f.Failed {
-			msg += "The full restart has failed: set the annotation " + annotation + " to start another one, which writes the template again"
-		} else {
-			msg += fmt.Sprintf("The full restart fails after the step timeout of %s. To start another one, which writes the template again, "+
-				"set the annotation %s once it has failed: one that is set earlier is removed", stepTimeout(c), annotation)
-		}
-		reason := reasonFullRestart
-		if f.Failed {
-			reason = reasonFullRestartFailed
-		}
-		setUpgrading(c, metav1.ConditionTrue, reason, "full restart for "+changeName(f.Kind)+": "+msg)
-		setScaleDegraded(c, reasonFullRestartTemplateChanged, msg)
 		return false, nil
 	}
 	// A template that somebody else changed with the same settings, such as with kubectl rollout restart, is no reason to
@@ -344,7 +335,8 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		}
 		return false, r.stopMembers(ctx, c, v, f, revisions)
 	}
-	settled := available(c)
+	// Available needs a majority that counts the member that a scale-down removes. Without it, all the others have to be back.
+	settled := available(c) || c.Status.ScaleDown != nil && c.Status.Leader != ""
 	for i := range v.replicas {
 		if sd := c.Status.ScaleDown; sd != nil && sd.Removing == podName(c, i) {
 			// It leaves next, and may be out of the Raft group already, where it never catches up.
@@ -362,6 +354,27 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 	r.failLate(c, f)
 	r.reportRestart(c, f, fmt.Sprintf("waiting for every member to be Ready, caught up and following the leader on revision %s", f.Revision))
 	return false, nil
+}
+
+// reportTemplateChanged says that somebody else changed the template to other settings, such as with kubectl rollout undo. A
+// member that starts on it does not work with the others: nothing completes and nobody is stopped. After the step timeout the
+// restart has failed, and the annotation allows another one, which writes the template again.
+func (r *ArcadeDBClusterReconciler) reportTemplateChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState, target string) {
+	r.failLate(c, f)
+	msg := "the pod template was changed to settings of TLS or token other than those of the full restart, revision " + target
+	if f.Revision != "" {
+		msg += " instead of " + f.Revision
+	}
+	reason, annotation := reasonFullRestart, security.AnnotationAllowFullRestart+": \"true\""
+	if f.Failed {
+		reason = reasonFullRestartFailed
+		msg += ". The full restart has failed: set the annotation " + annotation + " to start another one, which writes the template again"
+	} else {
+		msg += fmt.Sprintf(". The full restart fails after the step timeout of %s. To start another one, which writes the template again, "+
+			"set the annotation %s once it has failed: one that is set earlier is removed", stepTimeout(c), annotation)
+	}
+	setUpgrading(c, metav1.ConditionTrue, reason, "full restart for "+changeName(f.Kind)+": "+msg)
+	setScaleDegraded(c, reasonFullRestartTemplateChanged, msg)
 }
 
 // failLate marks the restart as failed once its step has taken longer than the step timeout.

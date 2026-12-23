@@ -208,10 +208,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if n := sec.restart; n != nil && c.Status.Upgrade == nil {
-		// A full restart that waits is the next change of the pods. A recorded upgrade keeps its own condition.
-		setUpgrading(c, metav1.ConditionFalse, n.reason, n.msg)
-	}
+	reportWaitingRestart(c, sec.restart)
 	r.reportToken(c, sec.token)
 	if sec.hold {
 		reportHeldImage(c)
@@ -653,6 +650,8 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 		} else {
 			// Somebody else changed it so much that only the image can be kept. The restart must not get stuck on that.
 			setTemplateImage(desired, templateImage(live))
+			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: the full restart replaces it with that of "+
+				"the spec, and only the image waits for the backup before the upgrade")
 		}
 	}
 	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage)
