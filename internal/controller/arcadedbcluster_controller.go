@@ -336,8 +336,11 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		return nil, gate, sec, stored, err
 	}
 	keep := gate.image
-	if sec.keepTemplate {
+	switch {
+	case sec.keepTemplate:
 		keep = templateImage(live)
+	case sec.writeTemplate && gate.closed():
+		keep, sec.hold = "", true
 	}
 	sts, err = r.applyOwned(ctx, c, live, sec, keep)
 	return sts, gate, sec, stored, err

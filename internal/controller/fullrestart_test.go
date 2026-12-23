@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial/tlstest"
@@ -477,6 +478,228 @@ var _ = Describe("Full restart", func() {
 		}
 		e.expectAvailable()
 		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	// withGate asks for a backup before an upgrade, and for another image: the gate closes, and nothing runs the backup.
+	withGate := func(c *v1alpha1.ArcadeDBCluster) {
+		c.Spec.Backup = &v1alpha1.BackupDefaults{Destination: v1alpha1.S3Destination{Bucket: "gate-bucket", CredentialsSecretRef: "gate-keys"}}
+		c.Spec.UpgradePolicy.PreUpgradeBackup = true
+		c.Spec.Image = otherImage
+	}
+	// expire lets the certificate in use expire, so that the operator reaches no member, and puts a good one into the source.
+	expire := func() {
+		GinkgoHelper()
+		expiry := e.get().Status.TLS.NotAfter.Time
+		e.now = expiry.Add(time.Hour)
+		e.setSource(e.issue(e.ca, 3, func(o *tlstest.Options) { o.NotAfter = expiry.Add(90 * 24 * time.Hour) }))
+		e.fake.Lock()
+		defer e.fake.Unlock()
+		for i := range 3 {
+			e.fake.Errors[e.pod(i)] = errors.New("certificate has expired")
+		}
+	}
+	reachable := func() {
+		e.fake.Lock()
+		defer e.fake.Unlock()
+		clear(e.fake.Errors)
+	}
+
+	DescribeTable("replaces an expired certificate ahead of an upgrade whose backup cannot run, on the image of before", func(stops bool) {
+		e.running(3, e.withTLS)
+		expire()
+		e.edit(withGate)
+		e.settle()
+		Expect(e.get().Status.PreUpgrade).NotTo(BeNil())
+		Expect(e.deletes()).To(BeEmpty())
+
+		e.stopAfterWrite = stops
+		e.annotate(allowFullRestart)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		Expect(e.get().Status.FullRestart.Kind).To(Equal("Expired"))
+		Expect(templateImage(e.sts())).To(Equal(testImage), "no backup was taken")
+		reachable()
+		e.settle()
+		c := e.get()
+		Expect(c.Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		e.expectAvailable()
+		expectPodsServe(true, true)
+		for name, p := range e.pods() {
+			Expect(mounted(p.Spec)).To(Equal(c.Status.TLS.SecretName), name)
+			Expect(p.Spec.Containers[0].Image).To(Equal(testImage), name)
+		}
+		Expect(c.Status.PreUpgrade).NotTo(BeNil(), "the upgrade still waits for its backup")
+	},
+		Entry("in one go", false),
+		Entry("with a stop between any two writes", true),
+	)
+
+	It("replaces an expired certificate ahead of a scale-down that cannot go on, which follows", func() {
+		e.running(3, e.withTLS)
+		expire()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+		e.settle()
+		Expect(e.get().Status.ScaleDown).NotTo(BeNil())
+		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(3))))
+
+		e.annotate(allowFullRestart)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		reachable()
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Status.ScaleDown).To(BeNil())
+		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+		e.expectAvailable()
+	})
+
+	It("completes without the member that a scale-down was removing", func() {
+		e.running(3, e.withTLS)
+		expire()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+		e.settle()
+		Expect(e.get().Status.ScaleDown.Removing).To(Equal(e.pod(2)))
+		e.annotate(allowFullRestart)
+		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
+		// It was out of the group already: it never catches up.
+		e.down[2] = true
+		if p := e.pods()[e.pod(2)]; p != nil {
+			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
+		}
+		reachable()
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+	})
+
+	It("after a failure waits for the backup before an upgrade, and says so and how to go on without it", func() {
+		failRestart()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			e.withHTTPSOnly(c)
+			withGate(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		for range 4 {
+			e.tick()
+		}
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(templateImage(e.sts())).To(Equal(testImage))
+		up := e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("FullRestartWaiting"))
+		Expect(up.Message).To(And(ContainSubstring("the upgrade of the image"), ContainSubstring("preUpgradeBackup")))
+		Expect(e.condition("Degraded").Reason).To(Equal("FullRestartFailed"))
+		Expect(e.get().Annotations).To(HaveKey(allowFullRestart))
+
+		By("the image set back")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = testImage })
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsServe(true, false)
+	})
+
+	It("says without TLS that a change of the token waits for the backup before an upgrade", func() {
+		e.running(3)
+		e.edit(withGate)
+		e.settle()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ExtraArgs = []string{"-Darcadedb.ha.clusterToken=" + strings.Repeat("t", 40)}
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.settle()
+		prog := e.condition("Progressing")
+		Expect(prog.Reason).To(Equal("FullRestartWaiting"))
+		Expect(prog.Message).To(And(ContainSubstring("the cluster token"), ContainSubstring("waits for the upgrade of the image")))
+		Expect(e.condition("Upgrading").Reason).To(Equal("WaitingForBackup"))
+		Expect(e.events()).NotTo(ContainSubstring("Warning FullRestartWaiting"), "nobody has to do anything")
+
+		By("the image set back, it goes on")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = testImage })
+		e.settle()
+		Expect(e.deletes()).To(HaveLen(3))
+		Expect(e.condition("Progressing").Reason).To(Equal("AsExpected"))
+	})
+
+	It("fails when the StatefulSet controller does not observe the template in time, and goes on when it does, but not under a run", func() {
+		e.running(3, e.withHTTPSOnly)
+		e.edit(withReplicationAllowed)
+		e.reconcile()
+		e.reconcile()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		e.now = e.now.Add(11 * time.Minute)
+		e.reconcile()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		deg := e.condition("Degraded")
+		Expect(deg.Reason).To(Equal("FullRestartFailed"))
+		Expect(deg.Message).To(And(ContainSubstring("StatefulSet controller"), ContainSubstring("no member was stopped")))
+		Expect(e.deletes()).To(BeEmpty())
+
+		By("a run that started meanwhile ends first")
+		name := startRun(false)
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.deletes()).To(BeEmpty())
+		up := e.condition("Upgrading")
+		Expect(up.Reason).To(Equal("FullRestartWaitingForRun"))
+		Expect(up.Message).To(ContainSubstring(name))
+
+		endRun()
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.deletes()).To(HaveLen(3))
+		expectPodsServe(true, true)
+		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("takes no change of the template without the annotation after it failed before it stopped anybody", func() {
+		e.running(3, e.withHTTPSOnly)
+		e.edit(withReplicationAllowed)
+		e.reconcile()
+		e.now = e.now.Add(11 * time.Minute)
+		e.reconcile()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+		e.reconcile()
+		e.reconcile()
+		Expect(templateImage(e.sts())).To(Equal(testImage))
+		Expect(e.condition("Upgrading").Message).To(ContainSubstring(allowFullRestart))
+	})
+
+	It("keeps the annotation of a renewal after a failure while it waits for a run", func() {
+		failRestart()
+		e.setSource(e.issue(e.ca, 3))
+		startRun(false)
+		e.annotate(allowFullRestart)
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.get().Annotations).To(HaveKey(allowFullRestart))
+
+		endRun()
+		setDown(false, 3)
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+	})
+
+	It("says when to set the annotation after somebody else took the template back", func() {
+		e.running(3, e.withHTTPSOnly)
+		before := *e.sts().Spec.Template.DeepCopy()
+		e.edit(withReplicationAllowed)
+		e.while(func() bool { f := e.get().Status.FullRestart; return f == nil || f.Step != stepStarting }, e.tick)
+		Eventually(func() error {
+			sts := e.sts()
+			sts.Spec.Template = before
+			return k8sClient.Update(ctx, sts)
+		}).Should(Succeed())
+		e.kube()
+		e.tick()
+		Expect(e.condition("Degraded").Message).To(And(ContainSubstring("once it has failed"), ContainSubstring(allowFullRestart)))
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		Expect(e.condition("Degraded").Message).To(And(ContainSubstring("has failed: set"), ContainSubstring(allowFullRestart)))
 	})
 
 	It("removes the annotation when nothing waits for it, and counts it when it comes with the change", func() {
