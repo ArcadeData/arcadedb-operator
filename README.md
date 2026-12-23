@@ -365,16 +365,18 @@ and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluste
 - A certificate that is renewed less than 14 days before it expires keeps the cluster `Degraded` (`CertificateExpiring`) for
   the days between 14 days before expiry and the renewal. This is the case for every certificate with a lifetime under 14
   days, and with cert-manager's default `renewBefore` (a third of the lifetime) for every duration under 42 days. To avoid
-  it, set `renewBefore` to 14 days (`336h`) or more, and below the real lifetime. With `tls.secretName`, set it on the
+  it, set `renewBefore` to a little more than 14 days, such as `360h`, so that the renewal and the restarts fit in before. With `tls.secretName`, set it on the
   `Certificate` that writes your Secret. With `tls.issuerRef`, set it on the `Certificate` that the operator owns, named like
   the cluster. The operator leaves the field as it is, but the `Certificate` goes with the cluster: repeat the patch when you
   create the cluster again.
 
   ```sh
-  kubectl patch certificate demo --type=merge -p '{"spec":{"renewBefore":"336h"}}'
+  kubectl patch certificate demo --type=merge -p '{"spec":{"renewBefore":"360h"}}'
   ```
 
-  When the lifetime itself is too short, raise it: with `duration` in the same place, or at the issuer if that limits it.
+  The members restart every lifetime minus `renewBefore`, so do this only when the lifetime is much longer than that, such as
+  30 days or more. Raise a shorter one: with `duration` in the same place, or at the issuer if that limits it. If you cannot,
+  keep the default `renewBefore` and accept `CertificateExpiring`: it does less harm than frequent restarts.
 - Changing `issuerRef` to `secretName`, or removing `tls`, leaves the cert-manager `Certificate` behind. Delete it by hand.
 - TLS covers HTTPS and the replication. Bolt, Postgres, gRPC and the metrics endpoint of the operator are not covered, and
   there are no HTTPS client certificates.
