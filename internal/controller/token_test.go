@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,12 +27,14 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
@@ -56,6 +59,19 @@ const (
 	sourceExtraArgs = "ExtraArgs"
 	stepStarting    = "Starting"
 )
+
+var (
+	statefulSets    = appsv1.Resource("statefulsets")
+	statefulSetKind = appsv1.SchemeGroupVersion.WithKind("StatefulSet").GroupKind()
+)
+
+// refusalOf is the answer of the API server that an error carries.
+func refusalOf(err error) metav1.Status {
+	GinkgoHelper()
+	var refusal *apierrors.StatusError
+	Expect(errors.As(err, &refusal)).To(BeTrue(), "%v", err)
+	return refusal.ErrStatus
+}
 
 var _ = Describe("Cluster token", func() {
 	var e *tlsEnv
@@ -369,7 +385,7 @@ var _ = Describe("Cluster token", func() {
 	})
 
 	It("keeps a token of extraArgs that the API server quotes out of the error of the template comparison", func() {
-		invalid := apierrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, e.name, field.ErrorList{
+		invalid := apierrors.NewInvalid(statefulSetKind, e.name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "template", "spec", "containers").Index(0).Child("command"), []string{argA}, "bad "+argA),
 		})
 		Expect(invalid.Error()).To(ContainSubstring(argTokenA), "the API server quotes it")
@@ -378,13 +394,80 @@ var _ = Describe("Cluster token", func() {
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "the kind of the error stays")
 		Expect(err.Error()).To(ContainSubstring("Invalid"))
 
-		conflict := apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, e.name, errors.New(argA))
+		conflict := apierrors.NewConflict(statefulSets, e.name, errors.New(argA))
 		Expect(apierrors.IsConflict(apiErrorSummary(conflict))).To(BeTrue())
 		Expect(apiErrorSummary(conflict).Error()).NotTo(ContainSubstring(argTokenA))
 
 		plain := errors.New("connection refused")
 		Expect(apiErrorSummary(plain)).To(MatchError(plain))
+
+		terminating := apierrors.NewForbidden(statefulSets, e.name, errors.New(argA))
+		terminating.ErrStatus.Details.Causes = []metav1.StatusCause{{Type: corev1.NamespaceTerminatingCause, Message: argA, Field: argA}}
+		err = apiErrorSummary(terminating)
+		Expect(apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause)).To(BeTrue())
+		Expect(refusalOf(err).Details).To(Equal(&metav1.StatusDetails{Causes: []metav1.StatusCause{{Type: corev1.NamespaceTerminatingCause}}}),
+			"the type of a cause and nothing else")
 	})
+
+	DescribeTable("keeps a token of extraArgs that the API server quotes out of the error of a write of the StatefulSet, and its kind in",
+		func(update bool) {
+			if update {
+				running(withArg(argA))
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+			} else {
+				e.create(3, withArg(argA))
+			}
+			var refusal *apierrors.StatusError
+			refused := func(obj client.Object) error {
+				if _, ok := obj.(*appsv1.StatefulSet); ok {
+					return refusal
+				}
+				return nil
+			}
+			e.r.Client = interceptor.NewClient(watchClient(), interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if err := refused(obj); err != nil {
+						return err
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if err := refused(obj); err != nil {
+						return err
+					}
+					return cl.Update(ctx, obj, opts...)
+				},
+			})
+
+			refusal = apierrors.NewInvalid(statefulSetKind, e.name, field.ErrorList{
+				field.Invalid(field.NewPath("spec", "template", "spec", "containers").Index(0).Child("command"), []string{argA}, "bad "+argA),
+			})
+			Expect(refusal.Error()).To(ContainSubstring(argTokenA), "the API server quotes it")
+			_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+			// What a structured log would show, and not only the text.
+			raw, jsonErr := json.Marshal(refusalOf(err))
+			Expect(jsonErr).NotTo(HaveOccurred())
+			Expect(err.Error() + string(raw)).NotTo(ContainSubstring(argTokenA))
+			Expect(err.Error()).To(And(ContainSubstring("apply StatefulSet"), ContainSubstring("Invalid (422)"), Not(ContainSubstring("dry run"))))
+			expectHidden(argTokenA)
+
+			By("a conflict is tried again")
+			refusal = apierrors.NewConflict(statefulSets, e.name, errors.New(argA))
+			res, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(requeueConflict))
+
+			By("a namespace that is terminating ends it")
+			refusal = apierrors.NewForbidden(statefulSets, e.name, errors.New(argA))
+			refusal.ErrStatus.Details.Causes = []metav1.StatusCause{{Type: corev1.NamespaceTerminatingCause, Message: argA, Field: argA}}
+			res, err = e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(BeZero())
+		},
+		Entry("the first one", false),
+		Entry("an update", true),
+	)
 
 	// withTLSGone runs a cluster with TLS whose source Secret is then deleted, and returns the copy in use.
 	withTLSGone := func(members int32) string {

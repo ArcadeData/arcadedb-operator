@@ -493,18 +493,26 @@ func (r *ArcadeDBClusterReconciler) templateMoves(ctx context.Context, c *v1alph
 	return !apiequality.Semantic.DeepEqual(would.Spec.Template, s.live.Spec.Template), nil
 }
 
-// apiErrorSummary keeps the reason and the code of an error of the API server and drops its message and details: they can
-// quote the container arguments, and with them a token of extraArgs.
+// apiErrorSummary keeps the reason and the code of an error of the API server, and the types of its causes, such as that of
+// a namespace that is terminating. It drops the messages and the other details: they can quote the container arguments, and
+// with them a token of extraArgs.
 func apiErrorSummary(err error) error {
 	var status apierrors.APIStatus
 	if !errors.As(err, &status) {
 		return err
 	}
 	st := status.Status()
-	return &apierrors.StatusError{ErrStatus: metav1.Status{
+	summary := metav1.Status{
 		Status: st.Status, Code: st.Code, Reason: st.Reason,
-		Message: fmt.Sprintf("the API server refused the dry run: %s (%d)", st.Reason, st.Code),
-	}}
+		Message: fmt.Sprintf("the API server answered %s (%d)", st.Reason, st.Code),
+	}
+	if st.Details != nil && len(st.Details.Causes) > 0 {
+		summary.Details = &metav1.StatusDetails{}
+		for _, cause := range st.Details.Causes {
+			summary.Details.Causes = append(summary.Details.Causes, metav1.StatusCause{Type: cause.Type})
+		}
+	}
+	return &apierrors.StatusError{ErrStatus: summary}
 }
 
 // startRoll writes the copy, and then the settings of the step with the roll in one write of the status. rest is what is
