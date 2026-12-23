@@ -2,12 +2,12 @@
 # merged head commit, above all the e2e run, which can hold a runner for hours. Runs on main and the nightly e2e are
 # not touched.
 #
-# pull_request_target, so that the token can also cancel the runs of a fork's PR. Nothing from the PR is checked out or
-# executed here: keep it that way.
+# pull_request, not pull_request_target, which GitHub blocks on public repositories by default. The token of a fork's PR
+# is read-only and cannot cancel anything, so those are skipped.
 name: Cancel runs of merged PR
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions: {}
@@ -15,7 +15,9 @@ permissions: {}
 jobs:
   cancel:
     name: Cancel unfinished runs
-    if: github.event.pull_request.merged
+    if: >-
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -26,10 +28,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.pull_request.head.sha }}
+          # This run is one of them too.
+          SELF: ${{ github.run_id }}
         run: |
           ids=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
             --jq '.workflow_runs[] | select(.status != "completed") | .id')
           for id in $ids; do
+            [ "$id" = "$SELF" ] && continue
             # A run can finish between the listing and the cancel.
             gh run cancel "$id" -R "$REPO" || true
           done
