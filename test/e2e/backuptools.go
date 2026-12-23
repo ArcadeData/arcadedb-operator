@@ -31,6 +31,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -148,7 +149,7 @@ func s3Client(pf *portForward, id, secret string) *s3.Client {
 
 // openStore connects to the store, creates the bucket if it is not there, and aborts the uploads that an earlier test
 // or run left in it. A test calls it before it starts a backup, and the tests do not run in parallel, so none is
-// in use.
+// in use, except by a schedule in a namespace that E2E_KEEP_NAMESPACES keeps: then they stay.
 func openStore(t *testing.T) *store {
 	t.Helper()
 	pf := startPortForwardTo(t, s3Namespace, "svc/seaweedfs", s3Port)
@@ -167,7 +168,9 @@ func openStore(t *testing.T) *store {
 	if err != nil {
 		t.Fatalf("create bucket %s: %v", s3Bucket, err)
 	}
-	s.abortUploads()
+	if os.Getenv("E2E_KEEP_NAMESPACES") != "true" {
+		s.abortUploads()
+	}
 	return s
 }
 
