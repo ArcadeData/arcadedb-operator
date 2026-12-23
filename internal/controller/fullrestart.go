@@ -390,7 +390,7 @@ func (r *ArcadeDBClusterReconciler) reportTemplateChanged(c *v1alpha1.ArcadeDBCl
 // template. Once the revision is recorded, the template is recognised by that.
 func tokenArgsChanged(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, f *v1alpha1.FullRestartState) bool {
 	want, have := restartSettings(c, sts)
-	if !f.Failed || f.Revision != "" || len(have.TokenArgs) == 0 || c.Status.ClusterToken == nil || c.Status.ClusterToken.Source != v1alpha1.TokenExtraArgs {
+	if !f.Failed || f.Revision != "" || len(have.TokenArgs) == 0 || !runsTokenArgs(c) {
 		return false
 	}
 	have.TokenArgs = want.TokenArgs
@@ -404,7 +404,7 @@ func reportTokenArgsChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestart
 		security.AnnotationAllowFullRestart + ": \"true\""
 	if tokenUnusable(note) {
 		another = "The token that the spec asks for cannot be used, see " + v1alpha1.ConditionProgressing + " (" + note.reason +
-			"): once it can, the annotation " + security.AnnotationAllowFullRestart + ": \"true\" starts another full restart with it"
+			"), and the members keep the token arguments of the pod template: once it can, the annotation " + security.AnnotationAllowFullRestart + ": \"true\" starts another full restart with it"
 	}
 	remove := ""
 	if c.Spec.HA.ClusterToken != nil {
@@ -412,8 +412,8 @@ func reportTokenArgsChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestart
 	}
 	msg := "the full restart for " + changeName(f.Kind) + " failed before it stopped a member, and the token arguments in the pod template " +
 		"are not those of the spec: ha.extraArgs or the pod template may have changed since. " + another +
-		". To go on with this one instead, " + remove + "set the token arguments in ha.extraArgs, or those in the pod template, " +
-		"back to those that this restart was started with"
+		". To go on with this one instead, " + remove + "make the token arguments in ha.extraArgs and in the pod template " +
+		"both those that this restart was started with"
 	setUpgrading(c, metav1.ConditionTrue, reasonFullRestartFailed, msg)
 	setScaleDegraded(c, reasonFullRestartFailed, msg)
 }
@@ -429,6 +429,10 @@ func (r *ArcadeDBClusterReconciler) failLate(c *v1alpha1.ArcadeDBCluster, f *v1a
 // with the token arguments that go with its token.
 func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
 	want, have := restartSettings(c, sts)
+	if runsTokenArgs(c) && len(have.TokenArgs) == 0 {
+		// Somebody took them out, and the members would start on the derived token.
+		return false
+	}
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 
@@ -439,6 +443,10 @@ func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want
 		want.TLSSecret = ""
 	}
 	want.TokenArgs = statusTokenArgs(c)
+	if f := c.Status.FullRestart; f != nil && !f.Failed && f.Revision == "" {
+		// As reconcileSecurity renders it. Nobody has stopped yet, so every member starts on this template.
+		want.TokenArgs = restartTokenArgs(c, sts)
+	}
 	return want, have
 }
 

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -283,6 +284,21 @@ func statusTokenArgs(c *v1alpha1.ArcadeDBCluster) []string {
 		return recordedTokenArgs(c, t.Source)
 	}
 	return nil
+}
+
+// restartTokenArgs are the token arguments of a full restart that has not recorded its revision. The status has no copy of
+// them. When they left the spec, for a token that cannot be used or that waits for its turn, those of the pod template stay:
+// without any, the members would fall back to the derived token.
+func restartTokenArgs(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) []string {
+	if args := statusTokenArgs(c); len(args) > 0 || !runsTokenArgs(c) {
+		return args
+	}
+	return resources.TemplateSettings(&live.Spec.Template.Spec).TokenArgs
+}
+
+// runsTokenArgs reports whether the token that the status records is one of ha.extraArgs.
+func runsTokenArgs(c *v1alpha1.ArcadeDBCluster) bool {
+	return c.Status.ClusterToken != nil && c.Status.ClusterToken.Source == v1alpha1.TokenExtraArgs
 }
 
 // withToken is the settings with the token the spec asks for.

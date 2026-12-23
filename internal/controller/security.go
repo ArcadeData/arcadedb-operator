@@ -116,7 +116,7 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		out.keepTemplate = true
 	default:
 		// The live template may not have the token arguments of the restart yet, if the operator stopped after its start.
-		out.settings.TokenArgs = statusTokenArgs(c)
+		out.settings.TokenArgs = restartTokenArgs(c, live)
 		out.writeTemplate = true
 	}
 	return out, err
