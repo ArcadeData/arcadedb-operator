@@ -247,6 +247,10 @@ now (a certificate that is not valid yet is refused, and used once it is, withou
 restarts a pod: `TLSReady` is `False` (`CertificateInvalid`), the members keep running on the material they have, and the
 operator recovers by itself when the source is good. Replacing `tls.crt` and `tls.key` in two edits is therefore safe.
 
+A PEM block that cannot be decoded is refused too, and `TLSReady` names the file and the block, as in `PEM block 2 in ca.crt`.
+The usual cause is two files joined without a newline between them (`cat a.crt b.crt` when `a.crt` does not end with one).
+Text around the blocks, such as comments or the `subject=` lines of openssl, is fine.
+
 The operator reads the source on every reconcile, at least once a minute, and writes an immutable copy of its own,
 `<name>-tls-<hash>`, which the pods mount (the PEM files and both PKCS12 stores with a random password). A copy that no pod
 uses any more is deleted.
@@ -257,7 +261,9 @@ uses any more is deleted.
   `clusterToken`. If that Secret is deleted, the operator restores it from the copy in use.
 - With `ha.clusterToken.secretName` the token comes from your Secret, under the key `clusterToken`.
 - A token from a Secret must have at least 32 characters. A token in `ha.extraArgs` (`-Darcadedb.ha.clusterToken=...`) is
-  passed through as written: the minimum applies only to tokens from Secrets, generated or `secretName`.
+  passed through as written: the minimum applies only to tokens from Secrets, generated or `secretName`. The API server can
+  quote these arguments when it refuses the StatefulSet, so with any `extraArgs` the operator logs only the
+  reason and the code of its answer, and without them the full message.
 - Members read the token from a file of an immutable copy, `<name>-cluster-token-<suffix>`, so editing your Secret in
   place cannot split the cluster: the change shows as `RestartRequired`.
 - A cluster that exists without a token **keeps the derived one**. `ha.clusterToken: {}` or a `secretName` asks for the
@@ -360,7 +366,8 @@ namespace. The operator never watches Secrets or Certificates: it reads them whe
 The server always opens port 2480, so a client can still send its password over it. The operator uses HTTPS for every member
 that serves it, never falls back to plain HTTP for one that does, and never skips verification (TLS 1.2 or later). To keep
 clients off 2480, use a NetworkPolicy: [`config/samples/networkpolicy_close_plain_http.yaml`](config/samples/networkpolicy_close_plain_http.yaml).
-It lets the operator reach 2490 and 2480, so adjust the namespace and pod labels of the operator in it to your install.
+It lets the operator reach 2490 and 2480, so adjust the namespace and pod labels of the operator in it to your install. The
+namespace is the one the operator is installed in, also in [namespace mode](#namespace-scoped).
 More samples: [`config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_secret.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_secret.yaml)
 and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_tls_certmanager.yaml).
 
@@ -373,8 +380,19 @@ and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluste
 - A certificate and a CA are read only when the server starts, so every renewal restarts the members.
 - A certificate that is renewed less than 14 days before it expires keeps the cluster `Degraded` (`CertificateExpiring`) for
   the days between 14 days before expiry and the renewal. This is the case for every certificate with a lifetime under 14
-  days, and with cert-manager's default `renewBefore` (a third of the lifetime) for every duration under 42 days. Set
-  `renewBefore` to 14 days or more on your issuer's certificates to avoid it.
+  days, and with cert-manager's default `renewBefore` (a third of the lifetime) for every duration under 42 days. To avoid
+  it, set `renewBefore` to a little more than 14 days, such as `360h`, so that the renewal and the restarts fit in before. With `tls.secretName`, set it on the
+  `Certificate` that writes your Secret. With `tls.issuerRef`, set it on the `Certificate` that the operator owns, named like
+  the cluster. The operator leaves the field as it is, but the `Certificate` goes with the cluster: repeat the patch when you
+  create the cluster again.
+
+  ```sh
+  kubectl patch certificate demo --type=merge -p '{"spec":{"renewBefore":"360h"}}'
+  ```
+
+  The members restart every lifetime minus `renewBefore`, so do this only when the lifetime is much longer than that, such as
+  30 days or more. Raise a shorter one: with `duration` in the same place, or at the issuer if that limits it. If you cannot,
+  keep the default `renewBefore` and accept `CertificateExpiring`: it does less harm than frequent restarts.
 - Changing `issuerRef` to `secretName`, or removing `tls`, leaves the cert-manager `Certificate` behind. Delete it by hand.
 - TLS covers HTTPS and the replication. Bolt, Postgres, gRPC and the metrics endpoint of the operator are not covered, and
   there are no HTTPS client certificates.

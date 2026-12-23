@@ -665,6 +665,7 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 }
 
 // applyStatefulSet writes from the read that the settings were decided on: a change of the StatefulSet since is a conflict.
+// The errors of the API server do not show the arguments of extraArgs, see statefulSetError.
 func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, desired *appsv1.StatefulSet, keepImage string) (
 	*appsv1.StatefulSet, error,
 ) {
@@ -678,7 +679,7 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 			return nil, err
 		}
 		if err := r.Create(ctx, sts); err != nil {
-			return nil, err
+			return nil, statefulSetError(c, err, sts)
 		}
 		actionsTotal.WithLabelValues("create_statefulset").Inc()
 		r.event(c, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created StatefulSet %s with %d replicas", sts.Name, *sts.Spec.Replicas))
@@ -697,7 +698,10 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 	if apiequality.Semantic.DeepEqual(live, sts) {
 		return sts, nil
 	}
-	return sts, r.Update(ctx, sts)
+	if err := r.Update(ctx, sts); err != nil {
+		return nil, statefulSetError(c, err, live, sts)
+	}
+	return sts, nil
 }
 
 func (r *ArcadeDBClusterReconciler) applyService(ctx context.Context, c *v1alpha1.ArcadeDBCluster, want *corev1.Service) error {
