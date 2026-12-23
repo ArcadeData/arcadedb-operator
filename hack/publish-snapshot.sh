@@ -18,7 +18,8 @@
 # and main-<commit>, which stays the same image: a commit that was published before is not built again, and the other two tags
 # are only set to it.
 #
-# Needs a buildx builder for more than one platform, and a login to the registry.
+# Needs a buildx builder for more than one platform, a login to the registry, and a repository that exists: Docker Hub answers
+# for a missing one as it does for a login without rights.
 #
 # IMAGE      the repository to push to, arcadedata/arcadedb-operator by default
 # PLATFORMS  linux/amd64,linux/arm64 by default
@@ -36,8 +37,12 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 fixed="$image:main-${commit:0:7}"
-if docker buildx imagetools inspect "$fixed" >/dev/null 2>&1; then
+if found="$(docker buildx imagetools inspect "$fixed" 2>&1)"; then
   echo "$fixed is published already"
+elif [[ "$found" != *": not found"* ]]; then
+  # Not known whether it is published: a build could replace the image of a tag that never changes.
+  echo "cannot look up $fixed: $found" >&2
+  exit 1
 else
   docker buildx build --push --platform "$platforms" --tag "$fixed" \
     --label "org.opencontainers.image.source=https://github.com/ArcadeData/arcadedb-operator" \

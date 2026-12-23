@@ -15,6 +15,7 @@ make lint                        # builds a custom golangci-lint with the logche
 helm lint charts/arcadedb-operator
 helm unittest charts/arcadedb-operator   # needs the helm-unittest plugin
 hack/sync-chart-crds_test.sh     # tests of the chart sync script
+hack/publish-snapshot_test.sh    # tests of the snapshot image script
 ```
 
 Single tests (run `make setup-envtest` once first):
