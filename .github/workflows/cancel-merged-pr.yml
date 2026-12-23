@@ -1,0 +1,35 @@
+# GitHub does not stop the runs of a pull request when it is merged. This cancels those still queued or running for the
+# merged head commit, above all the e2e run, which can hold a runner for hours. Runs on main and the nightly e2e are
+# not touched.
+#
+# pull_request_target, so that the token can also cancel the runs of a fork's PR. Nothing from the PR is checked out or
+# executed here: keep it that way.
+name: Cancel runs of merged PR
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cancel:
+    name: Cancel unfinished runs
+    if: github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the unfinished pull_request runs of the merged head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ids=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | .id')
+          for id in $ids; do
+            # A run can finish between the listing and the cancel.
+            gh run cancel "$id" -R "$REPO" || true
+          done
