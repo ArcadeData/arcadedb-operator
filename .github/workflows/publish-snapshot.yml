@@ -1,0 +1,46 @@
+# Publishes the operator image of main to Docker Hub, for tests of a full deployment before a release: hack/publish-snapshot.sh
+# says which tags. Needs the secrets DOCKER_USERNAME and DOCKER_PASSWORD.
+name: Publish snapshot image
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Nightly, for the commits that a push did not publish: GitHub starts no run for those with [skip ci] in the message.
+    - cron: "37 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One at a time and never cancelled halfway. Of the runs that wait GitHub keeps only the newest, so latest does not go back
+# to an older commit, unless somebody runs an old run again: the next run puts that right.
+concurrency:
+  group: publish-snapshot
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and push
+    # A manual run can name another branch, which must not become latest; a fork has no image to publish.
+    if: github.repository == 'ArcadeData/arcadedb-operator' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The actions of this job are pinned to commits, as it holds the credentials of Docker Hub.
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push
+        run: hack/publish-snapshot.sh

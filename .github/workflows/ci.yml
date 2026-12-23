@@ -53,6 +53,9 @@ jobs:
           git diff --exit-code
           test -z "$(git status --porcelain)"
 
+      - name: Test the snapshot image script
+        run: hack/publish-snapshot_test.sh
+
       - name: Set up Helm
         uses: azure/setup-helm@v4
         with:
