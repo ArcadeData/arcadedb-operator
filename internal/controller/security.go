@@ -119,8 +119,6 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		// Better the template of before than one without a token.
 		out.keepTemplate = true
 	default:
-		// Recorded, as a template that was changed after the restart failed looks the same.
-		f.KeptTokenArgs = runsTokenArgs(c) && len(statusTokenArgs(c)) == 0
 		// The live template may not have the token arguments of the restart yet, if the operator stopped after its start.
 		out.settings.TokenArgs = restartTokenArgs(c, live)
 		out.writeTemplate = true

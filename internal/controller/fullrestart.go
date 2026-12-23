@@ -75,14 +75,18 @@ func (r *ArcadeDBClusterReconciler) afterFailedRestart(ctx context.Context, c *v
 	if f == nil || !f.Failed || step.Mode != security.None || s.live == nil {
 		return step, false, nil
 	}
-	if moves, err = r.templateMoves(ctx, c, s); err != nil || !moves {
+	kind := kindTemplate
+	if tokenArgsLost(c, s.live) && !tokenUnusable(s.tokenNote) {
+		// The template without a token looks like one with the derived token, which the spec now asks for: it still takes a restart.
+		kind = security.KindToken
+	} else if moves, err = r.templateMoves(ctx, c, s); err != nil || !moves {
 		return step, moves, err
 	}
 	if allowed {
-		return security.Step{Mode: security.FullRestart, Kind: kindTemplate, Settings: s.inUse}, true, nil
+		return security.Step{Mode: security.FullRestart, Kind: kind, Settings: s.withToken(s.inUse)}, true, nil
 	}
 	return security.Step{Mode: security.Blocked, Kind: kindTemplate, Settings: s.inUse, Message: "after the failed full restart, " +
-		changeName(kindTemplate) + " needs another one. In it all members stop, and the databases are unavailable until they are back. " +
+		changeName(kind) + " needs another one. In it all members stop, and the databases are unavailable until they are back. " +
 		"To allow it, set the annotation " + security.AnnotationAllowFullRestart + ": \"true\""}, true, nil
 }
 
@@ -330,7 +334,7 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		return false, nil
 	case f.Revision == "":
 		// Under way again if it had failed: the write that says so excludes a run, and only a later reconcile stops anybody.
-		f.Failed, f.KeptTokenArgs = false, false
+		f.Failed, f.KeptGeneration = false, 0
 		f.Revision, f.Step, f.StartedAt = target, v1alpha1.FullRestartStopping, r.metaNow()
 		r.reportRestart(c, f, "stopping every member to start it on revision "+target)
 		return false, nil
@@ -436,6 +440,14 @@ func (r *ArcadeDBClusterReconciler) reportTokenArgsLost(c *v1alpha1.ArcadeDBClus
 	msg := "the token arguments of the full restart are neither in ha.extraArgs nor in the pod template, which stays as it is, and no member is stopped. "
 	reason, annotation := reasonFullRestart, "set the annotation "+security.AnnotationAllowFullRestart+": \"true\""
 	switch {
+	case !f.Failed && f.Revision != "":
+		// The template stays from the record of the revision on, so the operator does not write them there.
+		both := "put the token arguments back into both ha.extraArgs and the pod template"
+		if c.Spec.HA.ClusterToken != nil {
+			both += ", and remove ha.clusterToken"
+		}
+		msg += "For the restart to go on, " + both + fmt.Sprintf(". It fails after the step timeout of %s, and then the annotation %s allows another one",
+			stepTimeout(c), security.AnnotationAllowFullRestart)
 	case !f.Failed:
 		msg += "For the restart to go on, " + putBack + fmt.Sprintf(" before the step timeout of %s", stepTimeout(c))
 	case tokenUnusable(note):
@@ -468,6 +480,23 @@ func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 
+// recordKeptGeneration records the StatefulSet that has the token arguments a full restart keeps, see KeptGeneration. written is
+// whether this reconcile rendered its template. A later write of the operator, which leaves the template alone, moves the
+// generation along; one of somebody else does not.
+func recordKeptGeneration(c *v1alpha1.ArcadeDBCluster, live, sts *appsv1.StatefulSet, written bool) {
+	f := c.Status.FullRestart
+	switch {
+	case f == nil || f.Revision != "":
+	case written:
+		f.KeptGeneration = 0
+		if runsTokenArgs(c) && len(statusTokenArgs(c)) == 0 {
+			f.KeptGeneration = sts.Generation
+		}
+	case f.KeptGeneration == live.Generation:
+		f.KeptGeneration = sts.Generation
+	}
+}
+
 // restartSettings returns the settings that the template of a full restart has to have, and those that it has.
 func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want, have resources.Settings) {
 	want, have = resources.InUse(c, nil), resources.TemplateSettings(&sts.Spec.Template.Spec)
@@ -475,7 +504,7 @@ func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want
 		want.TLSSecret = ""
 	}
 	want.TokenArgs = statusTokenArgs(c)
-	if f := c.Status.FullRestart; f != nil && f.Revision == "" && (!f.Failed || f.KeptTokenArgs) {
+	if f := c.Status.FullRestart; f != nil && f.Revision == "" && (!f.Failed || f.KeptGeneration == sts.Generation) {
 		// As reconcileSecurity renders it, or rendered it before the restart failed. Nobody has stopped yet, so every member starts
 		// on this template.
 		want.TokenArgs = restartTokenArgs(c, sts)

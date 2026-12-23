@@ -349,6 +349,9 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		// The step timeout is for the StatefulSet controller, not for an operator that was down before this write.
 		c.Status.FullRestart.StartedAt = r.metaNow()
 	}
+	if err == nil && live != nil {
+		recordKeptGeneration(c, live, sts, sec.writeTemplate)
+	}
 	return sts, gate, sec, stored, err
 }
 

@@ -515,11 +515,13 @@ spec:
                       failed is true when the members were not back within upgradePolicy.stepTimeout. Members that come back later still
                       complete the restart; until then any change of the spec, with the annotation, starts another one.
                     type: boolean
-                  keptTokenArgs:
+                  keptGeneration:
                     description: |-
-                      keptTokenArgs is true when the restart keeps the token arguments of ha.extraArgs that the pod template has, because the
-                      spec has none any more. It is about the time before the revision is recorded.
-                    type: boolean
+                      keptGeneration is set while the restart keeps the token arguments of ha.extraArgs that the pod template has, because the
+                      spec has none any more, and until the revision is recorded. It is the generation of the StatefulSet that the operator
+                      wrote with them: after a failure the restart goes on by itself only with that one.
+                    format: int64
+                    type: integer
                   kind:
                     description: kind says which change the restart applies.
                     type: string
