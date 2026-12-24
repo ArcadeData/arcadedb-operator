@@ -18,6 +18,7 @@ limitations under the License.
 package replacement
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -50,7 +51,9 @@ func ParseNodeKeys(flag string) ([]string, error) {
 type Loss struct {
 	Lost          bool
 	Node, NodeKey string // the first value the volume asks for, and its key; NodeKey "metadata.name" for a field
-	Unknown       string // why it cannot be known, for a configured key that two nodes share
+	// Unknown says why it cannot be known, for a node key that two nodes share or that no node has. It is empty when
+	// the answer is certain, also when such a key was left out on the way to it.
+	Unknown string
 }
 
 // Judge says whether the volume of the claim was on a node that is gone. keys are the configured ones.
@@ -71,22 +74,15 @@ func Judge(claim *corev1.PersistentVolumeClaim, volume *corev1.PersistentVolume,
 	var unknown string
 	// The terms are alternatives: each one has to name a node, and none of these nodes may exist.
 	for _, term := range affinity.Required.NodeSelectorTerms {
-		named, shared := naming(term, nodes, keys)
-		if len(named) == 0 {
-			if shared == "" {
-				// The volume can be used without one particular node.
-				return Loss{}
-			}
-			unknown = "two nodes have the same value of the node key " + shared
-			continue
-		}
-		// One node that any requirement of the term asks for is enough to keep the volume, also when the others
-		// do not fit it: it may still be the node with the data.
-		if slices.ContainsFunc(named, func(r corev1.NodeSelectorRequirement) bool { return anyNode(nodes, r) }) {
+		gone, doubt := judgeTerm(term, nodes, keys)
+		switch {
+		case doubt != "":
+			unknown = doubt
+		case gone == nil:
+			// The volume can be used: on a node that exists, or without one particular node.
 			return Loss{}
-		}
-		if !loss.Lost {
-			loss = Loss{Lost: true, Node: named[0].Values[0], NodeKey: named[0].Key}
+		case !loss.Lost:
+			loss = Loss{Lost: true, Node: gone.Values[0], NodeKey: gone.Key}
 		}
 	}
 	if unknown != "" {
@@ -103,19 +99,55 @@ func boundTo(claim *corev1.PersistentVolumeClaim, volume *corev1.PersistentVolum
 		claim.UID != "" && volume.Spec.ClaimRef != nil && volume.Spec.ClaimRef.UID == claim.UID
 }
 
-// naming gives the requirements of the term that name a node. shared is a key of the term that was left out, as two
-// nodes have the same value of it.
-func naming(term corev1.NodeSelectorTerm, nodes []metav1.PartialObjectMetadata,
-	keys []string) (named []corev1.NodeSelectorRequirement, shared string) {
+// judgeTerm gives the requirement that proves the node of the term gone, or why that cannot be known. With neither,
+// the volume can be used.
+func judgeTerm(term corev1.NodeSelectorTerm, nodes []metav1.PartialObjectMetadata,
+	keys []string) (gone *corev1.NodeSelectorRequirement, doubt string) {
+	// against is evidence that the node exists, from a key that cannot prove anything.
+	var against string
+	// One node that any requirement of the term asks for is enough to keep the volume, also when the others do not
+	// fit it: it may still be the node with the data.
+	for _, r := range naming(term, keys) {
+		// A node with the name asked for may not have the label yet: a driver adds it only once it has registered.
+		if slices.ContainsFunc(nodes, func(n metav1.PartialObjectMetadata) bool { return slices.Contains(r.Values, n.Name) }) {
+			return nil, ""
+		}
+		if r.Key == nameField {
+			gone = cmp.Or(gone, &r)
+			continue
+		}
+		labelled, matches, shared := label(nodes, r)
+		switch {
+		case shared:
+			doubt = "two nodes have the same value of the node key " + r.Key
+			if matches {
+				against = doubt
+			}
+		case !labelled:
+			doubt = "no node has the node key " + r.Key
+		case matches:
+			return nil, ""
+		default:
+			gone = cmp.Or(gone, &r)
+		}
+	}
+	switch {
+	case against != "":
+		return nil, against
+	case gone != nil:
+		return gone, ""
+	}
+	return nil, doubt
+}
+
+// naming gives the requirements of the term that ask for a node by a node key or by its name.
+func naming(term corev1.NodeSelectorTerm, keys []string) []corev1.NodeSelectorRequirement {
 	in := func(r corev1.NodeSelectorRequirement) bool {
 		return r.Operator == corev1.NodeSelectorOpIn && len(r.Values) > 0
 	}
+	var named []corev1.NodeSelectorRequirement
 	for _, r := range term.MatchExpressions {
-		switch {
-		case !in(r) || !slices.Contains(keys, r.Key):
-		case twoShare(nodes, r.Key):
-			shared = r.Key
-		default:
+		if in(r) && slices.Contains(keys, r.Key) {
 			named = append(named, r)
 		}
 	}
@@ -124,29 +156,22 @@ func naming(term corev1.NodeSelectorTerm, nodes []metav1.PartialObjectMetadata,
 			named = append(named, r)
 		}
 	}
-	return named, shared
+	return named
 }
 
-// anyNode says whether a node has one of the values that the requirement asks for.
-func anyNode(nodes []metav1.PartialObjectMetadata, r corev1.NodeSelectorRequirement) bool {
-	return slices.ContainsFunc(nodes, func(node metav1.PartialObjectMetadata) bool {
-		value, ok := node.Labels[r.Key]
-		if r.Key == nameField {
-			value, ok = node.Name, true
-		}
-		return ok && slices.Contains(r.Values, value)
-	})
-}
-
-// twoShare says whether two nodes have the same value of the label, which then does not name a node.
-func twoShare(nodes []metav1.PartialObjectMetadata, key string) bool {
+// label says what the nodes have under the key of the requirement: whether any node has the label, whether one has a
+// value asked for, and whether two have the same value, which then does not name a node.
+func label(nodes []metav1.PartialObjectMetadata, r corev1.NodeSelectorRequirement) (labelled, matches, shared bool) {
 	seen := map[string]bool{}
 	for _, node := range nodes {
-		value, ok := node.Labels[key]
-		if ok && seen[value] {
-			return true
+		value, ok := node.Labels[r.Key]
+		if !ok {
+			continue
 		}
-		seen[value] = seen[value] || ok
+		labelled = true
+		matches = matches || slices.Contains(r.Values, value)
+		shared = shared || seen[value]
+		seen[value] = true
 	}
-	return false
+	return labelled, matches, shared
 }

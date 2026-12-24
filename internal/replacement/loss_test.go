@@ -69,6 +69,13 @@ func TestJudge(t *testing.T) {
 		return Loss{Unknown: "two nodes have the same value of the node key " + key}
 	}
 	onGone := []corev1.NodeSelectorTerm{term(in(hostname, goneNode))}
+	absent := func(key string) Loss {
+		return Loss{Unknown: "no node has the node key " + key}
+	}
+	// twoWithX share a value of the key that is not the name of a node.
+	twoWithX := with(node("worker-4", topolvm, "x"), node("worker-5", topolvm, "x"))
+	bare := []metav1.PartialObjectMetadata{node("worker-1"), node("worker-3")}
+	nameless := []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}}
 
 	cases := []struct {
 		name   string
@@ -91,6 +98,8 @@ func TestJudge(t *testing.T) {
 			terms: []corev1.NodeSelectorTerm{term(in(hostname, goneNode, "worker-4"))}, want: gone},
 
 		{name: "node exists", terms: []corev1.NodeSelectorTerm{term(in(hostname, "worker-1"))}},
+		{name: "value of the key is not a node name and exists", terms: []corev1.NodeSelectorTerm{term(in(topolvm, "x"))},
+			keys: []string{topolvm}, nodes: with(node("worker-4", topolvm, "x"))},
 		{name: "node of the name field exists", terms: []corev1.NodeSelectorTerm{field(in("metadata.name", "worker-1"))}},
 		{name: "one of several values has a node",
 			terms: []corev1.NodeSelectorTerm{term(in(hostname, goneNode, "worker-3"))}},
@@ -124,6 +133,42 @@ func TestJudge(t *testing.T) {
 		{name: "shared key, but another term names no node",
 			terms: []corev1.NodeSelectorTerm{term(in(topolvm, goneNode)), term(in(zone, "a"))},
 			keys:  []string{topolvm}, nodes: with(node("worker-4", topolvm, "worker-1"))},
+
+		{name: "shared key with a node, hostname gone",
+			terms: []corev1.NodeSelectorTerm{term(in(topolvm, "x"), in(hostname, goneNode))},
+			keys:  []string{topolvm}, nodes: twoWithX, want: shared(topolvm)},
+		{name: "shared key with a node, name field gone",
+			terms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{in(topolvm, "x")},
+				MatchFields:      []corev1.NodeSelectorRequirement{in("metadata.name", goneNode)},
+			}},
+			keys: []string{topolvm}, nodes: twoWithX, want: shared(topolvm)},
+		{name: "shared key with a node in the second term, first gone",
+			terms: []corev1.NodeSelectorTerm{term(in(hostname, goneNode)), term(in(topolvm, "x"), in(hostname, goneNode))},
+			keys:  []string{topolvm}, nodes: twoWithX, want: shared(topolvm)},
+		{name: "one term gone, then one with only a shared key",
+			terms: []corev1.NodeSelectorTerm{term(in(hostname, goneNode)), term(in(topolvm, goneNode))},
+			keys:  []string{topolvm}, nodes: twoWithX, want: shared(topolvm)},
+		{name: "one term with only a shared key, then one gone",
+			terms: []corev1.NodeSelectorTerm{term(in(topolvm, goneNode)), term(in(hostname, goneNode))},
+			keys:  []string{topolvm}, nodes: twoWithX, want: shared(topolvm)},
+		{name: "shared key whose value is the name of a node",
+			terms: []corev1.NodeSelectorTerm{term(in(topolvm, "worker-3"))},
+			keys:  []string{topolvm}, nodes: with(node("worker-4", topolvm, "worker-3"))},
+
+		{name: "node without the label, hostname and key",
+			terms: []corev1.NodeSelectorTerm{term(in(hostname, goneNode), in(topolvm, goneNode))},
+			keys:  []string{topolvm}, nodes: with(node(goneNode))},
+		{name: "node without the label of the key",
+			terms: []corev1.NodeSelectorTerm{term(in(topolvm, goneNode))}, keys: []string{topolvm}, nodes: with(node(goneNode))},
+		{name: "node without the hostname label", terms: []corev1.NodeSelectorTerm{term(in(hostname, "worker-1"))},
+			nodes: nameless},
+		{name: "no node has the key", terms: []corev1.NodeSelectorTerm{term(in(topolvm, goneNode))},
+			keys: []string{topolvm}, nodes: bare, want: absent(topolvm)},
+		{name: "no node has the hostname label", terms: onGone, nodes: nameless, want: absent(hostname)},
+		{name: "key that no node has, next to the hostname",
+			terms: []corev1.NodeSelectorTerm{term(in(topolvm, goneNode), in(hostname, goneNode))},
+			keys:  []string{topolvm}, nodes: bare, want: gone},
 
 		{name: "claim is pending", terms: onGone, change: func(c *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
 			c.Status.Phase = corev1.ClaimPending
