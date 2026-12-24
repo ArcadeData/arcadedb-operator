@@ -153,6 +153,25 @@ spec:
                   over version.
                 minLength: 1
                 type: string
+              nodeReplacement:
+                description: nodeReplacement replaces a member whose volume was on
+                  a node that is gone. Off when unset.
+                properties:
+                  enabled:
+                    description: |-
+                      enabled lets the operator give such a member an empty volume on another node, from which it resyncs from
+                      the others. It deletes the PVCs of the member, also with pvcRetention Retain. A node counts as gone only
+                      once its Node object is deleted. Unset means false.
+                    type: boolean
+                  gracePeriod:
+                    default: 10m
+                    description: gracePeriod is how long a member has to be lost before
+                      it is replaced. At least 1m.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: gracePeriod must be at least 1m
+                      rule: duration(self) >= duration('1m')
+                type: object
               podDisruptionBudget:
                 default: {}
                 description: podDisruptionBudget configures the PodDisruptionBudget
@@ -181,6 +200,8 @@ spec:
                   removed by a scale-down are deleted by the operator once the member is out of
                   the Raft group and its pod is gone. Changing it takes effect on the next scale-down
                   and on the StatefulSet's deletion policy right away.
+                  The exception to Retain is nodeReplacement: turning it on is also the consent to delete the volume claims of
+                  a member whose node is gone, as the new pod needs a claim of the same name.
                 enum:
                 - Retain
                 - Delete
@@ -644,6 +665,48 @@ spec:
               leader:
                 description: leader is the pod currently leading the Raft group.
                 type: string
+              lostMembers:
+                description: lostMembers are the members whose volume is on a node
+                  that is gone. Only with spec.nodeReplacement.enabled.
+                items:
+                  description: LostMember is a member whose volume is on a node that
+                    is gone.
+                  properties:
+                    blockedSince:
+                      description: blockedSince is since when a replacement cannot
+                        start.
+                      format: date-time
+                      type: string
+                    droppedAt:
+                      description: droppedAt is when the last attempt to replace the
+                        member was dropped, until the next one starts.
+                      format: date-time
+                      type: string
+                    node:
+                      description: node is the value that the volume of the member
+                        asks for.
+                      type: string
+                    othersUpdated:
+                      description: othersUpdated says whether every other member runs
+                        the update revision. Unset while that was never known.
+                      type: boolean
+                    pod:
+                      description: pod is the name of the member.
+                      type: string
+                    since:
+                      description: since is when the member was first seen as lost;
+                        the grace period counts from it.
+                      format: date-time
+                      type: string
+                  required:
+                  - node
+                  - pod
+                  - since
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - pod
+                x-kubernetes-list-type: map
               members:
                 description: members is the observed state of each member.
                 items:
@@ -683,6 +746,73 @@ spec:
                 x-kubernetes-list-map-keys:
                 - pod
                 x-kubernetes-list-type: map
+              nodeReplacement:
+                description: nodeReplacement is set while a lost member is being replaced.
+                properties:
+                  claims:
+                    description: claims are the claims that may be deleted.
+                    items:
+                      description: LostClaim is a PersistentVolumeClaim that a replacement
+                        may delete.
+                      properties:
+                        name:
+                          description: name of the claim.
+                          type: string
+                        uid:
+                          description: 'uid of the claim: a claim of the same name
+                            with another uid is never deleted.'
+                          type: string
+                        volume:
+                          description: volume is the PersistentVolume of the claim,
+                            which the operator leaves behind.
+                          type: string
+                      required:
+                      - name
+                      - uid
+                      - volume
+                      type: object
+                    type: array
+                  node:
+                    description: node is the node that is gone, as the volume of the
+                      member asks for it.
+                    type: string
+                  nodeKey:
+                    description: 'nodeKey is the node label, or metadata.name, that
+                      node is the value of: it finds the node without the claim.'
+                    type: string
+                  othersUpdated:
+                    description: othersUpdated is that of the lostMembers entry, which
+                      goes once the first claim is deleted.
+                    type: boolean
+                  pod:
+                    description: pod is the member being replaced.
+                    type: string
+                  podUID:
+                    description: podUID is the uid of the pod to delete; empty when
+                      there was no pod.
+                    type: string
+                  startedAt:
+                    description: startedAt is when the current step started.
+                    format: date-time
+                    type: string
+                  step:
+                    description: step is RemovePeer, DeleteVolumes, DeletePod or WaitForMember.
+                    enum:
+                    - RemovePeer
+                    - DeleteVolumes
+                    - DeletePod
+                    - WaitForMember
+                    type: string
+                  timedOut:
+                    description: timedOut is true when the replacement took longer
+                      than upgradePolicy.stepTimeout.
+                    type: boolean
+                required:
+                - node
+                - nodeKey
+                - pod
+                - step
+                type: object
               observedGeneration:
                 description: observedGeneration is the generation the status was computed
                   from.
@@ -873,6 +1003,22 @@ spec:
                 properties:
                   currentPod:
                     type: string
+                  frozen:
+                    description: frozen is true while the step clock stands still
+                      for a node replacement. startedAt is set anew when it ends.
+                    type: boolean
+                  pausedFor:
+                    description: |-
+                      pausedFor are the members that the upgrade was paused for because a node replacement or a scale-down
+                      was to bring them back or remove them.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  resumes:
+                    description: resumes is true from the end of that replacement
+                      or scale-down until the pause has ended by itself.
+                    type: boolean
                   startedAt:
                     description: startedAt is when the current step started; the step
                       times out stepTimeout after it.

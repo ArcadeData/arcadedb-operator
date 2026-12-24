@@ -146,10 +146,16 @@ type ArcadeDBClusterSpec struct {
 	// removed by a scale-down are deleted by the operator once the member is out of
 	// the Raft group and its pod is gone. Changing it takes effect on the next scale-down
 	// and on the StatefulSet's deletion policy right away.
+	// The exception to Retain is nodeReplacement: turning it on is also the consent to delete the volume claims of
+	// a member whose node is gone, as the new pod needs a claim of the same name.
 	// +kubebuilder:validation:Enum=Retain;Delete
 	// +kubebuilder:default=Retain
 	// +optional
 	PVCRetention string `json:"pvcRetention,omitempty"`
+
+	// nodeReplacement replaces a member whose volume was on a node that is gone. Off when unset.
+	// +optional
+	NodeReplacement *NodeReplacementSpec `json:"nodeReplacement,omitempty"`
 }
 
 // BackupDefaults are the defaults of the backups of a cluster.
@@ -429,6 +435,17 @@ type UpgradeState struct {
 	// +listType=set
 	// +optional
 	TimedOut []string `json:"timedOut,omitempty"`
+	// frozen is true while the step clock stands still for a node replacement. startedAt is set anew when it ends.
+	// +optional
+	Frozen bool `json:"frozen,omitempty"`
+	// pausedFor are the members that the upgrade was paused for because a node replacement or a scale-down
+	// was to bring them back or remove them.
+	// +listType=set
+	// +optional
+	PausedFor []string `json:"pausedFor,omitempty"`
+	// resumes is true from the end of that replacement or scale-down until the pause has ended by itself.
+	// +optional
+	Resumes bool `json:"resumes,omitempty"`
 }
 
 // Phases of status.preUpgrade.
@@ -522,6 +539,16 @@ type ArcadeDBClusterStatus struct {
 	// during an upgrade needs no backup.
 	// +optional
 	LastCompletedImage string `json:"lastCompletedImage,omitempty"`
+
+	// lostMembers are the members whose volume is on a node that is gone. Only with spec.nodeReplacement.enabled.
+	// +listType=map
+	// +listMapKey=pod
+	// +optional
+	LostMembers []LostMember `json:"lostMembers,omitempty"`
+
+	// nodeReplacement is set while a lost member is being replaced.
+	// +optional
+	NodeReplacement *NodeReplacementState `json:"nodeReplacement,omitempty"`
 
 	// activeRun is the backup or restore that holds the claim on the cluster. Runs and topology
 	// changes exclude each other through it.
