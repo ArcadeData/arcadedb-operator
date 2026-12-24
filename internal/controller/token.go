@@ -263,7 +263,7 @@ func (r *ArcadeDBClusterReconciler) wantToken(ctx context.Context, c *v1alpha1.A
 		return nil
 	}
 	s.wantSecret, s.wantArgs = st.SecretName, recordedTokenArgs(c, st.Source)
-	if !tokenChanges(s.inUse, s.withToken(s.inUse)) {
+	if !tokenChanges(s.inUse, s.withToken(s.inUse)) && !restartLostToken(c, s) {
 		// The same token from another source, such as the generated one named in secretName.
 		c.Status.ClusterToken = &st
 	}
@@ -296,6 +296,18 @@ func restartTokenArgs(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) []s
 	return resources.TemplateSettings(&live.Spec.Template.Spec).TokenArgs
 }
 
+// tokenArgsLost reports whether the members run a token of ha.extraArgs that is neither in the spec nor in the pod template any
+// more. A template rendered now would have no token at all, and its members would use the derived one.
+func tokenArgsLost(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) bool {
+	return runsTokenArgs(c) && len(restartTokenArgs(c, live)) == 0
+}
+
+// restartLostToken is tokenArgsLost for a full restart that is recorded. The settings in use come from the pod template, which
+// then looks like one with the derived token, but the members do not run on that.
+func restartLostToken(c *v1alpha1.ArcadeDBCluster, s *securityState) bool {
+	return c.Status.FullRestart != nil && s.live != nil && tokenArgsLost(c, s.live)
+}
+
 // runsTokenArgs reports whether the token that the status records is one of ha.extraArgs.
 func runsTokenArgs(c *v1alpha1.ArcadeDBCluster) bool {
 	return c.Status.ClusterToken != nil && c.Status.ClusterToken.Source == v1alpha1.TokenExtraArgs
@@ -313,7 +325,7 @@ func tokenChanges(a, b resources.Settings) bool {
 
 // recordToken writes the copy of the token of the settings and puts the token into the status, which the caller stores.
 func (r *ArcadeDBClusterReconciler) recordToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, settings resources.Settings) error {
-	if !tokenChanges(s.inUse, settings) {
+	if !tokenChanges(s.inUse, settings) && !restartLostToken(c, s) {
 		return nil
 	}
 	st, reason, msg, err := r.token(ctx, c, true)

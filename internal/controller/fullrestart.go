@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -27,6 +28,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
@@ -43,7 +45,9 @@ const (
 	reasonFullRestart                = "FullRestart"
 	reasonFullRestartFailed          = "FullRestartFailed"
 	reasonFullRestartTemplateChanged = "FullRestartTemplateChanged"
-	reasonWaitingForFullRestart      = "WaitingForFullRestart"
+	// reasonFullRestartTokenMissing: see tokenArgsLost.
+	reasonFullRestartTokenMissing = "FullRestartTokenMissing"
+	reasonWaitingForFullRestart   = "WaitingForFullRestart"
 	// reasonFullRestartWaitsForRun on Upgrading holds back the runs queued behind the run that a full restart waits for.
 	// It is not WaitingForRun, which an upgrade sets for the same and which lets the upgrade go first.
 	reasonFullRestartWaitsForRun = "FullRestartWaitingForRun"
@@ -73,14 +77,18 @@ func (r *ArcadeDBClusterReconciler) afterFailedRestart(ctx context.Context, c *v
 	if f == nil || !f.Failed || step.Mode != security.None || s.live == nil {
 		return step, false, nil
 	}
-	if moves, err = r.templateMoves(ctx, c, s); err != nil || !moves {
+	kind := kindTemplate
+	if tokenArgsLost(c, s.live) && !tokenUnusable(s.tokenNote) {
+		// The template without a token looks like one with the derived token, which the spec now asks for: it still takes a restart.
+		kind = security.KindToken
+	} else if moves, err = r.templateMoves(ctx, c, s); err != nil || !moves {
 		return step, moves, err
 	}
 	if allowed {
-		return security.Step{Mode: security.FullRestart, Kind: kindTemplate, Settings: s.inUse}, true, nil
+		return security.Step{Mode: security.FullRestart, Kind: kind, Settings: s.withToken(s.inUse)}, true, nil
 	}
 	return security.Step{Mode: security.Blocked, Kind: kindTemplate, Settings: s.inUse, Message: "after the failed full restart, " +
-		changeName(kindTemplate) + " needs another one. In it all members stop, and the databases are unavailable until they are back. " +
+		changeName(kind) + " needs another one. In it all members stop, and the databases are unavailable until they are back. " +
 		"To allow it, set the annotation " + security.AnnotationAllowFullRestart + ": \"true\""}, true, nil
 }
 
@@ -209,7 +217,7 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 		note.reason = reasonFullRestartWaitsForRun
 		s.note = note
 	case in.Failed:
-		if gate.closed() {
+		if waits == waitsForImage && gate.closed() {
 			note.msg += ", which waits itself: " + gate.msg + ". To go on without it, set the image back, or upgradePolicy.preUpgradeBackup to false"
 		}
 		s.note = note
@@ -237,6 +245,9 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 // the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
 func restartWaits(c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, in security.Input) (reason, waits string) {
 	switch {
+	case s.live != nil && tokenUnusable(s.tokenNote) && tokenArgsLost(c, s.live):
+		return reasonAsExpected, "a token: the token arguments that the members run on are neither in ha.extraArgs nor in the pod template. " +
+			"Put them back into ha.extraArgs, or make the token of the spec usable, see " + v1alpha1.ConditionProgressing
 	case gate.closed() && !in.Expired:
 		return reasonAsExpected, waitsForImage
 	case in.Expired || c.Status.FullRestart != nil:
@@ -308,9 +319,12 @@ func (r *ArcadeDBClusterReconciler) reconcileFullRestart(ctx context.Context, c 
 		r.reportRestart(c, f, fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", sts.Generation))
 		return false, nil
 	case target != f.Revision && !restartCarried(c, sts):
-		if tokenArgsChanged(c, sts, f) {
+		switch {
+		case tokenArgsLost(c, sts):
+			r.reportTokenArgsLost(c, f, token)
+		case tokenArgsChanged(c, sts, f):
 			reportTokenArgsChanged(c, f, token)
-		} else {
+		default:
 			r.reportTemplateChanged(c, f, target)
 		}
 		return false, nil
@@ -418,6 +432,38 @@ func reportTokenArgsChanged(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestart
 	setScaleDegraded(c, reasonFullRestartFailed, msg)
 }
 
+// reportTokenArgsLost says how to go on after tokenArgsLost. note is why the token of the spec is not used yet.
+func (r *ArcadeDBClusterReconciler) reportTokenArgsLost(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState, note *restartNote) {
+	r.failLate(c, f)
+	putBack := "put the token arguments back into ha.extraArgs"
+	if c.Spec.HA.ClusterToken != nil {
+		putBack += ", in place of ha.clusterToken,"
+	}
+	msg := "the token arguments of the full restart are neither in ha.extraArgs nor in the pod template, which stays as it is, and no member is stopped. "
+	reason, annotation := reasonFullRestart, "set the annotation "+security.AnnotationAllowFullRestart+": \"true\""
+	switch {
+	case !f.Failed && f.Revision != "":
+		// The template stays from the record of the revision on, so the operator does not write them there.
+		both := "put the token arguments back into both ha.extraArgs and the pod template"
+		if c.Spec.HA.ClusterToken != nil {
+			both += ", and remove ha.clusterToken"
+		}
+		msg += "For the restart to go on, " + both + fmt.Sprintf(". It fails after the step timeout of %s, and then the annotation %s allows another one",
+			stepTimeout(c), security.AnnotationAllowFullRestart)
+	case !f.Failed:
+		msg += "For the restart to go on, " + putBack + fmt.Sprintf(" before the step timeout of %s", stepTimeout(c))
+	case tokenUnusable(note):
+		reason = reasonFullRestartFailed
+		msg += "The full restart has failed. To start another one, " + putBack + " or make the token that the spec asks for usable, see " +
+			v1alpha1.ConditionProgressing + " (" + note.reason + "), and then " + annotation
+	default:
+		reason = reasonFullRestartFailed
+		msg += "The full restart has failed. To start another one, with the token that the spec asks for, " + annotation
+	}
+	setUpgrading(c, metav1.ConditionTrue, reason, "full restart for "+changeName(f.Kind)+": "+msg)
+	setScaleDegraded(c, reasonFullRestartTokenMissing, msg)
+}
+
 // failLate marks the restart as failed once its step has taken longer than the step timeout.
 func (r *ArcadeDBClusterReconciler) failLate(c *v1alpha1.ArcadeDBCluster, f *v1alpha1.FullRestartState) {
 	if r.now().After(f.StartedAt.Add(stepTimeout(c))) {
@@ -436,6 +482,38 @@ func restartCarried(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) bool {
 	return apiequality.Semantic.DeepEqual(want, have)
 }
 
+// annotationKeptToken is on the StatefulSet while a full restart keeps the token arguments that its template has, because the spec
+// has none any more. The value is the generation that the operator wrote them, or anything after them, with: it goes with that
+// write, so none can be lost without the other, and a template that somebody else changed since has another generation.
+const annotationKeptToken = "arcadedb.com/kept-token-generation"
+
+// markKeptToken sets annotationKeptToken for the update of live to sts, and removes it once the restart does not need it.
+func (r *ArcadeDBClusterReconciler) markKeptToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live, sts *appsv1.StatefulSet, forRestart bool) error {
+	f := c.Status.FullRestart
+	keeps := f != nil && f.Revision == "" && runsTokenArgs(c) &&
+		(forRestart && len(statusTokenArgs(c)) == 0 || !forRestart && keptToken(live))
+	if !keeps {
+		delete(sts.Annotations, annotationKeptToken)
+		return nil
+	}
+	// Only the API server knows whether the update makes a new generation: the defaults it fills in are no change. The real update
+	// is made from the same resourceVersion, so it gets the generation of the dry run or a conflict.
+	would := sts.DeepCopy()
+	if err := r.Update(ctx, would, client.DryRunAll); err != nil {
+		return fmt.Errorf("find the next generation: %w", statefulSetError(c, err, live, sts))
+	}
+	if sts.Annotations == nil {
+		sts.Annotations = map[string]string{}
+	}
+	sts.Annotations[annotationKeptToken] = strconv.FormatInt(would.Generation, 10)
+	return nil
+}
+
+// keptToken reports whether the template is the one that a full restart wrote with the token arguments it keeps.
+func keptToken(sts *appsv1.StatefulSet) bool {
+	return sts.Annotations[annotationKeptToken] == strconv.FormatInt(sts.Generation, 10)
+}
+
 // restartSettings returns the settings that the template of a full restart has to have, and those that it has.
 func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want, have resources.Settings) {
 	want, have = resources.InUse(c, nil), resources.TemplateSettings(&sts.Spec.Template.Spec)
@@ -443,8 +521,9 @@ func restartSettings(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet) (want
 		want.TLSSecret = ""
 	}
 	want.TokenArgs = statusTokenArgs(c)
-	if f := c.Status.FullRestart; f != nil && !f.Failed && f.Revision == "" {
-		// As reconcileSecurity renders it. Nobody has stopped yet, so every member starts on this template.
+	if f := c.Status.FullRestart; f != nil && f.Revision == "" && (!f.Failed || keptToken(sts)) {
+		// As reconcileSecurity renders it, or rendered it before the restart failed. Nobody has stopped yet, so every member starts
+		// on this template.
 		want.TokenArgs = restartTokenArgs(c, sts)
 	}
 	return want, have

@@ -32,6 +32,13 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial/tlstest"
 )
 
+// withGate asks for a backup before an upgrade, and for another image: the gate closes, and nothing runs the backup.
+func withGate(c *v1alpha1.ArcadeDBCluster) {
+	c.Spec.Backup = &v1alpha1.BackupDefaults{Destination: v1alpha1.S3Destination{Bucket: "gate-bucket", CredentialsSecretRef: "gate-keys"}}
+	c.Spec.UpgradePolicy.PreUpgradeBackup = true
+	c.Spec.Image = otherImage
+}
+
 var _ = Describe("Full restart", func() {
 	var e *tlsEnv
 	BeforeEach(func() { e = newTLSEnv() })
@@ -481,12 +488,6 @@ var _ = Describe("Full restart", func() {
 		Expect(e.condition("Degraded").Status).To(Equal(metav1.ConditionFalse))
 	})
 
-	// withGate asks for a backup before an upgrade, and for another image: the gate closes, and nothing runs the backup.
-	withGate := func(c *v1alpha1.ArcadeDBCluster) {
-		c.Spec.Backup = &v1alpha1.BackupDefaults{Destination: v1alpha1.S3Destination{Bucket: "gate-bucket", CredentialsSecretRef: "gate-keys"}}
-		c.Spec.UpgradePolicy.PreUpgradeBackup = true
-		c.Spec.Image = otherImage
-	}
 	// expire lets the certificate in use expire, so that the operator reaches no member, and puts a good one into the source.
 	expire := func() {
 		GinkgoHelper()
