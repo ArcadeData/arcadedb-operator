@@ -1795,6 +1795,49 @@ var _ = Describe("Cluster token", func() {
 		})
 	}
 
+	It("does not create a deleted StatefulSet with an argument that came after a failed restart to another token", func() {
+		running(withGenerated)
+		setUserToken(userTokenA)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withUserSecret(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.while(func() bool { return e.get().Status.FullRestart == nil }, e.reconcile)
+		e.now = e.now.Add(11 * time.Minute)
+		e.reconcile()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ClusterToken = nil
+			withArg(argB)(c)
+		})
+		deleteStatefulSet(false)
+		e.reconcile()
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).NotTo(ContainElement(argB))
+		for range 4 {
+			e.tick()
+		}
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).NotTo(ContainElement(argB))
+		for name, p := range e.pods() {
+			Expect(tokenArgs(p.Spec)).NotTo(ContainElement(argB), name)
+		}
+	})
+
+	It("keeps other runs away from the backup before an upgrade while the StatefulSet waits", func() {
+		running(withArg(argA))
+		lose()
+		c := e.get()
+		own := v1alpha1.RunRef{Kind: kindBackup, Name: "own", UID: "o"}
+		other := v1alpha1.RunRef{Kind: kindRestore, Name: e.name + "-restore", UID: "r"}
+		Expect(first(runBlocked(c, other))).To(BeEmpty())
+		c.Status.PreUpgrade = &v1alpha1.PreUpgradeState{Image: otherImage, BackupName: own.Name, BackupUID: own.UID, Phase: v1alpha1.PreUpgradeBackup}
+		Expect(first(runBlocked(c, own))).To(BeEmpty())
+		Expect(first(runBlocked(c, other))).To(Equal("WaitingForUpgrade"))
+		c.Status.PreUpgrade.Phase = v1alpha1.PreUpgradeReady
+		Expect(first(runBlocked(c, other))).To(Equal("WaitingForUpgrade"))
+		c.Status.PreUpgrade.Phase = v1alpha1.PreUpgradePaused
+		Expect(first(runBlocked(c, other))).To(BeEmpty())
+	})
+
 	It("keeps a template that was repaired to the argument of the spec when the only member runs another", func() {
 		e.create(1, withArg(argA))
 		e.settle()
@@ -1854,6 +1897,9 @@ func TestCreatedReplicas(t *testing.T) {
 		}
 	}
 }
+
+// first is the reason of runBlocked.
+func first(reason, _ string) string { return reason }
 
 func TestPodTokenArgs(t *testing.T) {
 	now := time.Now()

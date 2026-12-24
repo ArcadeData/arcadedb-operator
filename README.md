@@ -369,7 +369,8 @@ a full restart. If that token cannot be used, or if a full restart was recorded 
 arguments, the StatefulSet is not created, and `Degraded` has the reason `ClusterTokenMissing` and says what to do. A
 full restart that waits like this fails after the step timeout. If it has not stopped the members yet, it then goes on
 only with the annotation `arcadedb.com/allow-full-restart: "true"`. Backups and restores can start meanwhile, once a
-full restart has failed, and a recorded upgrade or scale-down goes on after them.
+full restart has failed, and a recorded upgrade or scale-down goes on after them. Only the
+[backup before an upgrade](#backup-before-an-upgrade) still goes first, and the other runs then wait for its upgrade.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
