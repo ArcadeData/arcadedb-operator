@@ -73,12 +73,14 @@ func (r *ArcadeDBClusterReconciler) removeFromGroup(ctx context.Context, c *v1al
 		return removal, nil
 	}
 	peers, err = r.leaderPeers(ctx, c, cl)
-	switch {
-	case err != nil:
+	if err != nil {
 		removal.waits = peersUnreadable(leader, err)
-	case peerListed(peers, pod, peerID):
+		return removal, nil
+	}
+	// The leader may list the pod twice, under the id that was removed and the one that the member reports.
+	if _, listed = resolvePeerID(c, peers, pod); listed || peerListed(peers, pod, peerID) {
 		removal.waits = fmt.Sprintf("leader %s still lists it", leader)
-	default:
+	} else {
 		removal.gone = true
 	}
 	return removal, nil
@@ -134,8 +136,10 @@ func resolvePeerID(c *v1alpha1.ArcadeDBCluster, peers []arcade.Peer, pod string)
 	return "", false
 }
 
-// leaderPeers returns the peers the leader lists, only when the list names the
-// leader itself: a list that does not cannot prove that a pod is gone.
+// leaderPeers returns the peers the leader lists, only when it still leads and
+// the list names the leader itself: another list cannot prove that a pod is gone.
+// A server whose Raft restarts in place lists the peers it was started with, and
+// a member that a scale-up added is not among them.
 func (r *ArcadeDBClusterReconciler) leaderPeers(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient) ([]arcade.Peer, error) {
 	leader := c.Status.Leader
 	if leader == "" || cl == nil {
@@ -147,6 +151,9 @@ func (r *ArcadeDBClusterReconciler) leaderPeers(ctx context.Context, c *v1alpha1
 	if err != nil {
 		logf.FromContext(ctx).Info("cannot read the leader's peers", "leader", leader, "error", err.Error())
 		return nil, err
+	}
+	if !m.IsLeader {
+		return nil, fmt.Errorf("%s does not lead any more", leader)
 	}
 	if !listsHost(m.Peers, leader) {
 		return nil, fmt.Errorf("the peers of %s do not list %s itself", leader, leader)

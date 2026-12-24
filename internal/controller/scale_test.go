@@ -142,6 +142,35 @@ func (l *lookupFailer) reset() {
 	l.mu.Unlock()
 }
 
+// deposedLeader answers as a server does whose Raft restarts in place, from the given Status call of a reconcile on: it does
+// not lead, and lists the peers it was started with. It refuses to remove a peer when refuses is set.
+type deposedLeader struct {
+	*arcade.Fake
+	endpoint string
+	declared []arcade.Peer
+	from     int
+	refuses  bool
+	calls    int
+}
+
+func (d *deposedLeader) Status(ctx context.Context, endpoint string) (*arcade.Member, error) {
+	m, err := d.Fake.Status(ctx, endpoint)
+	if err != nil || endpoint != d.endpoint {
+		return m, err
+	}
+	if d.calls++; d.calls >= d.from {
+		m.IsLeader, m.LeaderID, m.Peers = false, "", d.declared
+	}
+	return m, nil
+}
+
+func (d *deposedLeader) RemovePeer(ctx context.Context, endpoint, peerID string) error {
+	if err := d.Fake.RemovePeer(ctx, endpoint, peerID); err != nil || !d.refuses {
+		return err
+	}
+	return fmt.Errorf("%s is not the leader", endpoint)
+}
+
 var _ = Describe("ArcadeDBCluster scaling", func() {
 	var (
 		name      string
@@ -1073,5 +1102,63 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
 		Expect(get().Status.ScaleDown).To(BeNil())
 		Expect(strings.Join(events(), "|")).To(ContainSubstring(fmt.Sprintf("Normal RemovePeer Removed peer %s (%s) from the Raft group", pod(2), pod(2))))
+	})
+	// The Status calls to the leader in a reconcile: the observation, the count of the listed members, and one lookup before
+	// and one after the request.
+	DescribeTable("does not take the list of a server that leads no more for that of the leader",
+		func(from int, refuses bool, asked int) {
+			startCluster(5, 0, nil)
+			d := &deposedLeader{Fake: fake, endpoint: pod(0), from: from, refuses: refuses,
+				declared: []arcade.Peer{{ID: pod(0)}, {ID: pod(1)}, {ID: pod(2)}}}
+			setReplicas(4)
+			reconcileOnce() // records pod-4
+			if asked > 0 {
+				reconcileOnce() // records that the removal is about to be asked for
+			}
+			r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return d, nil }
+			for range 2 {
+				d.calls = 0
+				reconcileOnce()
+				Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+				sd := get().Status.ScaleDown
+				Expect(sd).NotTo(BeNil())
+				Expect(sd.Removing).To(Equal(pod(4)))
+				Expect(sd.Step).To(Equal(stepRemovePeer))
+				Expect(sd.StartedAt.IsZero()).To(Equal(asked == 0))
+			}
+			Expect(removes(fake.CallsSnapshot())).To(Equal(asked))
+			Expect(condition(v1alpha1.ConditionProgressing).Message).To(ContainSubstring(pod(0) + " does not lead any more"))
+
+			By("it leads again and lists all five")
+			r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil }
+			drive(5, 20)
+			Expect(removes(fake.CallsSnapshot())).To(Equal(asked + 1))
+			Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
+		},
+		Entry("when the members are counted", 2, true, 0),
+		Entry("before the request", 3, true, 0),
+		Entry("after the request", 4, false, 2),
+	)
+
+	It("goes on until the leader lists no peer of the member under any id", func() {
+		const reported = "raft-own"
+		startCluster(3, 0, nil)
+		simulate()
+		fake.Lock()
+		fake.Members[pod(2)].PeerID = reported
+		for _, m := range fake.Members {
+			m.Peers = []arcade.Peer{{ID: pod(0)}, {ID: pod(1)}, {ID: "x", Address: pod(2) + ".headless:2434"}, {ID: reported}}
+		}
+		fake.Unlock()
+		setReplicas(2)
+		reconcileOnce() // records pod-2
+		reconcileOnce() // records that the removal is about to be asked for
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":x"}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)), "the reported id is still in the group")
+
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":x", "remove:" + pod(0) + ":" + reported}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
 	})
 })

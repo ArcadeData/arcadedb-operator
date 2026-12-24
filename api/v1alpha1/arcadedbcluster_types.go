@@ -413,8 +413,8 @@ type ScaleDownState struct {
 	// transferTarget is the pod the leadership was last requested to move to.
 	// +optional
 	TransferTarget string `json:"transferTarget,omitempty"`
-	// startedAt is when the removal of the peer was first requested. The leader must
-	// confirm it before the StatefulSet shrinks; the cluster is Degraded once it has not
+	// startedAt is set, and stored, right before the removal of the peer is first requested.
+	// The leader must confirm the removal before the StatefulSet shrinks; the cluster is Degraded once it has not
 	// for longer than upgradePolicy.stepTimeout.
 	// +optional
 	StartedAt metav1.Time `json:"startedAt,omitzero"`
