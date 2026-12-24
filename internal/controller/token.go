@@ -355,6 +355,29 @@ func podTokenArgs(pods []corev1.Pod, argsRun bool, ofSpec []string) []string {
 	return args
 }
 
+// withoutLeftBehind drops the pods at or above the replicas. A scale-down took them out of the group, and one that is stuck in its
+// deletion, such as on a lost node, was not there for a change of the token since.
+func withoutLeftBehind(pods []corev1.Pod, replicas int32) []corev1.Pod {
+	return slices.DeleteFunc(slices.Clone(pods), func(p corev1.Pod) bool { return ordinalOf(p.Name) >= replicas })
+}
+
+// leftBehind returns the first pod from cur up to want that is still being deleted, on token arguments other than those of the
+// pod template, "" without one. A scale-up over it would make it count as a member again.
+func (r *ArcadeDBClusterReconciler) leftBehind(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cur, want int32) (string, error) {
+	pods, err := r.memberPods(ctx, c)
+	if err != nil {
+		return "", err
+	}
+	args := resources.TemplateSettings(&sts.Spec.Template.Spec).TokenArgs
+	for i := range pods {
+		if o := ordinalOf(pods[i].Name); o >= cur && o < want && !pods[i].DeletionTimestamp.IsZero() &&
+			!slices.Equal(resources.PodTokenArgs(&pods[i]), args) {
+			return pods[i].Name, nil
+		}
+	}
+	return "", nil
+}
+
 // restoreTokenArgs gives a pod template whose token arguments somebody changed those that the members run with, before anything is
 // decided on it: a member that starts with others, or without them, cannot work with the rest. A change of the token in the
 // spec does not come this way: it takes a full restart, and the template keeps the arguments until then. It returns the
@@ -372,6 +395,8 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	if err != nil {
 		return nil, err
 	}
+	// The replicas of a StatefulSet that somebody edited do not say that a member left.
+	pods = withoutLeftBehind(pods, max(replicasOf(live), int32(len(c.Status.Members))))
 	ofSpec := resources.TokenArgs(c.Spec.HA.ExtraArgs)
 	args := podTokenArgs(pods, runsTokenArgs(c), ofSpec)
 	switch {
@@ -440,14 +465,17 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		case len(ofSpec) == 0 && failed && stops:
 			lost = &restartNote{msg: tokenArgsGone + ", and " + allow + goesOn}
 		case len(ofSpec) == 0 && stops:
-			lost = &restartNote{msg: tokenArgsGone + goesOn + fmt.Sprintf(". After the step timeout of %s that takes the annotation %s too",
-				stepTimeout(c), security.AnnotationAllowFullRestart)}
+			lost = &restartNote{msg: tokenArgsGone + goesOn + fmt.Sprintf(". After the step timeout of %s that takes the annotation %s: \"true\" too: "+
+				"set it once the restart has failed, as one that is set earlier is removed", stepTimeout(c), security.AnnotationAllowFullRestart)}
 		case len(ofSpec) == 0:
 			lost = &restartNote{msg: tokenArgsGone}
 		case failed && stops && c.Annotations[security.AnnotationAllowFullRestart] != annotationOn:
 			lost = &restartNote{msg: "the full restart failed before it stopped the members. To create the StatefulSet, " + allow + goesOn}
 		}
 		return ofSpec, lost, nil
+	}
+	if len(c.Status.Members) > 0 {
+		pods = withoutLeftBehind(pods, createdReplicas(c, pods))
 	}
 	if args = podTokenArgs(pods, true, ofSpec); len(args) > 0 {
 		return args, nil, nil
@@ -519,6 +547,12 @@ func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1a
 	}
 	if conflict {
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
+	if f := c.Status.FullRestart; f != nil && !f.Failed && allowanceSet(c) {
+		// Nothing asks for it before the restart has failed. Kept, it would let the restart go on days later.
+		if err := r.removeAnnotations(ctx, c, security.AnnotationAllowFullRestart); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if err := errors.Join(backupsErr, gate.err); err != nil {
 		return ctrl.Result{}, err

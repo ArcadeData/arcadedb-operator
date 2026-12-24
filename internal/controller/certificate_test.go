@@ -103,7 +103,8 @@ func newTLSEnv() *tlsEnv {
 	GinkgoHelper()
 	seq++
 	e := &tlsEnv{
-		name: fmt.Sprintf("tls-%d", seq), now: time.Now().Truncate(time.Second), fake: arcade.NewFake(),
+		// Not "tls-1": in the name of a copy, tls-1-tls-1f1b, that would be there twice, by the chance of the hash.
+		name: fmt.Sprintf("member-%d", seq), now: time.Now().Truncate(time.Second), fake: arcade.NewFake(),
 		rec: record.NewFakeRecorder(1000), ca: tlstest.NewCA(GinkgoTB(), "a"), down: map[int]bool{},
 	}
 	e.key = types.NamespacedName{Namespace: testNamespace, Name: e.name}

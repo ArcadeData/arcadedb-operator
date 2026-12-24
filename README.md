@@ -178,7 +178,8 @@ never restarts existing members.
 Change `spec.replicas`.
 
 - **Up**: the StatefulSet grows; the new members join the Raft group on their own. `Progressing` is `True`
-  (`ScalingUp`) until they are Ready.
+  (`ScalingUp`) until they are Ready. It waits for a pod that an earlier scale-down removed and that is still being
+  deleted, for example on a lost node, when that pod has a token of before in its arguments.
 - **Down**: one member at a time, highest ordinal first, each through the steps recorded in `status.scaleDown` (so an
   operator restart resumes where it stopped): `TransferLeader` (only if it leads) -> `RemovePeer` (through the leader,
   only while the cluster is Available and the remaining Ready members are a majority of the new configuration; the
