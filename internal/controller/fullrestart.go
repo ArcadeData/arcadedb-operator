@@ -205,7 +205,7 @@ func restartWaitsForAllowance(c *v1alpha1.ArcadeDBCluster, moves bool) bool {
 func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, step security.Step, in security.Input) (
 	started bool, err error,
 ) {
-	reason, waits := r.restartWaits(c, s, gate, in)
+	reason, waits := restartWaits(c, s, gate, in)
 	if waits == "" {
 		return true, r.startFullRestart(ctx, c, s, step)
 	}
@@ -240,15 +240,16 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 // runs, the members must stay where they are.
 //
 // After an expiry neither the replacement of a member, the backup before an upgrade nor a scale-down gets anywhere, as nobody can
-// reach the members: the restart goes ahead of them, on the image that the pods have, and they follow. After a failure the backup may still run, and
-// to go past it is up to the user. A scale-down stands still while a full restart is recorded, also a failed one, and follows
+// reach the members: the restart goes ahead of them, with nothing but the settings of TLS and token changed in the pod template
+// while a backup or a replacement holds it, and they follow. After a failure the backup may still run, and to go past it is up to
+// the user. A scale-down stands still while a full restart is recorded, also a failed one, and follows
 // the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
-func (r *ArcadeDBClusterReconciler) restartWaits(c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, in security.Input) (reason, waits string) {
+func restartWaits(c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, in security.Input) (reason, waits string) {
 	switch {
 	case s.live != nil && tokenUnusable(s.tokenNote) && tokenArgsLost(c, s.live):
 		return reasonAsExpected, "a token: the token arguments that the members run on are neither in ha.extraArgs nor in the pod template. " +
 			"Put them back into ha.extraArgs, or make the token of the spec usable, see " + v1alpha1.ConditionProgressing
-	case r.restartHeld(c) && !in.Expired:
+	case restartHeld(c) && !in.Expired:
 		return reasonAsExpected, waitsForNodeReplacement
 	case gate.closed() && !in.Expired:
 		return reasonAsExpected, waitsForImage

@@ -515,6 +515,9 @@ var _ = Describe("Node replacement", func() {
 			e.running(2, replacing)
 			template := e.template()
 			e.lose(1)
+			Expect(e.events()).To(And(ContainSubstring("NodeLost"), ContainSubstring("never"), Not(ContainSubstring("grace period"))))
+			Expect(e.condition("Degraded").Message).NotTo(ContainSubstring("grace period"))
+			e.expectDegraded("NodeLost", "10m0s")
 			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.HA.ExtraArgs = []string{"-Darcadedb.x=1"} })
 			e.pass(5)
 			e.expectDegraded("NodeLost", "never")
@@ -522,6 +525,7 @@ var _ = Describe("Node replacement", func() {
 			e.pass(8)
 			Expect(e.template()).NotTo(Equal(template))
 			Expect(e.claim(1)).NotTo(BeNil())
+			e.expectDegraded("NodeLost", "never", "go on")
 		})
 
 		It("says why no replacement comes, and since when", func() {
@@ -530,7 +534,7 @@ var _ = Describe("Node replacement", func() {
 			e.silent[2] = true
 			e.kube()
 			e.pass(2)
-			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now), "the first look stored that the cluster is not Available")
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now.Add(-time.Minute)))
 			e.expectDegraded("NodeLost", "1 of 3 members are Ready")
 			e.silent[2] = false
 			e.kube()
@@ -694,6 +698,8 @@ var _ = Describe("Node replacement", func() {
 			e.reconcile()
 			Expect(templateImage(e.sts())).To(Equal(testImage))
 			Expect(e.lost()).To(Equal(before))
+			e.expectDegraded("NodeLost", "StatefulSet")
+			Expect(e.condition("Degraded").Message).NotTo(ContainSubstring("is due"))
 		})
 
 		It("writes the settings of a rolling restart that had started, and nothing else", func() {
@@ -729,6 +735,119 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.get().Status.FullRestart).NotTo(BeNil())
 			Expect(e.get().Status.FullRestart.Kind).To(Equal("Expired"))
 			Expect(e.template()).NotTo(Equal(template))
+		})
+
+		DescribeTable("decides on what it sees after a gap, not on the time that has passed", func(back bool) {
+			e.running(3, replacing)
+			template := e.template()
+			e.lose(1)
+			e.edit(image)
+			e.pass(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(2)
+			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeFalse())
+			e.silent[2] = !back
+			e.kube()
+			e.now = e.now.Add(30 * time.Minute)
+			e.restartOperator()
+			e.reconcile()
+			Expect(e.template()).To(Equal(template), "nobody has looked yet")
+			Expect(e.lost()[0].HoldEnded).To(Equal(!back), "judged on what this reconcile saw")
+			e.pass(3)
+			if back {
+				Expect(e.lost()[0].BlockedSince.IsZero()).To(BeTrue())
+				Expect(e.template()).To(Equal(template))
+			} else {
+				Expect(templateImage(e.sts())).To(Equal(otherImage))
+				e.expectDegraded("NodeLost", "go on")
+			}
+		},
+			Entry("the majority is back", true),
+			Entry("the majority is still away", false),
+		)
+
+		It("holds on when the clock jumps", func() {
+			e.running(3, replacing)
+			template := e.template()
+			e.lose(1)
+			e.edit(image)
+			e.pass(1)
+			e.now = e.now.Add(time.Hour)
+			e.pass(3)
+			Expect(e.template()).To(Equal(template))
+		})
+
+		It("goes on counting when a lower ordinal is lost too", func() {
+			e.running(5, replacing)
+			template := e.template()
+			e.lose(3)
+			e.edit(image)
+			e.silent[1], e.silent[2] = true, true
+			e.kube()
+			e.pass(8)
+			since := e.lost()[0].BlockedSince
+			Expect(since.IsZero()).To(BeFalse())
+			e.lose(0)
+			Expect(e.lost()[0].Pod).To(Equal(e.pod(0)))
+			Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			Expect(e.lost()[1].BlockedSince.IsZero()).To(BeTrue())
+			Expect(e.template()).To(Equal(template))
+			e.pass(5)
+			Expect(templateImage(e.sts())).To(Equal(otherImage))
+		})
+
+		It("does not hold again when a lower ordinal is lost after the end of the hold", func() {
+			e.running(5, replacing)
+			e.lose(3)
+			e.silent[1], e.silent[2] = true, true
+			e.kube()
+			e.pass(13)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			e.lose(0)
+			Expect(e.lost()[0].Pod).To(Equal(e.pod(0)))
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			Expect(e.lost()[1].HoldEnded).To(BeFalse())
+			e.silent[1], e.silent[2] = false, false
+			e.kube()
+			e.pass(1)
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeTrue())
+		})
+
+		It("lets the full restart after an expired certificate change the settings only", func() {
+			e.running(3, replacing, e.withTLS)
+			e.lose(1)
+			e.edit(image)
+			change["resources"]()
+			e.pass(1)
+			expiry := e.get().Status.TLS.NotAfter.Time
+			e.now = expiry.Add(time.Hour)
+			e.setSource(e.issue(e.ca, 3, func(o *tlstest.Options) { o.NotAfter = expiry.Add(90 * 24 * time.Hour) }))
+			e.silent[0], e.silent[2] = true, true
+			e.kube()
+			e.tick()
+			before := mounted(e.sts().Spec.Template.Spec)
+			e.annotate(allowFullRestart)
+			e.tick()
+			Expect(e.get().Status.FullRestart).NotTo(BeNil())
+			spec := e.sts().Spec.Template.Spec
+			Expect(mounted(spec)).NotTo(Equal(before))
+			Expect(mounted(spec)).To(Equal(e.get().Status.TLS.SecretName))
+			Expect(templateImage(e.sts())).To(Equal(testImage))
+			Expect(spec.Containers[0].Resources.Requests).NotTo(HaveKeyWithValue(corev1.ResourceCPU, resource.MustParse("123m")))
+		})
+
+		It("does not take the last completed image for a deleted StatefulSet after a full restart", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			c := e.get()
+			c.Status.FullRestart = &v1alpha1.FullRestartState{Kind: kindTemplate, Step: v1alpha1.FullRestartStarting, Revision: "rev-of-before", Failed: true}
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			e.edit(image)
+			Expect(k8sClient.Delete(ctx, e.sts())).To(Succeed())
+			e.reconcile()
+			Expect(templateImage(e.sts())).To(Equal(otherImage))
 		})
 
 		It("lets the backup before an upgrade wait, without an end to its time", func() {

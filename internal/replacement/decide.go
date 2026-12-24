@@ -38,6 +38,10 @@ const (
 	WaitScaleDown   = "ScaleDown"
 	WaitUpgrade     = "Upgrade"
 	WaitFullRestart = "FullRestart"
+	// WaitTooFewMembers never ends by itself: one or two members have no majority without the lost one.
+	WaitTooFewMembers = "TooFewMembers"
+	// WaitStatefulSet is for the caller: nothing goes on while the StatefulSet is missing.
+	WaitStatefulSet = "StatefulSet"
 )
 
 // Steps of status.scaleDown after which the peer is out of the Raft group. The scale-down of the controller has them too.
@@ -49,8 +53,10 @@ const (
 // defaultGracePeriod is that of the CRD, for a cluster that was stored without it.
 const defaultGracePeriod = 10 * time.Minute
 
-// Engaged reports whether a member is lost or being replaced and nothing ends the hold: other changes stand still.
-func Engaged(st *v1alpha1.ArcadeDBClusterStatus, now time.Time, stepTimeout time.Duration) bool {
+// Engaged reports whether a member is lost or being replaced and nothing ends the hold: other changes stand still. That a
+// replacement could not start for too long is recorded in holdEnded and not computed here: after a time in which no operator ran, a
+// blockedSince may be about something that is over.
+func Engaged(st *v1alpha1.ArcadeDBClusterStatus) bool {
 	if st.NodeReplacement != nil {
 		return !st.NodeReplacement.TimedOut
 	}
@@ -58,13 +64,13 @@ func Engaged(st *v1alpha1.ArcadeDBClusterStatus, now time.Time, stepTimeout time
 	if next == nil || slices.ContainsFunc(st.LostMembers, func(m v1alpha1.LostMember) bool { return !m.DroppedAt.IsZero() }) {
 		return false
 	}
-	return next.BlockedSince.IsZero() || !now.After(next.BlockedSince.Add(stepTimeout))
+	return !next.HoldEnded
 }
 
 // HoldsTemplate reports whether the pod template stays as it is, so that the new member is not the first one on another. During
 // an upgrade, or while another member does not run the update revision, the template is new already.
-func HoldsTemplate(st *v1alpha1.ArcadeDBClusterStatus, now time.Time, stepTimeout time.Duration) bool {
-	if st.Upgrade != nil || !Engaged(st, now, stepTimeout) {
+func HoldsTemplate(st *v1alpha1.ArcadeDBClusterStatus) bool {
+	if st.Upgrade != nil || !Engaged(st) {
 		return false
 	}
 	var updated *bool
@@ -154,7 +160,7 @@ func majorityWait(c *v1alpha1.ArcadeDBCluster, pod string) Wait {
 	need := all/2 + 1
 	switch {
 	case all-1 < need:
-		return Wait{Reason: WaitMajority, Message: fmt.Sprintf("the operator never replaces a member of a cluster of %d: the others are no majority", all)}
+		return Wait{Reason: WaitTooFewMembers, Message: fmt.Sprintf("the operator never replaces a member of a cluster of %d: the others are no majority", all)}
 	case ready < need:
 		return Wait{Reason: WaitMajority, Message: fmt.Sprintf("%d of %d members are Ready besides %s, and a majority of %d is needed", ready, all, pod, need)}
 	case !meta.IsStatusConditionTrue(c.Status.Conditions, v1alpha1.ConditionAvailable):

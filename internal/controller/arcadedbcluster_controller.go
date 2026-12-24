@@ -42,6 +42,7 @@ import (
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/security"
 	"github.com/ArcadeData/arcadedb-operator/internal/status"
@@ -214,6 +215,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
 	c.Status = status.Compute(c, obs, r.now())
 	reportAccess(c, problem, obs)
+	r.judgeWait(c, &loss)
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
 	// stored: the schedules are no reason to stop looking after the members.
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
@@ -327,8 +329,8 @@ func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1
 	return false, nil
 }
 
-// applySpec decides on the image and on TLS, and brings the owned objects in line. A lost member holds the pod template, except
-// for a full restart that writes it: that one waited for the member, or its certificate expired. stored is the status as it is stored
+// applySpec decides on the image and on TLS, and brings the owned objects in line. A lost member holds the pod template: a full
+// restart that starts all the same, after an expired certificate, changes only the settings. stored is the status as it is stored
 // after that: the writes in between store all of it, so what is still to be written is counted from them.
 func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (
 	sts *appsv1.StatefulSet, gate upgradeGate, sec securityOutcome, stored *v1alpha1.ArcadeDBClusterStatus, err error,
@@ -361,13 +363,15 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	case sec.keepTemplate:
 		keep = templateImage(live)
 	case sec.writeTemplate:
-		if gate.closed() {
+		if gate.closed() || replacement.HoldsTemplate(&c.Status) {
 			keep, sec.settingsOnly = "", true
 		}
-	case gate.closed() || !r.holdsTemplate(c):
+	case gate.closed() || !replacement.HoldsTemplate(&c.Status):
 	case live == nil:
-		// Only the image can be kept.
-		keep = c.Status.LastCompletedImage
+		// Only the image can be kept. During and after a full restart the members may run a newer one than the last completed.
+		if c.Status.FullRestart == nil {
+			keep = c.Status.LastCompletedImage
+		}
 	case rollUnwritten(c):
 		sec.settingsOnly = true
 	default:
@@ -728,8 +732,8 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 		} else {
 			// Somebody else changed it so much that only the image can be kept. The restart must not get stuck on that.
 			setTemplateImage(desired, templateImage(live))
-			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: the full restart replaces it with that of "+
-				"the spec, and only the image waits for the backup before the upgrade")
+			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: to change the settings of TLS or the token, "+
+				"it is replaced with that of the spec, and only the image waits")
 		}
 	}
 	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage, sec.writeTemplate)

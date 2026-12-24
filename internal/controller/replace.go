@@ -50,6 +50,11 @@ type replaceView struct {
 	unknown       string // for NodeLossUnknown
 	// wait is what the replacement of the next lost member waits for, zero when it is due.
 	wait replacement.Wait
+	// sts, pods and unsure are what the wait was decided on: unsure are the members that could not be judged. sts is nil when
+	// nothing was looked at.
+	sts    *appsv1.StatefulSet
+	pods   *upgradeView
+	unsure map[string]bool
 }
 
 // detectLoss brings lostMembers up to date and records a start, in one write of the status before anything else.
@@ -63,21 +68,19 @@ func (r *ArcadeDBClusterReconciler) detectLoss(ctx context.Context, c *v1alpha1.
 		c.Status.LostMembers = nil
 	} else {
 		sts, err := r.liveStatefulSet(ctx, c)
-		if err != nil || sts == nil {
-			return v, false, err
-		}
-		pods, err := r.upgradeView(ctx, c, sts, sts.Status.UpdateRevision)
 		if err != nil {
 			return v, false, err
 		}
-		unsure := r.findLost(ctx, c, pods, &v)
-		others := othersOf(c, sts, pods)
-		var next string
-		next, v.wait = replacement.MayStart(c, others, r.now())
-		if next != "" && (!v.known || unsure[next]) {
-			v.wait = replacement.Wait{Reason: reasonNodeLossUnknown, Message: v.unknown}
+		if sts == nil {
+			v.wait = replacement.Wait{Reason: replacement.WaitStatefulSet, Message: "the StatefulSet is missing", Holds: true}
+			return v, false, nil
 		}
-		r.noteWait(c, others, next, v.wait)
+		if v.pods, err = r.upgradeView(ctx, c, sts, sts.Status.UpdateRevision); err != nil {
+			return v, false, err
+		}
+		v.sts = sts
+		v.unsure = r.findLost(ctx, c, v.pods, &v)
+		r.noteWait(c, &v)
 		// A start belongs here: next with a zero v.wait is due.
 	}
 	if apiequality.Semantic.DeepEqual(before, c.Status.LostMembers) {
@@ -89,8 +92,11 @@ func (r *ArcadeDBClusterReconciler) detectLoss(ctx context.Context, c *v1alpha1.
 	for i := range c.Status.LostMembers {
 		m := &c.Status.LostMembers[i]
 		if !slices.ContainsFunc(before, func(b v1alpha1.LostMember) bool { return b.Pod == m.Pod && b.Node == m.Node }) {
-			r.event(c, corev1.EventTypeWarning, reasonNodeLost, fmt.Sprintf("%s. The grace period before its replacement ends at %s",
-				describeLoss(m), describeTime(replacement.GraceEnds(c, m))))
+			msg := "The grace period before its replacement ends at " + describeTime(replacement.GraceEnds(c, m))
+			if v.wait.Reason == replacement.WaitTooFewMembers {
+				msg = "It is not replaced: " + v.wait.Message
+			}
+			r.event(c, corev1.EventTypeWarning, reasonNodeLost, describeLoss(m)+". "+msg)
 		}
 	}
 	return v, false, nil
@@ -201,20 +207,47 @@ func othersOf(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, pods *upgrad
 	return others
 }
 
-// noteWait keeps what the hold rests on in the entries: the last answer about the other members, and since when the replacement of
-// next has been waiting for something that ends the hold.
-func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, others replacement.Others, next string, wait replacement.Wait) {
+// noteWait finds out what the replacement of the next lost member waits for, and keeps what the hold rests on in the entries: the
+// last answer about the other members, and since when the wait is for something that ends the hold. When another member is next
+// than before, a block that lasts did not start anew.
+func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
+	others := othersOf(c, v.sts, v.pods)
+	var next string
+	next, v.wait = replacement.MayStart(c, others, r.now())
+	if next != "" && (!v.known || v.unsure[next]) {
+		v.wait = replacement.Wait{Reason: reasonNodeLossUnknown, Message: v.unknown}
+	}
+	blocked := v.wait.Reason != "" && !v.wait.Holds
+	since, ended := r.metaNow(), false
+	for _, m := range c.Status.LostMembers {
+		// Only one entry has it.
+		if !m.BlockedSince.IsZero() {
+			since, ended = m.BlockedSince, m.HoldEnded
+		}
+	}
 	for i := range c.Status.LostMembers {
 		m := &c.Status.LostMembers[i]
 		if others.Updated != nil {
 			m.OthersUpdated = others.Updated
 		}
-		switch blocked := m.Pod == next && wait.Reason != "" && !wait.Holds; {
-		case !blocked:
-			m.BlockedSince = metav1.Time{}
-		case m.BlockedSince.IsZero():
-			m.BlockedSince = r.metaNow()
+		m.BlockedSince, m.HoldEnded = metav1.Time{}, false
+		if blocked && m.Pod == next {
+			m.BlockedSince, m.HoldEnded = since, ended
 		}
+	}
+}
+
+// judgeWait looks at the wait again once the members were observed, and ends the hold when it is one that has lasted too long. The
+// next reconcile acts on that. detectLoss cannot say so: it decides on the stored conditions, which are those of before an
+// operator that was down, and a template that is written cannot be taken back.
+func (r *ArcadeDBClusterReconciler) judgeWait(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
+	if v.sts == nil {
+		return
+	}
+	r.noteWait(c, v)
+	for i := range c.Status.LostMembers {
+		m := &c.Status.LostMembers[i]
+		m.HoldEnded = m.HoldEnded || !m.BlockedSince.IsZero() && r.now().After(m.BlockedSince.Add(stepTimeout(c)))
 	}
 }
 
@@ -234,6 +267,8 @@ func (r *ArcadeDBClusterReconciler) reportLoss(c *v1alpha1.ArcadeDBCluster, v re
 			parts = append(parts, "The replacement of "+next.Pod+" is due")
 		case v.wait.Reason == replacement.WaitGracePeriod:
 			parts = append(parts, next.Pod+" is replaced after the grace period, at "+describeTime(grace))
+		case v.wait.Reason == replacement.WaitTooFewMembers:
+			parts = append(parts, next.Pod+" is not replaced: "+v.wait.Message)
 		case r.now().Before(grace):
 			parts = append(parts, fmt.Sprintf("%s is not replaced before %s, the end of the grace period, and not while this lasts: %s",
 				next.Pod, describeTime(grace), v.wait.Message))
@@ -246,7 +281,12 @@ func (r *ArcadeDBClusterReconciler) reportLoss(c *v1alpha1.ArcadeDBCluster, v re
 				parts = append(parts, v.unknown)
 			}
 		}
-		if r.holdsTemplate(c) {
+		switch {
+		case next.HoldEnded:
+			parts = append(parts, "Changes that wait for the replacement go on, as it could not start for longer than "+stepTimeout(c).String())
+		case replacement.HoldsTemplate(&c.Status) && !next.BlockedSince.IsZero():
+			parts = append(parts, "The pod template stays as it is, and changes of it wait. They go on once this has lasted for "+stepTimeout(c).String())
+		case replacement.HoldsTemplate(&c.Status):
 			parts = append(parts, "Until then the pod template stays as it is, and changes of it wait")
 		}
 		msg = strings.Join(parts, ". ")
@@ -266,15 +306,10 @@ func describeLoss(m *v1alpha1.LostMember) string {
 
 func describeTime(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
-// holdsTemplate reports whether the pod template stays as it is for a lost member.
-func (r *ArcadeDBClusterReconciler) holdsTemplate(c *v1alpha1.ArcadeDBCluster) bool {
-	return replacement.HoldsTemplate(&c.Status, r.now(), stepTimeout(c))
-}
-
 // restartHeld reports whether a roll or a full restart waits for a lost member, or for one that is being replaced.
-func (r *ArcadeDBClusterReconciler) restartHeld(c *v1alpha1.ArcadeDBCluster) bool {
+func restartHeld(c *v1alpha1.ArcadeDBCluster) bool {
 	n := c.Status.NodeReplacement
-	return r.holdsTemplate(c) || n != nil && !n.TimedOut
+	return replacement.HoldsTemplate(&c.Status) || n != nil && !n.TimedOut
 }
 
 // rollUnwritten reports whether a change of TLS is recorded that the pod template does not have yet: the operator stopped, or lost a

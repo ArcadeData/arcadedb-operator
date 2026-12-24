@@ -63,6 +63,11 @@ type LostMember struct {
 	// +optional
 	BlockedSince metav1.Time `json:"blockedSince,omitzero"`
 
+	// holdEnded is true once the replacement could not start for longer than upgradePolicy.stepTimeout, so changes that
+	// wait for it go on.
+	// +optional
+	HoldEnded bool `json:"holdEnded,omitempty"`
+
 	// droppedAt is when the last attempt to replace the member was dropped, until the next one starts.
 	// +optional
 	DroppedAt metav1.Time `json:"droppedAt,omitzero"`

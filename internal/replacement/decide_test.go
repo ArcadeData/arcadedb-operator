@@ -46,8 +46,12 @@ func lost(pod string, change ...func(*v1alpha1.LostMember)) v1alpha1.LostMember 
 	return m
 }
 
-func blocked(d time.Duration) func(*v1alpha1.LostMember) {
-	return func(m *v1alpha1.LostMember) { m.BlockedSince = ago(d) }
+func blocked(m *v1alpha1.LostMember) { m.BlockedSince = ago(24 * time.Hour) }
+
+// ended has been blocked for too long, as somebody has recorded.
+func ended(m *v1alpha1.LostMember) {
+	blocked(m)
+	m.HoldEnded = true
 }
 
 func dropped(m *v1alpha1.LostMember) { m.DroppedAt = ago(time.Minute) }
@@ -64,21 +68,21 @@ func TestEngaged(t *testing.T) {
 		{name: "lost", lost: []v1alpha1.LostMember{lost(db1)}, want: true},
 		{name: "being replaced", record: running, want: true},
 		{name: "being replaced, with everything else against it", record: running,
-			lost: []v1alpha1.LostMember{lost(db1, blocked(time.Hour)), lost(db2, dropped)}, want: true},
+			lost: []v1alpha1.LostMember{lost(db1, ended), lost(db2, dropped)}, want: true},
 		{name: "timed out", record: late},
 		{name: "timed out, and another one lost", record: late, lost: []v1alpha1.LostMember{lost(db2)}},
 		{name: "dropped", lost: []v1alpha1.LostMember{lost(db1, dropped)}},
 		{name: "another one dropped", lost: []v1alpha1.LostMember{lost(db1), lost(db2, dropped)}},
-		{name: "blocked for the step timeout", lost: []v1alpha1.LostMember{lost(db1, blocked(limit))}, want: true},
-		{name: "blocked for longer", lost: []v1alpha1.LostMember{lost(db1, blocked(limit+time.Second))}},
-		{name: "only the next one is blocked for longer",
-			lost: []v1alpha1.LostMember{lost("db-10", blocked(time.Hour)), lost("db-9")}, want: true},
-		{name: "the lowest ordinal is blocked for longer",
-			lost: []v1alpha1.LostMember{lost("db-10"), lost("db-9", blocked(time.Hour))}},
+		{name: "blocked, for however long", lost: []v1alpha1.LostMember{lost(db1, blocked)}, want: true},
+		{name: "ended", lost: []v1alpha1.LostMember{lost(db1, ended)}},
+		{name: "ended for one that is not the next",
+			lost: []v1alpha1.LostMember{lost("db-10", ended), lost("db-9")}, want: true},
+		{name: "ended for the lowest ordinal",
+			lost: []v1alpha1.LostMember{lost("db-10"), lost("db-9", ended)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &v1alpha1.ArcadeDBClusterStatus{NodeReplacement: tc.record, LostMembers: tc.lost}
-			NewWithT(t).Expect(Engaged(st, now, limit)).To(Equal(tc.want))
+			NewWithT(t).Expect(Engaged(st)).To(Equal(tc.want))
 		})
 	}
 }
@@ -108,7 +112,7 @@ func TestHoldsTemplate(t *testing.T) {
 			Upgrade: upgrade, NodeReplacement: &v1alpha1.NodeReplacementState{Pod: db1, OthersUpdated: new(true)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			NewWithT(t).Expect(HoldsTemplate(&tc.st, now, limit)).To(Equal(tc.want))
+			NewWithT(t).Expect(HoldsTemplate(&tc.st)).To(Equal(tc.want))
 		})
 	}
 }
@@ -163,8 +167,8 @@ func TestMayStart(t *testing.T) {
 		{name: "none lost", c: cluster(3)},
 		{name: "three members, two Ready", c: cluster(3, db0), others: yes, pod: db0},
 		{name: "five members, two lost, in any order", c: cluster(5, "db-3", db1), others: yes, pod: db1},
-		{name: "one member", c: cluster(1, db0), pod: db0, reason: WaitMajority, msg: "never"},
-		{name: "two members", c: cluster(2, db0), others: yes, pod: db0, reason: WaitMajority, msg: "never"},
+		{name: "one member", c: cluster(1, db0), pod: db0, reason: WaitTooFewMembers, msg: "never"},
+		{name: "two members", c: cluster(2, db0), others: yes, pod: db0, reason: WaitTooFewMembers, msg: "never"},
 		{name: "five members, three lost", c: cluster(5, db1, db2, "db-3"), others: yes, pod: db1, reason: WaitMajority, msg: "2 of 5"},
 		{name: "not Available", c: cluster(3, db0), others: yes, pod: db0, reason: WaitMajority, msg: "not Available",
 			change: []func(*v1alpha1.ArcadeDBCluster){func(c *v1alpha1.ArcadeDBCluster) { c.Status.Conditions = nil }}},

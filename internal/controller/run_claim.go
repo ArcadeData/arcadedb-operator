@@ -75,22 +75,12 @@ func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBClu
 	return runs, nil
 }
 
-// blocked returns why ref may not hold the claim on the cluster now, or "". This is the only place that decides it. The backup
-// before an upgrade waits for a lost member, as the upgrade does: it is the newest state before it. When the StatefulSet waits for
-// its token nothing can replace the member.
-func (r *RunReconciler) blocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {
-	if c.Status.ActiveRun == nil && ownBackup(c, ref) && !waitsForLostToken(&c.Status) &&
-		replacement.Engaged(&c.Status, r.Now(), stepTimeout(c)) {
-		return reasonWaitingForNodeReplacement, "waiting for " + waitsForNodeReplacement
-	}
-	return runBlocked(c, ref)
-}
-
 // runBlocked returns why ref may not hold the claim on the cluster now, or "": another run holds it, pods are being
 // removed, upgraded or restarted all at once, or such a change waits for the run before this one and goes first, so that a queue of runs cannot
 // hold it up. A paused upgrade restarts nothing, so it does not block, and neither does an upgrade or a scale-down while the
 // StatefulSet waits for its token: see waitForLostToken. The backup before an upgrade goes ahead of both the
-// upgrade and every other run. Only blocked calls it, with what takes a clock to decide.
+// upgrade and every other run. It waits for a lost member as the upgrade does, unless the StatefulSet waits for its token: nothing
+// can replace the member then. This is the only place that decides it.
 func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {
 	still := waitsForLostToken(&c.Status)
 	switch {
@@ -99,6 +89,8 @@ func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg s
 	case c.Status.ActiveRun != nil:
 		// ref holds the claim already: what waits, waits for it.
 		return "", ""
+	case ownBackup(c, ref) && !still && replacement.Engaged(&c.Status):
+		return reasonWaitingForNodeReplacement, "waiting for " + waitsForNodeReplacement
 	case c.Status.ScaleDown != nil && !still:
 		return reasonWaitingForScaleDown, "waiting for the scale-down of the cluster to finish"
 	case c.Status.Upgrade != nil && !paused(c) && !still:
@@ -135,7 +127,7 @@ func waitsForRun(c *v1alpha1.ArcadeDBCluster, condition string) bool {
 // the resourceVersion c was read with. An upgrade or a scale-down starts, and a paused upgrade goes on, with such a write
 // too, before it touches a pod: of two that decided on the same read, one gets a conflict, and nothing happens twice.
 func (r *RunReconciler) claimRun(ctx context.Context, c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (bool, error) {
-	if reason, _ := r.blocked(c, ref); reason != "" {
+	if reason, _ := runBlocked(c, ref); reason != "" {
 		return false, nil
 	}
 	if c.Status.ActiveRun != nil {

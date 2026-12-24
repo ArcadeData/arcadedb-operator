@@ -68,6 +68,7 @@ status:
       node: worker-2                 # the value that the volume asks for
       since: "2026-12-24T10:00:00Z"
       blockedSince: null             # since when a replacement cannot start, see "The template of the new member"
+      holdEnded: false               # that has lasted longer than stepTimeout: what waits goes on
       droppedAt: null                # when the last attempt was dropped, until the next one starts
   nodeReplacement:                   # the replacement under way
     pod: db-1
@@ -154,7 +155,8 @@ If several members are lost, the lowest ordinal goes first and the next one wait
 With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a new
 image or on new settings, the **whole** pod template stays as it is from the moment a member is lost until the replacement is
 over, and a roll or a full restart for TLS or the token waits (`stepWaits`, `restartWaits`). The exception is a full restart
-after an expired certificate. This applies only while no upgrade is recorded and every other member runs the update revision.
+after an expired certificate, which writes only the settings of TLS and token: a held image or other change comes after the
+replacement. This applies only while no upgrade is recorded and every other member runs the update revision.
 
 Without the second condition, the template is new already although no upgrade is recorded, as the upgrade waits for a backup
 or a scale-down. To hold it would not help, and would keep back a fix of a broken image. The new member then starts on the
@@ -165,7 +167,9 @@ The hold must not keep back the change that would repair the cluster, so it ends
 - **The replacement was dropped** (`droppedAt`): until the next attempt starts, whatever waited goes first.
 - **The replacement cannot start** by any condition above, other than the grace period or a backup or restore that runs, for
   longer than `stepTimeout`, counted from `blockedSince`. A readiness probe that fails once, one failed read of the nodes or an
-  election does not end it, because a template that is written cannot be taken back.
+  election does not end it, because a template that is written cannot be taken back. For the same reason the end is not computed
+  from the clock: a reconcile that has observed the members and still finds the block records it as `holdEnded`, and the next one
+  writes the template. So an old `blockedSince` after a time without an operator ends nothing.
   Waiting for the replacement of another member does not count either: the hold stays while any recorded replacement has not
   timed out.
 - **A full restart has failed** and the other members do not run the update revision: at once, as only a restart gets on.
