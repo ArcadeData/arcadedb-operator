@@ -330,8 +330,9 @@ func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1
 }
 
 // applySpec decides on the image and on TLS, and brings the owned objects in line. A lost member holds the pod template: a full
-// restart that starts all the same, after an expired certificate, changes only the settings. stored is the status as it is stored
-// after that: the writes in between store all of it, so what is still to be written is counted from them.
+// restart that started all the same, after an expired certificate, has recorded that it changes only the settings. stored is
+// the status as it is stored after that: the writes in between store all of it, so what is still to be written is counted from
+// them.
 func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (
 	sts *appsv1.StatefulSet, gate upgradeGate, sec securityOutcome, stored *v1alpha1.ArcadeDBClusterStatus, err error,
 ) {
@@ -363,7 +364,7 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	case sec.keepTemplate:
 		keep = templateImage(live)
 	case sec.writeTemplate:
-		if gate.closed() || replacement.HoldsTemplate(&c.Status) {
+		if gate.closed() || c.Status.FullRestart.SettingsOnly {
 			keep, sec.settingsOnly = "", true
 		}
 	case gate.closed() || !replacement.HoldsTemplate(&c.Status):

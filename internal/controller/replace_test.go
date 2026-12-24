@@ -831,11 +831,50 @@ var _ = Describe("Node replacement", func() {
 			e.annotate(allowFullRestart)
 			e.tick()
 			Expect(e.get().Status.FullRestart).NotTo(BeNil())
-			spec := e.sts().Spec.Template.Spec
-			Expect(mounted(spec)).NotTo(Equal(before))
-			Expect(mounted(spec)).To(Equal(e.get().Status.TLS.SecretName))
-			Expect(templateImage(e.sts())).To(Equal(testImage))
-			Expect(spec.Containers[0].Resources.Requests).NotTo(HaveKeyWithValue(corev1.ResourceCPU, resource.MustParse("123m")))
+			held := func(when string) {
+				GinkgoHelper()
+				spec := e.sts().Spec.Template.Spec
+				Expect(mounted(spec)).NotTo(Equal(before), when)
+				Expect(mounted(spec)).To(Equal(e.get().Status.TLS.SecretName), when)
+				Expect(templateImage(e.sts())).To(Equal(testImage), when)
+				Expect(spec.Containers[0].Resources.Requests).NotTo(HaveKeyWithValue(corev1.ResourceCPU, resource.MustParse("123m")), when)
+			}
+			held("when the restart starts")
+			e.tick()
+			held("once the StatefulSet controller has seen the template")
+			for range 3 {
+				e.tick()
+				held("until the revision is recorded")
+			}
+			revision := e.get().Status.FullRestart.Revision
+			Expect(revision).To(Equal(e.sts().Status.UpdateRevision))
+
+			By("failing, as the lost member does not come back")
+			e.silent[0], e.silent[2] = false, false
+			for range 25 {
+				e.pass(1)
+				held("while the restart goes on without the lost member")
+			}
+			f := e.get().Status.FullRestart
+			Expect(f).NotTo(BeNil())
+			Expect(f.Failed).To(BeTrue())
+			Expect(f.Step).To(Equal(v1alpha1.FullRestartStarting))
+			Expect(f.Revision).To(Equal(revision))
+			Expect(e.lost()).To(HaveLen(1))
+		})
+
+		It("writes the whole template for a full restart that was started before the member was lost", func() {
+			e.running(3, replacing)
+			e.edit(image)
+			c := e.get()
+			c.Status.FullRestart = &v1alpha1.FullRestartState{Kind: kindTemplate, Step: v1alpha1.FullRestartStopping, StartedAt: metav1.NewTime(e.now)}
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			e.loseNode(1)
+			e.kube()
+			e.restartOperator()
+			e.reconcile()
+			Expect(e.lost()).To(HaveLen(1))
+			Expect(templateImage(e.sts())).To(Equal(otherImage))
 		})
 
 		It("does not take the last completed image for a deleted StatefulSet after a full restart", func() {

@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/security"
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial"
@@ -240,10 +241,10 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 // runs, the members must stay where they are.
 //
 // After an expiry neither the replacement of a member, the backup before an upgrade nor a scale-down gets anywhere, as nobody can
-// reach the members: the restart goes ahead of them, with nothing but the settings of TLS and token changed in the pod template
-// while a backup or a replacement holds it, and they follow. After a failure the backup may still run, and to go past it is up to
-// the user. A scale-down stands still while a full restart is recorded, also a failed one, and follows
-// the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
+// reach the members: the restart goes ahead of them, and they follow. It changes nothing but the settings of TLS and token in the
+// pod template if a replacement held that when it started, or as long as the backup does. After a failure the backup may still
+// run, and to go past it is up to the user. A scale-down stands still while a full restart is recorded, also a failed one, and
+// follows the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
 func restartWaits(c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, in security.Input) (reason, waits string) {
 	switch {
 	case s.live != nil && tokenUnusable(s.tokenNote) && tokenArgsLost(c, s.live):
@@ -289,6 +290,8 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 	}
 	c.Status.FullRestart = &v1alpha1.FullRestartState{
 		Kind: step.Kind, PreviousTLS: prevTLS, PreviousToken: prevToken, Step: v1alpha1.FullRestartStopping, StartedAt: r.metaNow(),
+		// Recorded, as the template that this restart writes ends the hold: the other members do not run it yet.
+		SettingsOnly: replacement.HoldsTemplate(&c.Status),
 	}
 	c.Status.SecurityRoll, c.Status.Upgrade = nil, nil
 	setUpgrading(c, metav1.ConditionTrue, reasonFullRestart, "a full restart for "+changeName(step.Kind)+" has started")

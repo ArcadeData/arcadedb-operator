@@ -638,6 +638,11 @@ spec:
                       revision is the pod template revision the members start on. It is recorded before a member is stopped, and the
                       pod template stays as it is from then on, until the restart has succeeded or another one replaces it.
                     type: string
+                  settingsOnly:
+                    description: |-
+                      settingsOnly is true when only the settings of TLS and token go into the pod template, as a node replacement holds the
+                      other changes. It is decided when the restart starts.
+                    type: boolean
                   startedAt:
                     description: startedAt is when the current step started.
                     format: date-time

@@ -347,6 +347,11 @@ type FullRestartState struct {
 	// +optional
 	Revision string `json:"revision,omitempty"`
 
+	// settingsOnly is true when only the settings of TLS and token go into the pod template, as a node replacement holds the
+	// other changes. It is decided when the restart starts.
+	// +optional
+	SettingsOnly bool `json:"settingsOnly,omitempty"`
+
 	// startedAt is when the current step started.
 	// +optional
 	StartedAt metav1.Time `json:"startedAt,omitzero"`

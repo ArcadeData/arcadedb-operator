@@ -156,7 +156,9 @@ With `OnDelete`, a pod that is created again gets the newest template. So that a
 image or on new settings, the **whole** pod template stays as it is from the moment a member is lost until the replacement is
 over, and a roll or a full restart for TLS or the token waits (`stepWaits`, `restartWaits`). The exception is a full restart
 after an expired certificate, which writes only the settings of TLS and token: a held image or other change comes after the
-replacement. This applies only while no upgrade is recorded and every other member runs the update revision.
+restart and the replacement. That is recorded when the restart starts (`fullRestart.settingsOnly`) and not judged again, as the
+new template itself ends the hold: the other members do not run it yet.
+The hold applies only while no upgrade is recorded and every other member runs the update revision.
 
 Without the second condition, the template is new already although no upgrade is recorded, as the upgrade waits for a backup
 or a scale-down. To hold it would not help, and would keep back a fix of a broken image. The new member then starts on the
