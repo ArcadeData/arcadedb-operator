@@ -360,8 +360,9 @@ and after a failure another restart takes the annotation. A full restart that ha
 says so.
 
 Outside a full restart, the operator undoes a change of the token arguments in the pod template: it puts back those that most
-members run with, with the Event `ClusterTokenRestored`. When somebody deleted the StatefulSet, it is created again with the token
-arguments of the pods that still run, or else with those in `ha.extraArgs`. If there are neither, and no pod is left, all
+members run with, with the Event `ClusterTokenRestored`. When somebody deleted the StatefulSet, it is created again with the
+members that the cluster had, and a change of `replicas` follows as a normal scale. It gets the token arguments of the pods
+that still run, or else those in `ha.extraArgs`. If there are neither, and no pod is left, all
 members start on the token that the spec asks for, without a full restart. If that token cannot be used, or if a full
 restart was recorded and `ha.extraArgs` has no token arguments, the StatefulSet is not created, and `Degraded` has the reason
 `ClusterTokenMissing` and says what to do. A full restart that waits like this fails after the step timeout. If it has not stopped the

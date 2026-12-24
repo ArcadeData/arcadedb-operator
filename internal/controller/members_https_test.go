@@ -193,7 +193,9 @@ var _ = Describe("Members with HTTPS", func() {
 		c.Status.InitialPeers = c.Spec.Replicas
 		if len(c.Status.Members) == 0 {
 			// It has run before.
-			c.Status.Members = []v1alpha1.MemberStatus{{Pod: name + "-0"}}
+			for i := range c.Spec.Replicas {
+				c.Status.Members = append(c.Status.Members, v1alpha1.MemberStatus{Pod: podName(c, i)})
+			}
 		}
 		c.Status.TLS = &v1alpha1.TLSStatus{SecretName: name + "-tls-1", HTTPS: true}
 		Expect(k8sClient.Status().Update(bg, c)).To(Succeed())

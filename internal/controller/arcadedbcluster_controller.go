@@ -404,6 +404,22 @@ func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1al
 	return nil
 }
 
+// createdReplicas is the number of replicas to create the StatefulSet with: that of the spec for a new cluster, and the members that
+// the cluster has when somebody deleted the StatefulSet. A member that goes leaves the Raft group first, so the way to the
+// replicas of the spec is the scale.
+func createdReplicas(c *v1alpha1.ArcadeDBCluster) int32 {
+	if len(c.Status.Members) == 0 {
+		return c.Spec.Replicas
+	}
+	if sd := c.Status.ScaleDown; sd != nil && (sd.Step == stepShrinkStatefulSet || sd.Step == stepHandlePVC) {
+		if o := ordinalOf(sd.Removing); o > 0 {
+			// It is out of the group already.
+			return o
+		}
+	}
+	return int32(len(c.Status.Members))
+}
+
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
 // the resume of a paused upgrade, the force of a scale-down that finished, and
 // the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it.
@@ -690,6 +706,8 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 	if live == nil {
 		// Replicas is written only here; scaling afterwards belongs to the scale state machine.
 		sts := desired
+		size := createdReplicas(c)
+		sts.Spec.Replicas = &size
 		if keepImage != "" {
 			setTemplateImage(sts, keepImage)
 		}

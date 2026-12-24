@@ -1655,9 +1655,76 @@ var _ = Describe("Cluster token", func() {
 		}
 		Expect(e.get().Status.ScaleDown.Removing).To(Equal(e.pod(2)))
 		Expect(e.get().Status.ScaleDown.StartedAt.IsZero()).To(BeTrue(), "no peer was removed")
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(3)))
 		Expect(e.condition("Progressing").Reason).To(Equal("WaitingForRun"))
 	})
+
+	for _, pods := range []bool{false, true} {
+		It(fmt.Sprintf("creates a deleted StatefulSet with the members of before and scales from there, pods deleted %t", pods), func() {
+			running(withArg(argA))
+
+			By("a scale-down below the majority: refused as always")
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 1 })
+			deleteStatefulSet(pods)
+			for range 4 {
+				e.tick()
+			}
+			Expect(*e.sts().Spec.Replicas).To(Equal(int32(3)))
+			Expect(e.pods()).To(HaveLen(3))
+			Expect(e.condition("Degraded").Reason).To(Equal("BelowMajority"))
+
+			By("a scale-up")
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 })
+			deleteStatefulSet(pods)
+			e.reconcile()
+			e.kube()
+			e.settle()
+			Expect(*e.sts().Spec.Replicas).To(Equal(int32(5)))
+			Expect(e.pods()).To(HaveLen(5))
+		})
+	}
+
+	It("keeps the size while the StatefulSet waits for its token, and scales once it is back", func() {
+		running(withArg(argA))
+		lose()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 1 })
+		e.tick()
+		e.edit(withArgA)
+		for range 4 {
+			e.tick()
+		}
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(3)))
+		Expect(e.condition("Degraded").Reason).To(Equal("BelowMajority"))
+	})
 })
+
+func TestCreatedReplicas(t *testing.T) {
+	const last = "db-2"
+	for _, tc := range []struct {
+		members  int
+		step     string
+		removing string
+		want     int32
+	}{
+		{members: 0, want: 2},
+		{members: 3, want: 3},
+		{members: 3, removing: last, want: 3},
+		{members: 3, step: stepTransferLeader, removing: last, want: 3},
+		{members: 3, step: stepRemovePeer, removing: last, want: 3},
+		{members: 3, step: stepShrinkStatefulSet, removing: last, want: 2},
+		{members: 3, step: stepHandlePVC, removing: last, want: 2},
+		{members: 2, step: stepHandlePVC, removing: last, want: 2},
+	} {
+		c := &v1alpha1.ArcadeDBCluster{Spec: v1alpha1.ArcadeDBClusterSpec{Replicas: 2}}
+		c.Status.Members = make([]v1alpha1.MemberStatus, tc.members)
+		if tc.removing != "" {
+			c.Status.ScaleDown = &v1alpha1.ScaleDownState{TargetReplicas: 2, Removing: tc.removing, Step: tc.step}
+		}
+		if got := createdReplicas(c); got != tc.want {
+			t.Errorf("%d members, removing %q at step %q: got %d, want %d", tc.members, tc.removing, tc.step, got, tc.want)
+		}
+	}
+}
 
 func TestPodTokenArgs(t *testing.T) {
 	now := time.Now()
