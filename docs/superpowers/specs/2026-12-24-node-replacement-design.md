@@ -80,7 +80,8 @@ status:
 ```
 
 `lostMembers` is what the grace period counts from, so it survives a restart of the operator. An entry goes as soon as the
-member is not lost any more, and one that comes back later starts at zero.
+member is not lost any more, and one that comes back later starts at zero. With `enabled: false` the list is cleared, so that
+turning the feature on again never finds a grace period that is over already.
 
 ## Detection
 
@@ -117,12 +118,12 @@ After `gracePeriod`, when all of this holds:
 |---|---|
 | Backup or restore (`status.activeRun`) | Waits for it. It then goes ahead of runs that are Pending, like a scale-down. |
 | Upgrade, paused or not | Starts only between two members: when the upgrade has no current pod, or waits for the lost one. The upgrade then holds still until the replacement is over **(call)**. To wait for its end would deadlock: the upgrade waits for the missing member, and with `pauseOnFailure: false` it never pauses. |
-| Upgrade that has not started, with its backup | Waits from the moment the member is lost, and the pod template keeps the image that runs. |
+| Upgrade that has not started, with its backup | Waits from the moment the member is lost, and the pod template stays as it is. |
 | Scale or full restart that has not started | The replacement goes first, once the grace period is over. A full restart after an expired certificate goes ahead of it. |
 | Scale-down whose peer removal was not requested yet | Takes it back (`status.scaleDown` is cleared). It starts again afterwards, as the spec still asks for it. Without this, a scale-down that waits for one more Ready member would wait forever. The annotation `force-scale-down` is kept for it. See below for how the status tells. |
 | Scale-down of the lost member itself | Leaves it to the scale-down when that can go on, because it removes the same peer. |
 | Scale-down past that point | Waits. |
-| Full restart | Waits. After a failed one, it starts only when every other member runs the current revision of the StatefulSet: a new member with other TLS or token settings could not join. |
+| Full restart | Waits. After a failed one, it starts only when every other member runs the update revision (below): a new member with other TLS or token settings could not join. |
 
 Today a scale-down calls the server before the status says so, and a crash in between hides that a peer may be gone. So the
 scale-down has to store `startedAt` before it asks for the removal. It is taken back only without `startedAt`, and when the
@@ -133,12 +134,16 @@ before a later reconcile has read it back. A run that claims the cluster at the 
 
 If several members are lost, the lowest ordinal goes first and the next one waits until it has caught up.
 
-## The image of the new member
+## The template of the new member
 
-With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a
-new image, the template keeps the running image from the moment a member is lost until the replacement is over, through the
-same hold that a backup before an upgrade uses. This applies only while no upgrade is recorded, and while a replacement can
-start: not without a majority, and not when the nodes cannot be read.
+With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a new
+image or on new settings, the **whole** pod template stays as it is from the moment a member is lost until the replacement is
+over, and a roll or a full restart for TLS or the token waits (`stepWaits`, `restartWaits`). The exception is a full restart
+after an expired certificate. This applies only while no upgrade is recorded, while a replacement can start (not without a
+majority, and not when the nodes cannot be read), and until it has timed out.
+
+The **update revision** is `status.updateRevision` of the StatefulSet, once `status.observedGeneration` has reached its
+generation. `status.currentRevision` does not advance with `OnDelete` and is never used.
 
 During an upgrade the template has the new image already, and the new member starts on it **(call)**. If that image is broken,
 the member does not come back until the image is fixed. That costs nothing more: its old volume is lost either way, and the
@@ -165,9 +170,15 @@ because the claims that prove the loss are gone; the entry in `lostMembers` goes
    creates the claims and the pod again. A pod with another uid is already the new one. One with the recorded uid that has a
    node by now is too: the StatefulSet controller also creates missing claims for a Pending pod.
 4. **WaitForMember.** Done when the pod is Ready, the leader lists the peer, the member follows that leader, and its lag is
-   within `upgradePolicy.maxLag`: the rule by which an upgrade goes on (`settled`), without that of the revision. While the new
-   pod is not Ready and its revision is not the current one of the StatefulSet, delete it, so that a fixed image reaches it:
-   `OnDelete` restarts nothing, and the upgrade cannot get to this pod while it needs it as one of the Ready members.
+   within `upgradePolicy.maxLag`: the rule by which an upgrade goes on (`settled`), without that of the revision. A new pod that cannot
+   start (its image cannot be pulled, it crashes again and again, or no node takes it) and does not have the update revision
+   is deleted, so that a fixed template reaches it: `OnDelete` restarts nothing, and the upgrade cannot get to this pod
+   while it needs it as one of the Ready members. A pod that runs and catches up is never deleted for a change of the
+   template: that would start the resync again.
+
+**No progress before the point of no return.** `DeleteVolumes` is dropped after `stepTimeout` like `RemovePeer`, when no
+deletion was accepted: the majority was lost, or the API server refuses. `Degraded` says why, the grace period starts again,
+and what waits goes first, such as a change that repairs another member.
 
 **The node comes back.** Before the point of no return the replacement is dropped, with the Event `NodeReplacementCancelled`.
 If the peer was removed already, the member starts on its old volume and the server adds it to the group again, as it does for
@@ -184,7 +195,11 @@ other members have the data and are a majority without the new one.
 **A step after that point takes longer than `stepTimeout`** **(call: no setting of its own)**. `timedOut` is set and `Degraded`
 says `NodeReplacementTimedOut`. A big database may simply need longer, so nothing is undone, and the replacement finishes
 whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and follow
-their own checks. No other member is replaced.
+their own checks. No other member is replaced. When the member is scaled away, before
+or after the timeout, the record goes with it.
+
+**The clock of an upgrade that held still** starts again when the replacement is over: `upgrade.startedAt` is set to that
+moment. Otherwise a replacement that took longer than `stepTimeout` would pause it at once.
 
 **An upgrade that was paused on the lost member** goes on by itself after `MemberReplaced` **(call)**: what it waited for is
 there. One that was paused for anything else stays paused.
@@ -252,7 +267,10 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
   members; disabled; an upgrade with `pauseOnFailure: false`; a crash between the two claims; an expired certificate before and
   after the point of no return; a new image in the spec while a member is lost; a crash between the removal of a peer by a
   scale-down and its status write; the peer back in the group before the first deletion; a broken new image that is fixed; a
-  forced scale-down that is taken back; an upgrade paused on the lost member; a waiting backup before an upgrade.
+  forced scale-down that is taken back; an upgrade paused on the lost member; a waiting backup before an upgrade; an update
+  revision that differs from the current one; a renewal, a change of `resources` and one of the token while a member is lost; a
+  replacement that takes longer than `stepTimeout` during an upgrade; a claim deletion that is refused; a template that changes
+  while the new member catches up; a scale-down of the member after the timeout; the feature turned off and on again.
 - **Chart:** the ClusterRole appears only when asked for.
 - **e2e on kind:** three members, writes running. Stop the container of a worker that holds member 0 and delete its Node. The
   member is replaced on another worker, every acknowledged write is on it, and no other pod restarted. The node returns at the
@@ -260,9 +278,10 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
 
 ## Known risks
 
-- **A Node object that is deleted while the machine still runs without a connection.** The old member may go on running there.
-  It is out of the group, so it cannot commit or win an election, but a client that still reaches it can read old data. The
-  README says to delete a Node only when the machine is off, which Kubernetes asks for too.
+- **A Node object that is deleted while the machine still runs without a connection.** The old member may go on running there, and a
+  client that still reaches it can read old data. The new member has the same name and so the same peer id: if the old one
+  gets its connection back, two processes may act as one voter. This was not tried. The README says, as a requirement and not
+  as advice: delete a Node only when the machine is off. Kubernetes asks for the same.
 - **A window without a spare.** A three-member cluster survives no further failure until the new member has caught up. That is
   so since the node died, and the replacement does not make it worse.
 - **Two members on one node.** The spread over nodes is only preferred, so with as many nodes as members, the new member shares
