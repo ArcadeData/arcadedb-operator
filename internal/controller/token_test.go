@@ -1735,6 +1735,84 @@ var _ = Describe("Cluster token", func() {
 		})
 	}
 
+	It("needs the annotation for a failed restart also when one member is left and the replicas were lowered", func() {
+		failUnobserved()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+		})
+		deleteStatefulSet(false)
+		for i := 1; i < 3; i++ {
+			Expect(k8sClient.Delete(ctx, e.pods()[e.pod(i)], client.GracePeriodSeconds(0))).To(Succeed())
+		}
+		e.tick()
+		Expect(e.sts()).To(BeNil())
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ClusterToken = nil
+			withArg(argB)(c)
+			c.Spec.Replicas = 1
+		})
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.sts()).To(BeNil())
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.condition("Degraded").Message).To(ContainSubstring(allowFullRestart))
+	})
+
+	It("tells a run about every member that may still run while the StatefulSet waits", func() {
+		running(withArg(argA))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+			c.Spec.Replicas = 2
+		})
+		deleteStatefulSet(false)
+		// The pods still have the arguments, so the StatefulSet comes back; what counts here is the time without it.
+		runs := &RunReconciler{APIReader: k8sClient, Endpoint: func(c *v1alpha1.ArcadeDBCluster, ordinal int32, _ bool) string { return podName(c, ordinal) }}
+		members, err := runs.members(ctx, e.get())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(members).To(HaveLen(3))
+	})
+
+	for _, pods := range []bool{false, true} {
+		It(fmt.Sprintf("does not create a deleted StatefulSet with an argument that waits for the annotation, pods deleted %t", pods), func() {
+			running(withGenerated)
+			whole := *e.sts().Spec.Template.DeepCopy()
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.HA.ClusterToken = nil
+				withArg(argB)(c)
+			})
+			e.tick()
+			deleteStatefulSet(pods)
+			e.reconcile()
+			Expect(e.sts().Spec.Template).To(Equal(whole))
+			e.kube()
+			e.settle()
+			Expect(e.sts().Spec.Template).To(Equal(whole))
+			Expect(e.deletes()).To(BeEmpty())
+			expectProgressing("RestartRequired", allowFullRestart)
+		})
+	}
+
+	It("keeps a template that was repaired to the argument of the spec when the only member runs another", func() {
+		e.create(1, withArg(argA))
+		e.settle()
+		e.expectAvailable()
+		whole := *e.sts().Spec.Template.DeepCopy()
+		setTokenArg(argB)
+		Expect(k8sClient.Delete(ctx, e.pods()[e.pod(0)], client.GracePeriodSeconds(0))).To(Succeed())
+		e.kube()
+		setTemplate(whole)
+		e.events()
+		e.reconcile()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenRestored"))
+		e.kube()
+		e.settle()
+		Expect(tokenArgs(e.pods()[e.pod(0)].Spec)).To(Equal([]string{argA}))
+	})
+
 	It("keeps the size while the StatefulSet waits for its token, and scales once it is back", func() {
 		running(withArg(argA))
 		lose()

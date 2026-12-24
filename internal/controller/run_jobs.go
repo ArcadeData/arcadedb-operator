@@ -165,12 +165,13 @@ func (r *RunReconciler) createConfig(ctx context.Context, run Run, cm *corev1.Co
 	return maps.Equal(existing.Data, cm.Data), nil, nil
 }
 
-// members returns the URL of every ordinal up to the larger of the replicas of the StatefulSet and of the spec: the pods
-// that exist and those a scale-up under way is about to add. A scale-up waits for no run, so one that is asked for after
+// members returns the URL of every ordinal up to the largest of the replicas of the StatefulSet, those of the spec, and the
+// members in the status, which may still run when somebody deleted the StatefulSet: the pods that exist and those a scale-up
+// under way is about to add. A scale-up waits for no run, so one that is asked for after
 // the Job was created adds members its worker does not know. If one of those leads, the worker finds no leader and fails
 // its databases after its wait for one; the next Job gets the new list. A scale-down does wait for the run.
 func (r *RunReconciler) members(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (map[string]string, error) {
-	count := c.Spec.Replicas
+	count := max(c.Spec.Replicas, int32(len(c.Status.Members)))
 	sts := &appsv1.StatefulSet{}
 	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(c), sts)
 	switch {

@@ -123,6 +123,13 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		}
 		inUse = resources.InUse(c, nil)
 		inUse.TokenArgs = args
+	} else if live == nil && c.Status.ClusterToken != nil && c.Status.FullRestart == nil && len(c.Status.Members) > 0 {
+		// Token arguments of the spec are a change that waits for the annotation, also when somebody deleted the StatefulSet.
+		pods, err := r.memberPods(ctx, c)
+		if err != nil {
+			return securityOutcome{}, err
+		}
+		inUse.TokenArgs = podTokenArgs(pods, false, resources.TokenArgs(c.Spec.HA.ExtraArgs))
 	}
 	out, err := r.decideSecurity(ctx, c, live, inUse, gate)
 	if out.stored == nil {

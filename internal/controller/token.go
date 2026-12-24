@@ -419,7 +419,7 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 	}
 	if f := c.Status.FullRestart; f != nil {
 		// The pods may be those of before the restart.
-		stops := f.Step == v1alpha1.FullRestartStopping && len(pods) > 0 && max(c.Spec.Replicas, int32(len(pods))) > 1
+		stops := f.Step == v1alpha1.FullRestartStopping && len(pods) > 0 && max(createdReplicas(c), int32(len(pods))) > 1
 		allow := "set the annotation " + security.AnnotationAllowFullRestart + ": \"true\""
 		const goesOn = ". The full restart then goes on: every member stops, and the databases are unavailable until they are back"
 		switch {
