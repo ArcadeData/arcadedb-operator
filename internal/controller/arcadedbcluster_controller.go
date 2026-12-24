@@ -175,7 +175,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	case err != nil:
 		return ctrl.Result{}, err
 	case sec.tokenLost != nil:
-		return r.waitForLostToken(ctx, c, orig, sec.tokenLost)
+		return r.waitForLostToken(ctx, c, orig, gate, sec.tokenLost)
 	case !sec.ready:
 		return r.waitForCertificate(ctx, c, orig)
 	}

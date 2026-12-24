@@ -71,7 +71,7 @@ type securityOutcome struct {
 	restart *restartNote
 	// token is why the token of the spec is not used yet, for Progressing; nil when it is.
 	token *restartNote
-	// tokenLost is why the StatefulSet that is gone is not created again, nil when it is: see tokenWithoutStatefulSet.
+	// tokenLost is set when the StatefulSet that is gone is not created again: see tokenWithoutStatefulSet.
 	tokenLost *restartNote
 }
 

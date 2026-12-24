@@ -17,10 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -317,30 +319,39 @@ func runsTokenArgs(c *v1alpha1.ArcadeDBCluster) bool {
 	return c.Status.ClusterToken != nil && c.Status.ClusterToken.Source == v1alpha1.TokenExtraArgs
 }
 
-// podTokenArgs are the token arguments of ha.extraArgs that the members run with, nil without any. Outside a full restart
-// they are the same on every member; the lowest ordinal decides.
+// podTokenArgs are the token arguments of ha.extraArgs that the members run with, nil without any: those that most pods have, as
+// one may have restarted on a pod template that somebody changed. Of as many, any count more than none, and then the
+// lowest ordinal.
 func podTokenArgs(pods []corev1.Pod) []string {
+	pods = slices.Clone(pods)
+	slices.SortFunc(pods, func(a, b corev1.Pod) int { return cmp.Compare(ordinalOf(a.Name), ordinalOf(b.Name)) })
 	var args []string
-	lowest := int32(-1)
+	most := 0
 	for i := range pods {
-		o := ordinalOf(pods[i].Name)
-		if have := resources.PodTokenArgs(&pods[i]); len(have) > 0 && (lowest < 0 || o < lowest) {
-			args, lowest = have, o
+		have, n := resources.PodTokenArgs(&pods[i]), 0
+		for k := range pods {
+			if slices.Equal(have, resources.PodTokenArgs(&pods[k])) {
+				n++
+			}
+		}
+		if n > most || n == most && len(args) == 0 {
+			args, most = have, n
 		}
 	}
 	return args
 }
 
-// restoreTokenArgs puts the token arguments that the members run with back into a pod template that somebody took them out of,
-// before anything is decided on it: a member that starts without them uses the derived token and cannot work with the others.
-// It returns the StatefulSet as it is then. During a full restart the members may run on another token than the one to come,
-// and tokenArgsLost says how to go on.
+// restoreTokenArgs gives a pod template whose token arguments somebody changed those that the members run with, before anything is
+// decided on it: a member that starts with others, or without them, cannot work with the rest. A change of the token in the
+// spec does not come this way: it takes a full restart, and the template keeps the arguments until then. It returns the
+// StatefulSet as it is afterwards. During a full restart the members may run on another token than the one to come, and
+// tokenArgsLost says how to go on.
 func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) (*appsv1.StatefulSet, error) {
-	if live == nil || c.Status.FullRestart != nil || !runsTokenArgs(c) {
+	if live == nil || c.Status.FullRestart != nil || c.Status.ClusterToken == nil {
 		return live, nil
 	}
-	settings := resources.TemplateSettings(&live.Spec.Template.Spec)
-	if len(settings.TokenArgs) > 0 {
+	have := resources.TemplateSettings(&live.Spec.Template.Spec).TokenArgs
+	if len(have) == 0 && !runsTokenArgs(c) {
 		return live, nil
 	}
 	pods, err := r.memberPods(ctx, c)
@@ -348,15 +359,14 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 		return nil, err
 	}
 	args := podTokenArgs(pods)
-	if len(args) == 0 {
+	if len(pods) == 0 || slices.Equal(args, have) {
 		return live, nil
 	}
-	settings = resources.InUse(c, live)
+	settings := resources.InUse(c, live)
 	settings.TokenArgs = args
 	sts := live.DeepCopy()
-	template, ok := resources.WithSettings(live.Spec.Template, settings)
-	if !ok {
-		// Somebody else changed it so much that only the image can be kept.
+	template, whole := resources.WithSettings(live.Spec.Template, settings)
+	if !whole {
 		desired := resources.StatefulSet(c, settings)
 		setTemplateImage(desired, templateImage(live))
 		template = desired.Spec.Template
@@ -365,22 +375,26 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	if err := r.Update(ctx, sts); err != nil {
 		return nil, fmt.Errorf("put the token arguments back into the pod template: %w", statefulSetError(c, err, live, sts))
 	}
-	r.event(c, corev1.EventTypeWarning, "ClusterTokenRestored", "The token arguments that the members run with were taken out of the pod "+
-		"template: they are back, as a member that starts without them cannot work with the others")
+	r.event(c, corev1.EventTypeWarning, "ClusterTokenRestored", "The token arguments in the pod template were not those that the members "+
+		"run with: they are again, as a member that starts with others cannot work with the rest")
+	if !whole {
+		r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: to put the token arguments "+
+			"back, it is replaced with that of the spec, and only the image stays")
+	}
 	return sts, nil
 }
 
 // tokenWithoutStatefulSet decides on the token for a StatefulSet that is to be created again, after somebody deleted it, while the
 // status says that the members run a token of ha.extraArgs. args are the token arguments to create it with: those of the pods
 // that are left, or else those of the spec. Without either, and without a pod, every member starts anew, so the token that the
-// spec asks for goes into the status. lost says why that one cannot be used: the StatefulSet has to wait.
+// spec asks for goes into the status. lost is set when the StatefulSet has to wait: it says why that token cannot be used, and is empty
+// during a full restart.
 func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (args []string, lost *restartNote, err error) {
 	ofSpec := resources.TokenArgs(c.Spec.HA.ExtraArgs)
-	const putBack = "Put them back into ha.extraArgs"
 	if c.Status.FullRestart != nil {
 		// The pods may be those of before the restart.
 		if len(ofSpec) == 0 {
-			lost = &restartNote{msg: "a full restart is recorded. " + putBack + ", in place of ha.clusterToken if that is set"}
+			lost = &restartNote{}
 		}
 		return ofSpec, lost, nil
 	}
@@ -388,10 +402,10 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	if args = podTokenArgs(pods); len(args) > 0 {
-		return args, nil, nil
+	if len(pods) > 0 {
+		return podTokenArgs(pods), nil, nil
 	}
-	if len(ofSpec) > 0 || len(pods) > 0 {
+	if len(ofSpec) > 0 {
 		return ofSpec, nil, nil
 	}
 	st, reason, msg, err := r.token(ctx, c, true)
@@ -399,7 +413,7 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		return nil, nil, err
 	}
 	if reason != "" {
-		return nil, &restartNote{reason: reason, msg: msg + ". " + putBack + ", in place of ha.clusterToken, or make the token that the spec asks for usable"}, nil
+		return nil, &restartNote{reason: reason, msg: msg}, nil
 	}
 	c.Status.ClusterToken = &st
 	return nil, nil, r.storeSecurity(ctx, c)
@@ -407,13 +421,18 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 
 // waitForLostToken stores the status of a cluster whose StatefulSet is not created again, see tokenWithoutStatefulSet. The members
 // stay in the status, with whatever still runs: their volumes have the peers of before.
-func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus, lost *restartNote) (ctrl.Result, error) {
+func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus,
+	gate upgradeGate, lost *restartNote) (ctrl.Result, error) {
+	members := int32(len(c.Status.Members))
+	if members == 0 && lost.reason != "" {
+		// Nothing ever ran on the token that left the spec.
+		return r.waitForToken(ctx, c, orig, lost.reason, lost.msg)
+	}
 	cl, _, err := r.connect(ctx, c)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	sts := resources.StatefulSet(c, resources.InUse(c, nil))
-	members := int32(len(c.Status.Members))
 	sts.Spec.Replicas = &members
 	obs, err := r.observe(ctx, c, sts, cl)
 	if err != nil {
@@ -421,8 +440,22 @@ func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1a
 	}
 	prev := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded).DeepCopy()
 	c.Status = status.Compute(c, obs, r.now())
-	setDegraded(c, reasonClusterTokenMissing, bounded("the StatefulSet is gone and is not created again: the members ran on token arguments of "+
-		"ha.extraArgs that are not there any more, and without them they would start on the derived token. "+lost.msg, maxConditionMessage))
+	msg := "the StatefulSet is gone and is not created again: the members ran on token arguments of ha.extraArgs that are not there any " +
+		"more, and without them they would start on the derived token. Put them back into ha.extraArgs, in place of ha.clusterToken if that is set"
+	if lost.reason != "" {
+		msg += ", or make the token that the spec asks for usable: " + lost.msg
+	}
+	if f := c.Status.FullRestart; f != nil {
+		// Once it has failed it does not hold the backups back any more, while the members of an orphan delete still run.
+		r.failLate(c, f)
+		reason := reasonFullRestart
+		if f.Failed {
+			reason = reasonFullRestartFailed
+		}
+		setUpgrading(c, metav1.ConditionTrue, reason, bounded("full restart for "+changeName(f.Kind)+": "+msg, maxConditionMessage))
+	}
+	setDegraded(c, reasonClusterTokenMissing, bounded(msg, maxConditionMessage))
+	_, backupsErr := r.reportBackups(ctx, c)
 	r.reportDegraded(c, prev)
 	conflict, err := r.storeStatus(ctx, c, orig)
 	if err != nil {
@@ -430,6 +463,9 @@ func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1a
 	}
 	if conflict {
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
+	if err := errors.Join(backupsErr, gate.err); err != nil {
+		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueNotReady}, nil
 }

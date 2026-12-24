@@ -1380,6 +1380,85 @@ var _ = Describe("Cluster token", func() {
 		})
 	}
 
+	It("puts back the argument that somebody replaced in the template, also when a member has restarted on it", func() {
+		running(withArg(argA))
+		whole := *e.sts().Spec.Template.DeepCopy()
+		setTokenArg(argB)
+		Expect(k8sClient.Delete(ctx, e.pods()[e.pod(0)], client.GracePeriodSeconds(0))).To(Succeed())
+		e.kube()
+		Expect(tokenArgs(e.pods()[e.pod(0)].Spec)).To(Equal([]string{argB}))
+		e.reconcile()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.events()).To(ContainSubstring("ClusterTokenRestored"))
+		e.kube()
+		e.settle()
+		expectPodsMount("", []string{argA})
+		Expect(e.deletes()).To(HaveLen(1), "only the member on the other argument")
+		expectHidden(argA, argB)
+	})
+
+	It("takes an argument out that somebody put into the template of a cluster with a generated token", func() {
+		running(withGenerated)
+		whole := *e.sts().Spec.Template.DeepCopy()
+		setTokenArg(argB)
+		e.settle()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.deletes()).To(BeEmpty())
+	})
+
+	It("puts the argument back behind the gate of a backup before an upgrade, and changes nothing else", func() {
+		running(withArg(argA))
+		whole := *e.sts().Spec.Template.DeepCopy()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGate(c)
+		})
+		e.tick()
+		setTokenArg("")
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.deletes()).To(BeEmpty())
+	})
+
+	It("replaces a template that is changed too much to put the argument back into, and says so", func() {
+		running(withArg(argA))
+		t := *e.sts().Spec.Template.DeepCopy()
+		t.Spec.Containers[0].Command = []string{"bin/server.sh"}
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGate(c)
+		})
+		e.tick()
+		setTemplate(t)
+		e.events()
+		e.reconcile()
+		Expect(e.events()).To(And(ContainSubstring("ClusterTokenRestored"), ContainSubstring("PodTemplateReplaced")))
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argA}))
+		Expect(templateImage(e.sts())).To(Equal(testImage), "the image waits for the backup")
+	})
+
+	It("says of a cluster that never started only that its token cannot be used", func() {
+		e.create(3, func(c *v1alpha1.ArcadeDBCluster) {
+			e.withTLS(c)
+			withArg(argA)(c)
+		})
+		e.tick()
+		Expect(e.sts()).To(BeNil(), "it waits for its certificate")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+		})
+		e.tick()
+		expectProgressing("TokenSecretMissing", "the members start once the token is good")
+		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenMissing"))
+		setUserToken(userTokenA)
+		e.setSource(e.issue(e.ca, 3))
+		e.settle()
+		expectPodsMount(e.get().Status.ClusterToken.SecretName, []string{tokenPathArg})
+	})
+
 	It("creates a deleted StatefulSet with the running token and not with another argument of the spec", func() {
 		running(withArg(argA))
 		e.edit(withArg(argB))
@@ -1415,10 +1494,20 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.condition("Available").Status).To(Equal(metav1.ConditionTrue), "the members still run")
 		expectHidden(argB)
 
+		By("the step timeout: the restart has failed, and backups may run")
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.sts()).To(BeNil())
+		Expect(restartRuns(e.get())).To(BeFalse())
+		Expect(e.condition("Upgrading").Reason).To(Equal("FullRestartFailed"))
+		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: "b", UID: "u"})
+		Expect(reason).To(BeEmpty())
+
 		By("the argument put back")
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
 			c.Spec.HA.ClusterToken = nil
 			withArg(argB)(c)
+			c.Annotations[allowFullRestart] = annotationOn
 		})
 		e.settle()
 		Expect(e.get().Status.FullRestart).To(BeNil())
