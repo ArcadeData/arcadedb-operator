@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Branch `feat/node-replacement`, from a `main` that has the fix of #38. No attribution lines in commit messages.
+- Branch `feat/node-replacement`, from a `main` that has the fix of #38 (PR #39). No attribution lines in commit messages.
 - With `enabled: false` (the default) the operator reads no nodes, volumes or claims, and reports nothing. No existing cluster sees a change of its pod template; `TestPlainTemplateIsUnchanged` stays as it is.
 - Never force-delete a pod, never call the peer removal with `force`, never delete a PersistentVolume.
 - Claims are deleted with the recorded uid as a precondition, pods with uid and `resourceVersion`.
@@ -52,6 +52,17 @@
 | `test/e2e/zz_node_test.go` | e2e. The name makes it run last, as it stops a node. |
 
 ---
+
+### Task 0: What the last review of #39 left open
+
+**Files:** Modify `internal/controller/token.go`. Test: `internal/controller/token_test.go`.
+
+- [ ] **Step 1: Write the failing spec** "does not count a pod that a scale-down left behind when somebody raises the replicas of the StatefulSet": `leaveBehind(withArg(argB))`, then `replicas: 2` on the StatefulSet alone, one reconcile. The template keeps `argB`, and there is no Event `ClusterTokenRestored`.
+- [ ] **Step 2: Write the spec that is missing** "scales up over a pod that is still being deleted with the token in use": two members on `argA`, pod 1 held by `holdDeletion`, down to 1 with `arcadedb.com/force-scale-down`, back to 2 with the same token. The StatefulSet has 2 replicas while the pod is still being deleted. It passes without a change; check that it fails when the comparison of the token arguments is taken out of `leftBehind`.
+- [ ] **Step 3: Run** `go test ./internal/controller/ -ginkgo.focus='left behind|still being deleted with the token in use'`. Expected: the first spec FAILS, the second passes.
+- [ ] **Step 4: Implement**: before `podTokenArgs` in `restoreTokenArgs`, also drop the pods that are being deleted and have an ordinal at or above `spec.replicas`. Pods that are being deleted below it still count.
+- [ ] **Step 5: Run the specs of `token_test.go`.** Expected: PASS.
+- [ ] **Step 6: Commit** `fix: a left-behind pod does not count when the replicas of the StatefulSet are raised by hand`.
 
 ### Task 1: API
 
