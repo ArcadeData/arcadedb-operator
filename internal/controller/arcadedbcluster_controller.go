@@ -406,8 +406,9 @@ func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1al
 
 // createdReplicas is the number of replicas to create the StatefulSet with: that of the spec for a new cluster, and the members that
 // the cluster has when somebody deleted the StatefulSet. A member that goes leaves the Raft group first, so the way to the
-// replicas of the spec is the scale.
-func createdReplicas(c *v1alpha1.ArcadeDBCluster) int32 {
+// replicas of the spec is the scale. The status lags behind a scale-up, so the pods count too: those above the replicas would be
+// deleted, and may have joined.
+func createdReplicas(c *v1alpha1.ArcadeDBCluster, pods []corev1.Pod) int32 {
 	if len(c.Status.Members) == 0 {
 		return c.Spec.Replicas
 	}
@@ -417,7 +418,13 @@ func createdReplicas(c *v1alpha1.ArcadeDBCluster) int32 {
 			return o
 		}
 	}
-	return int32(len(c.Status.Members))
+	size := int32(len(c.Status.Members))
+	for i := range pods {
+		if pods[i].DeletionTimestamp.IsZero() {
+			size = max(size, ordinalOf(pods[i].Name)+1)
+		}
+	}
+	return size
 }
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
@@ -706,7 +713,11 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 	if live == nil {
 		// Replicas is written only here; scaling afterwards belongs to the scale state machine.
 		sts := desired
-		size := createdReplicas(c)
+		pods, err := r.memberPods(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		size := createdReplicas(c, pods)
 		sts.Spec.Replicas = &size
 		if keepImage != "" {
 			setTemplateImage(sts, keepImage)

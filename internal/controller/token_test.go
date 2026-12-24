@@ -1789,6 +1789,41 @@ var _ = Describe("Cluster token", func() {
 		})
 	}
 
+	It("creates a StatefulSet that was deleted right after a scale-up with the new members", func() {
+		running(withArg(argA))
+		before := e.get().Status.Members
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 })
+		e.settle()
+		Expect(e.pods()).To(HaveLen(5))
+		c := e.get()
+		c.Status.Members = before
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		deleteStatefulSet(false)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 3 })
+		e.reconcile()
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(5)))
+	})
+
+	It("creates a StatefulSet that was deleted while the members start with the token of the restart, not a later one", func() {
+		running(withArg(argA))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg(argB)(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		e.while(func() bool { f := e.get().Status.FullRestart; return f == nil || f.Step != stepStarting }, e.tick)
+		Expect(e.deletes()).To(HaveLen(3))
+		whole := *e.sts().Spec.Template.DeepCopy()
+		e.edit(withArg(argA))
+		deleteStatefulSet(false)
+		e.reconcile()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		e.kube()
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsMount("", []string{argB})
+		Expect(e.deletes()).To(HaveLen(3))
+	})
+
 	It("needs the annotation also when nobody was there to record that the restart failed", func() {
 		startUnwritten()
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
@@ -1950,6 +1985,8 @@ func TestCreatedReplicas(t *testing.T) {
 	const last = "db-2"
 	for _, tc := range []struct {
 		members  int
+		pods     int
+		stops    bool // the last pod is being deleted
 		step     string
 		removing string
 		want     int32
@@ -1962,14 +1999,25 @@ func TestCreatedReplicas(t *testing.T) {
 		{members: 3, step: stepShrinkStatefulSet, removing: last, want: 2},
 		{members: 3, step: stepHandlePVC, removing: last, want: 2},
 		{members: 2, step: stepHandlePVC, removing: last, want: 2},
+		{members: 3, pods: 1, want: 3},
+		{members: 1, pods: 3, want: 3},
+		{members: 2, pods: 3, stops: true, want: 2},
+		{members: 3, pods: 3, step: stepHandlePVC, removing: last, want: 2},
 	} {
 		c := &v1alpha1.ArcadeDBCluster{Spec: v1alpha1.ArcadeDBClusterSpec{Replicas: 2}}
 		c.Status.Members = make([]v1alpha1.MemberStatus, tc.members)
 		if tc.removing != "" {
 			c.Status.ScaleDown = &v1alpha1.ScaleDownState{TargetReplicas: 2, Removing: tc.removing, Step: tc.step}
 		}
-		if got := createdReplicas(c); got != tc.want {
-			t.Errorf("%d members, removing %q at step %q: got %d, want %d", tc.members, tc.removing, tc.step, got, tc.want)
+		pods := make([]corev1.Pod, 0, tc.pods)
+		for i := range tc.pods {
+			pods = append(pods, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("db-%d", i)}})
+		}
+		if tc.stops {
+			pods[len(pods)-1].DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		}
+		if got := createdReplicas(c, pods); got != tc.want {
+			t.Errorf("%d members, %d pods, removing %q at step %q: got %d, want %d", tc.members, tc.pods, tc.removing, tc.step, got, tc.want)
 		}
 	}
 }

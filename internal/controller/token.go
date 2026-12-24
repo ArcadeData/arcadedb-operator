@@ -423,8 +423,15 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		return nil, nil, err
 	}
 	if f := c.Status.FullRestart; f != nil {
-		// The pods may be those of before the restart.
-		stops := f.Step == v1alpha1.FullRestartStopping && len(pods) > 0 && max(createdReplicas(c), int32(len(pods))) > 1
+		if f.Step == v1alpha1.FullRestartStarting {
+			// Every member was stopped, and those of the revision of the restart run on its token.
+			own := slices.DeleteFunc(slices.Clone(pods), func(p corev1.Pod) bool { return p.Labels[appsv1.ControllerRevisionHashLabelKey] != f.Revision })
+			if args = podTokenArgs(own, true, ofSpec); len(args) > 0 {
+				return args, nil, nil
+			}
+		}
+		// Other pods may be those of before the restart.
+		stops := f.Step == v1alpha1.FullRestartStopping && len(pods) > 0 && max(createdReplicas(c, pods), int32(len(pods))) > 1
 		// The operator may not have been there to record it.
 		failed := f.Failed || r.now().After(f.StartedAt.Add(stepTimeout(c)))
 		allow := "set the annotation " + security.AnnotationAllowFullRestart + ": \"true\""
@@ -472,6 +479,11 @@ func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1a
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	pods, err := r.memberPods(ctx, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	members = max(members, createdReplicas(c, pods))
 	sts := resources.StatefulSet(c, resources.InUse(c, nil))
 	sts.Spec.Replicas = &members
 	obs, err := r.observe(ctx, c, sts, cl)
