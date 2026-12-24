@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -1137,33 +1138,15 @@ var _ = Describe("Cluster token", func() {
 			e.fake.Errors[e.pod(i)] = errors.New("certificate has expired")
 		}
 		e.fake.Unlock()
+		whole := *e.sts().Spec.Template.DeepCopy()
 		setTokenArg("")
-		bare := *e.sts().Spec.Template.DeepCopy()
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
 			withArg("")(c)
 			withUserSecret(c)
-		})
-		for range 3 {
-			e.tick()
-		}
-		// The roll to the bare template that has started gets nowhere: only then does the certificate count as expired.
-		e.now = e.now.Add(11 * time.Minute)
-		e.tick()
-		e.annotate(allowFullRestart)
-		for range 4 {
-			e.tick()
-		}
-		Expect(e.get().Status.FullRestart).To(BeNil())
-		Expect(e.deletes()).To(BeEmpty())
-		Expect(e.sts().Spec.Template).To(Equal(bare))
-		Expect(e.condition("TLSReady").Message).To(ContainSubstring("ha.extraArgs"))
-
-		By("the argument put back: the restart goes ahead with it")
-		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
-			c.Spec.HA.ClusterToken = nil
-			withArg(argA)(c)
 			c.Annotations[allowFullRestart] = annotationOn
 		})
+		e.reconcile()
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal(tokenArgs(whole.Spec)))
 		e.while(func() bool { return len(e.deletes()) < 3 }, e.tick)
 		e.fake.Lock()
 		clear(e.fake.Errors)
@@ -1278,5 +1261,181 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceSecret))
 		Expect(templateImage(e.sts())).To(Equal(otherImage))
 		expectPodsMount(e.get().Status.ClusterToken.SecretName, []string{tokenPathArg})
+	})
+
+	// deleteStatefulSet deletes the StatefulSet, as kubectl delete --cascade=orphan does, or with its pods.
+	deleteStatefulSet := func(pods bool) {
+		GinkgoHelper()
+		Expect(k8sClient.Delete(ctx, e.sts())).To(Succeed())
+		Expect(e.sts()).To(BeNil())
+		if pods {
+			for _, p := range e.pods() {
+				Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
+			}
+		}
+	}
+
+	for _, tls := range []bool{false, true} {
+		runningWithArg := func() {
+			GinkgoHelper()
+			if tls {
+				e.running(3, func(c *v1alpha1.ArcadeDBCluster) {
+					e.withTLS(c)
+					withArg(argA)(c)
+				})
+				return
+			}
+			running(withArg(argA))
+		}
+		Context(fmt.Sprintf("with the token argument gone from the spec, TLS %t", tls), func() {
+			It("does not create a deleted StatefulSet again without a token", func() {
+				runningWithArg()
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+					withArg("")(c)
+					withUserSecret(c)
+				})
+				e.tick()
+				deleteStatefulSet(true)
+				for range 3 {
+					e.tick()
+					Expect(e.sts()).To(BeNil())
+				}
+				Expect(e.condition("Degraded").Reason).To(Equal("ClusterTokenMissing"))
+				Expect(e.condition("Degraded").Message).To(And(ContainSubstring("ha.extraArgs"), ContainSubstring(userName())))
+				Expect(e.condition("Available").Status).To(Equal(metav1.ConditionFalse))
+				Expect(e.get().Status.Members).To(HaveLen(3))
+				expectHidden(argA)
+
+				By("the replicas edited meanwhile: the volumes still have the peers of before")
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 })
+				e.tick()
+				Expect(e.get().Status.InitialPeers).To(Equal(int32(3)))
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 3 })
+
+				By("the Secret made: every member starts on it, without a full restart")
+				setUserToken(userTokenA)
+				e.settle()
+				Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceSecret))
+				Expect(e.get().Status.FullRestart).To(BeNil())
+				expectPodsMount(e.get().Status.ClusterToken.SecretName, []string{tokenPathArg})
+				Expect(e.condition("Degraded").Reason).To(Equal("AsExpected"))
+				Expect(e.deletes()).To(BeEmpty())
+			})
+
+			It("creates a deleted StatefulSet with the argument once it is back", func() {
+				runningWithArg()
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+					withArg("")(c)
+					withUserSecret(c)
+				})
+				deleteStatefulSet(true)
+				e.tick()
+				Expect(e.sts()).To(BeNil())
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+					c.Spec.HA.ClusterToken = nil
+					withArg(argA)(c)
+				})
+				e.settle()
+				expectPodsMount("", []string{argA})
+				Expect(e.condition("Degraded").Reason).To(Equal("AsExpected"))
+			})
+
+			It("creates a deleted StatefulSet with the token of the pods that still run", func() {
+				runningWithArg()
+				setUserToken(userTokenA)
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+					withArg("")(c)
+					withUserSecret(c)
+				})
+				e.tick()
+				whole := *e.sts().Spec.Template.DeepCopy()
+				deleteStatefulSet(false)
+				e.settle()
+				Expect(e.sts().Spec.Template).To(Equal(whole))
+				Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceExtraArgs))
+				Expect(e.deletes()).To(BeEmpty())
+				expectPodsMount("", []string{argA})
+
+				By("the token of the spec still takes the annotation")
+				e.annotate(allowFullRestart)
+				e.settle()
+				expectPodsMount(e.get().Status.ClusterToken.SecretName, []string{tokenPathArg})
+			})
+
+			It("puts the argument back into a pod template that somebody took it out of", func() {
+				runningWithArg()
+				whole := *e.sts().Spec.Template.DeepCopy()
+				e.edit(withArg(""))
+				e.tick()
+				setTokenArg("")
+				e.reconcile()
+				Expect(e.sts().Spec.Template).To(Equal(whole))
+				Expect(e.events()).To(ContainSubstring("ClusterTokenRestored"))
+				e.settle()
+				Expect(e.deletes()).To(BeEmpty())
+				Expect(e.get().Status.Upgrade).To(BeNil())
+				Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceExtraArgs))
+				expectPodsMount("", []string{argA})
+			})
+		})
+	}
+
+	It("creates a deleted StatefulSet with the running token and not with another argument of the spec", func() {
+		running(withArg(argA))
+		e.edit(withArg(argB))
+		e.tick()
+		deleteStatefulSet(false)
+		e.settle()
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argA}))
+		Expect(e.deletes()).To(BeEmpty())
+		expectProgressing("RestartRequired", allowFullRestart)
+	})
+
+	It("starts every member on the derived token when nothing of the token argument is left and the spec asks for none", func() {
+		running(withArg(argA))
+		e.edit(withArg(""))
+		deleteStatefulSet(true)
+		e.settle()
+		Expect(e.get().Status.ClusterToken.Source).To(Equal(sourceDerived))
+		expectPodsMount("", nil)
+	})
+
+	It("does not create a StatefulSet that was deleted during a full restart without the token argument", func() {
+		startUnwritten()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGenerated(c)
+		})
+		deleteStatefulSet(false)
+		for range 3 {
+			e.tick()
+			Expect(e.sts()).To(BeNil())
+		}
+		Expect(e.condition("Degraded").Reason).To(Equal("ClusterTokenMissing"))
+		Expect(e.condition("Available").Status).To(Equal(metav1.ConditionTrue), "the members still run")
+		expectHidden(argB)
+
+		By("the argument put back")
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ClusterToken = nil
+			withArg(argB)(c)
+		})
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsMount("", []string{argB})
+	})
+
+	It("goes on with a rolling upgrade after the argument that was taken out of the template is back", func() {
+		running(withArg(argA))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+		e.while(func() bool { return len(e.deletes()) < 1 }, e.tick)
+		setTokenArg("")
+		e.edit(withArg(""))
+		e.settle()
+		Expect(templateImage(e.sts())).To(Equal(otherImage))
+		expectPodsMount("", []string{argA})
+		for name, p := range e.pods() {
+			Expect(p.Spec.Containers[0].Image).To(Equal(otherImage), name)
+		}
 	})
 })

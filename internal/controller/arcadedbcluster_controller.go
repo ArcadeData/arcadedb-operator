@@ -174,6 +174,8 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	case err != nil:
 		return ctrl.Result{}, err
+	case sec.tokenLost != nil:
+		return r.waitForLostToken(ctx, c, orig, sec.tokenLost)
 	case !sec.ready:
 		return r.waitForCertificate(ctx, c, orig)
 	}
@@ -328,6 +330,9 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	}
 	live, err := r.liveStatefulSet(ctx, c)
 	if err != nil {
+		return nil, gate, sec, stored, err
+	}
+	if live, err = r.restoreTokenArgs(ctx, c, live); err != nil {
 		return nil, gate, sec, stored, err
 	}
 	sec, err = r.reconcileSecurity(ctx, c, live, gate)

@@ -108,6 +108,9 @@ func templateTokenArgs(spec *corev1.PodSpec) []string {
 	return args
 }
 
+// PodTokenArgs are the token arguments of extraArgs that a member runs with, nil without any.
+func PodTokenArgs(pod *corev1.Pod) []string { return templateTokenArgs(&pod.Spec) }
+
 // TokenArgs are the arguments that set the cluster token or how it is read.
 func TokenArgs(extraArgs []string) []string {
 	var token []string

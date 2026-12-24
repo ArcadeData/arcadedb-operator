@@ -71,6 +71,8 @@ type securityOutcome struct {
 	restart *restartNote
 	// token is why the token of the spec is not used yet, for Progressing; nil when it is.
 	token *restartNote
+	// tokenLost is why the StatefulSet that is gone is not created again, nil when it is: see tokenWithoutStatefulSet.
+	tokenLost *restartNote
 }
 
 // securityState is what one reconcile decides on.
@@ -109,7 +111,23 @@ func (s *securityState) replicas() int32 {
 func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, gate upgradeGate) (
 	securityOutcome, error,
 ) {
-	out, err := r.decideSecurity(ctx, c, live, gate)
+	inUse := resources.InUse(c, live)
+	var stored *v1alpha1.ArcadeDBClusterStatus
+	if live == nil && runsTokenArgs(c) {
+		args, lost, err := r.tokenWithoutStatefulSet(ctx, c)
+		if err != nil || lost != nil {
+			return securityOutcome{tokenLost: lost}, err
+		}
+		if !runsTokenArgs(c) {
+			stored = c.Status.DeepCopy()
+		}
+		inUse = resources.InUse(c, nil)
+		inUse.TokenArgs = args
+	}
+	out, err := r.decideSecurity(ctx, c, live, inUse, gate)
+	if out.stored == nil {
+		out.stored = stored
+	}
 	switch f := c.Status.FullRestart; {
 	case f == nil || live == nil:
 	case f.Revision != "" || f.Failed:
@@ -126,7 +144,7 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	return out, err
 }
 
-func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, gate upgradeGate) (
+func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, inUse resources.Settings, gate upgradeGate) (
 	securityOutcome, error,
 ) {
 	s := &securityState{live: live, known: map[string]*tlsmaterial.Material{}}
@@ -137,7 +155,7 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 		}
 		dropUnusedTLS(c, s)
 	}
-	s.inUse = resources.InUse(c, live)
+	s.inUse = inUse
 	isNew := live == nil && len(c.Status.Members) == 0
 	if c.Spec.TLS == nil && (c.Status.TLS == nil || isNew) {
 		return r.withoutTLS(ctx, c, s, gate)
@@ -202,6 +220,7 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 				return securityOutcome{}, err
 			}
 			out.settings, out.stored = resources.InUse(c, live), c.Status.DeepCopy()
+			out.settings.TokenArgs = s.inUse.TokenArgs
 		default:
 			r.reportTLS(c, s, step, waits)
 		}
