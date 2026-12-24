@@ -1,0 +1,247 @@
+# ArcadeDB Kubernetes operator - node replacement design
+
+Issue: ArcadeData/arcadedb-operator#27 (phase 3 of #1). Items marked **(call)** were settled by the author, not by the
+maintainer, and are open to correction.
+
+## Intent
+
+When a node dies with node-bound storage, the pod of its member stays Pending until somebody deletes the PVC. Until then
+the cluster runs without a spare: a three-member cluster loses its majority with the next failure. The operator should
+replace the member without a person following a runbook, and without ever risking the data that is left.
+
+## Goals
+
+- A member whose volume was on a node that is gone gets an empty volume on another node and resyncs from the others.
+- Nothing is deleted unless the other members hold a healthy majority.
+- Every step is recorded in the status before it is taken, is safe to repeat, and gives an Event.
+
+## Non-goals
+
+- A node that is only `NotReady`, however long. Somebody or something has to delete its Node object.
+- A cluster without a healthy majority (#29), and clusters of one or two members: one survivor of two is no majority.
+- A node that comes back under the same name with an empty disk: its Node object exists, so nothing says that the volume
+  is lost.
+- Volumes that are not bound to one node. Kubernetes attaches them elsewhere by itself.
+- Removing the PersistentVolume of the dead node, or anything on its disk.
+- Moving a member away from a node that still works.
+
+## Anti-goals
+
+- Never force-delete a pod. Kubernetes keeps the pod of a silent node because the member may still be running there.
+- Never start a member with an empty volume while its former self is in the Raft group: it has lost its log, and with it the
+  record of what it voted for and acknowledged.
+- Never have two members at once that were replaced and have not caught up.
+- Never delete a volume for a condition that may go away by itself, such as a full or a cordoned node.
+
+## Approaches
+
+What counts as a dead node:
+
+1. **Its Node object is gone** - chosen by the maintainer. The cloud controller or an administrator says that the node is not
+   coming back, and Kubernetes itself then removes its pods. On bare metal somebody has to run `kubectl delete node`.
+2. **`NotReady` for a long time.** Needs nobody, but a network outage looks the same: the operator would delete the volume of
+   a member that is alive, and would have to force-delete its pod. Rejected.
+
+How the member is replaced:
+
+1. **In place, under the same pod name** - chosen. The StatefulSet creates the pod again with a new PVC, and the server joins
+   the group by itself (`arcadedb.ha.k8s=true`). The peer list in the pod template does not change, so no member restarts.
+2. **Scale up by one, then remove the dead member.** A StatefulSet can only drop its highest ordinal, so a dead member 0 would
+   stay in the way. Rejected.
+
+## API
+
+```yaml
+spec:
+  nodeReplacement:
+    enabled: true        # default false
+    gracePeriod: 10m     # default 10m, at least 1m
+```
+
+Off by default (agreed): it deletes PVCs. Turning it on is also the consent to do that with `pvcRetention: Retain`, whose
+description and README row get that exception: the new pod needs a claim of the same name.
+
+```yaml
+status:
+  lostMembers:                       # members whose volume is on a node that is gone
+    - pod: db-1
+      node: worker-2                 # the value that the volume asks for
+      since: "2026-12-24T10:00:00Z"
+  nodeReplacement:                   # the replacement under way
+    pod: db-1
+    node: worker-2
+    step: RemovePeer                 # RemovePeer, DeleteVolumes, DeletePod, WaitForMember
+    startedAt: "2026-12-24T10:10:00Z"  # of the step
+    nodeKey: kubernetes.io/hostname  # with node: finds the node without the claim
+    claims:                          # what may be deleted, by uid
+      - {name: data-db-1, uid: ..., volume: pvc-...}
+    podUID: ...                      # empty when there was no pod
+    timedOut: false
+```
+
+`lostMembers` is what the grace period counts from, so it survives a restart of the operator. An entry goes as soon as the
+member is not lost any more, and one that comes back later starts at zero.
+
+## Detection
+
+Only with `enabled: true`, and only for a member that is not Ready and whose pod is missing or has no `spec.nodeName`. A pod
+that is assigned to a node is never lost: when that node is gone, the pod garbage collector of Kubernetes removes the pod,
+and the StatefulSet creates one that stays Pending.
+
+The member is lost when all of this holds, read from the API server and not from a cache:
+
+1. Its claim `data-<pod>` is bound, is not being deleted, and names a PersistentVolume that exists.
+2. The volume requires one node: every term of `spec.nodeAffinity.required` has an `In` requirement with a **node key**, or a
+   `metadata.name` field. Node keys are `kubernetes.io/hostname` and those of the operator setting below. A volume that is
+   bound to a zone does not count, even when the zone has no node at the moment: it is not lost.
+3. No Node object satisfies the affinity on that key, whether or not the node is Ready or cordoned.
+
+Some CSI drivers use a node key of their own, for example TopoLVM. The operator takes more keys from the flag
+`--node-keys` (chart: `nodeReplacement.nodeKeys`, a list, default empty) **(call)**. With an unknown key nothing is ever deleted.
+
+A `backups-<pod>` claim is judged the same way and is deleted with the data only when it is lost too. When only that one
+is lost, nothing is replaced **(call)**: both use the same storage class, so this takes a hand-made claim.
+
+Any error, including a missing permission, means "not known": nothing starts, and a running replacement waits where it is.
+
+## When a replacement starts
+
+After `gracePeriod`, when all of this holds:
+
+- The cluster is Available, and the Ready members other than the lost one are at least a majority of **all** members. This is
+  also the rule by which the server accepts a removal without `force`, which the operator never uses.
+- No replacement is recorded, except a timed-out one of the same member, which then starts from the beginning.
+- Nothing else is under way, as in the table.
+
+| Under way | What the replacement does |
+|---|---|
+| Backup or restore (`status.activeRun`) | Waits for it. It then goes ahead of runs that are Pending, like a scale-down. |
+| Upgrade, paused or not | Starts only between two members: when the upgrade has no current pod, or waits for the lost one. The upgrade then holds still until the replacement is over **(call)**. To wait for its end would deadlock: the upgrade waits for the missing member, and with `pauseOnFailure: false` it never pauses. |
+| Upgrade that has not started, with its backup | Waits from the moment the member is lost, and the pod template keeps the image that runs. |
+| Scale or full restart that has not started | The replacement goes first, once the grace period is over. A full restart after an expired certificate goes ahead of it. |
+| Scale-down whose peer removal was not requested yet | Takes it back (`status.scaleDown` is cleared). It starts again afterwards, as the spec still asks for it. Without this, a scale-down that waits for one more Ready member would wait forever. |
+| Scale-down of the lost member itself | Leaves it to the scale-down when that can go on, because it removes the same peer. |
+| Scale-down past that point | Waits. |
+| Full restart | Waits. After a failed one, it starts only when every other member runs the current revision of the StatefulSet: a new member with other TLS or token settings could not join. |
+
+The start is only a status write with the step `RemovePeer`, from the resourceVersion that was read, and nothing is called
+before a later reconcile has read it back. A run that claims the cluster at the same time makes one of the two conflict.
+
+If several members are lost, the lowest ordinal goes first and the next one waits until it has caught up.
+
+## The image of the new member
+
+With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a
+new image, the template keeps the running image from the moment a member is lost until the replacement is over, through the
+same hold that a backup before an upgrade uses. This applies only while no upgrade is recorded, and while a replacement can
+start: not without a majority, and not when the nodes cannot be read.
+
+During an upgrade the template has the new image already, and the new member starts on it **(call)**. If that image is broken,
+the member does not come back until the image is fixed. That costs nothing more: its old volume is lost either way, and the
+other members are not touched.
+
+## Steps
+
+**The point of no return is the first deletion of a claim that the API server accepted.** It is not passed while the step is
+`RemovePeer`, or while every recorded claim still exists with its uid and is not being deleted. Before it, the operator checks again, uncached, that the member is still
+lost, and the majority. After it, only the recorded uids count, because the claims that prove the loss are gone; the entry in
+`lostMembers` goes at this point too.
+
+1. **RemovePeer.** Remove the peer through the leader and wait until the leader lists it no more. This is the code of the
+   scale-down, taken out of `scale.go` so that both use it; it finds the id through the leader's list when the member does not
+   answer. When this takes longer than `upgradePolicy.stepTimeout`, also because the majority was lost, the replacement is
+   dropped, `Degraded` says `PeerStillPresent`, and the grace period starts again. That lets everything that waits go
+   first. If the removal commits after all, nothing is lost: the next attempt finds the peer gone.
+2. **DeleteVolumes.** Delete the recorded claims, each with its uid as a precondition, and wait until no claim with these uids
+   exists. The claims go before the pod: otherwise the StatefulSet would create the pod again with the old claim. Kubernetes
+   does not hold back the deletion for a pod that has no node.
+3. **DeletePod.** Delete the pod, with the recorded uid as a precondition, if it still exists and has no node. The StatefulSet
+   creates the claims and the pod again. A pod with another uid is already the new one. One with the recorded uid that has a
+   node by now is too: the StatefulSet controller also creates missing claims for a Pending pod.
+4. **WaitForMember.** Done when the pod is Ready, the leader lists the peer, the member follows that leader, and its lag is
+   within `upgradePolicy.maxLag`: the rule by which an upgrade goes on (`settled`), without that of the revision.
+
+**The node comes back.** Before the point of no return the replacement is dropped, with the Event `NodeReplacementCancelled`.
+If the peer was removed already, the member starts on its old volume and the server adds it to the group again, as it does for
+any member that was dropped while it was down. After that point the replacement goes on.
+
+**The feature is turned off midway.** The same: dropped before that point, finished after it. When the peer was removed
+already, the message says that the member is out of the group.
+
+**A full restart has to go ahead**, because the certificate expired and nobody can reach the members. Before that point the
+replacement is dropped and starts again after the restart. After it the replacement stays recorded and goes on when the
+restart is over: the other members have the data and are a majority without the new one.
+
+**A step after that point takes longer than `stepTimeout`** **(call: no setting of its own)**. `timedOut` is set and `Degraded`
+says `NodeReplacementTimedOut`. A big database may simply need longer, so nothing is undone, and the replacement finishes
+whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and follow
+their own checks. No other member is replaced.
+
+## What the user sees
+
+| Where | What |
+|---|---|
+| `Progressing` | `ReplacingMember` with the step. |
+| `Degraded` | `NodeLost`: a member is lost, with when it will be replaced or why it will not (no majority, what it waits for). `NodeLossUnknown`: nodes or volumes cannot be read, for example without the permission. `NodeReplacementTimedOut`, `PeerStillPresent`. |
+| Events | `NodeLost`, `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with the name of the volume left behind), `DeletePod`, `MemberReplaced`, `NodeReplacementCancelled`. |
+| Metrics | The existing action counter, with `replace_member`, `remove_peer`, `delete_pvc`, `delete_pod`. |
+
+With `enabled: false` the operator reads no nodes and reports none of this.
+
+A backup or restore that waits for a replacement gives the reason `WaitingForNodeReplacement`. This is one more case in
+`runBlocked`.
+
+## What happens to the old volume
+
+The operator deletes the PVC and never the PersistentVolume; it gets no permission for that. What follows is up to the
+reclaim policy. With `Delete` the provisioner usually cannot reach the dead node, so the volume object stays until somebody
+removes it, and if the node ever returns the provisioner may delete the data. With `Retain` the data stays on the disk. The
+README says to use a class with `reclaimPolicy: Retain` to keep the disk of a dead node. Archives in `backups-<pod>`, or in the
+backup directory of the data volume, are lost with it, as they are with the node.
+
+## Permissions
+
+New, through the markers: `persistentvolumeclaims` get, `persistentvolumes` get, `nodes` list. Nodes are listed only while a
+member has no node, and only their metadata.
+
+Nodes and volumes are cluster-scoped, so the Role of a namespace-scoped install cannot grant them. For that install the chart
+value `nodeReplacement.clusterRole: true` (default false) adds a ClusterRole with just these two rules and its binding.
+Without it the feature reports `NodeLossUnknown` and does nothing. A cluster-wide install needs no value.
+
+## Code
+
+- `internal/replacement`: pure functions for "is this volume lost" (claim, volume, nodes, keys) and "may it start, and what
+  is next" (status and observations). Tested without an API server.
+- `internal/controller/replace.go`: the I/O and the steps. It runs in step 4 of the reconcile, before scale and upgrade.
+- The decision to start is taken before `applySpec` can start an upgrade or a full restart in the same reconcile.
+- An existing cluster sees no change of its pod template.
+
+## Tests
+
+**First, before any other code:** on kind, delete the Node, the peer, the claim and the pod of member **0** of a cluster by hand,
+in the order above, on 26.12.1 and on the current snapshot. The server code says that a founding member with an empty volume
+joins again through the leader, but this has not been tried. If it does not, this design has to change. Try it also with the new
+member on the newer image and the others on the older one, as during an upgrade.
+
+- **Unit:** hostname and custom key, `matchFields`, zone key, several terms, no affinity, cordoned node, claim not bound.
+- **envtest:** each step repeated after a lost status write; each row of the table; the node returning before and after each
+  step; a claim or pod with another uid; no permission; two lost members; the timeout, and catching up after it; one and two
+  members; disabled; an upgrade with `pauseOnFailure: false`; a crash between the two claims; an expired certificate before and
+  after the point of no return; a new image in the spec while a member is lost.
+- **Chart:** the ClusterRole appears only when asked for.
+- **e2e on kind:** three members, writes running. Stop the container of a worker that holds member 0 and delete its Node. The
+  member is replaced on another worker, every acknowledged write is on it, and no other pod restarted. The node returns at the
+  end, with its zone label, so that the other tests can run. The grace period is 1m.
+
+## Known risks
+
+- **A Node object that is deleted while the machine still runs without a connection.** The old member may go on running there.
+  It is out of the group, so it cannot commit or win an election, but a client that still reaches it can read old data. The
+  README says to delete a Node only when the machine is off, which Kubernetes asks for too.
+- **A window without a spare.** A three-member cluster survives no further failure until the new member has caught up. That is
+  so since the node died, and the replacement does not make it worse.
+- **#34.** A StatefulSet that lost its token arguments would start the new member on another token. Fix #34 first.
+
+## Left to the builder
+
+Messages, the split of the envtest specs, and how the shared removal code is cut out of `scale.go`.
