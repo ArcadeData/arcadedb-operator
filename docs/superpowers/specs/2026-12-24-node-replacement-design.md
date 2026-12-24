@@ -101,6 +101,7 @@ The member is lost when all of this holds, read from the API server and not from
 
 Some CSI drivers use a node key of their own, for example TopoLVM. The operator takes more keys from the flag `--node-keys`
 (chart: `nodeReplacement.nodeKeys`, a list, default empty) **(call)**. With an unknown key nothing is ever deleted.
+The well-known keys of zones and regions are refused at startup: a zone without nodes would make its volumes look lost.
 
 A `backups-<pod>` claim is judged the same way and is deleted with the data only when it is lost too. When only that one
 is lost, nothing is replaced **(call)**: both use the same storage class, so this takes a hand-made claim.
@@ -183,7 +184,8 @@ because the claims that prove the loss are gone; the entry in `lostMembers` goes
 2. **DeleteVolumes.** Delete the recorded claims, each with its uid as a precondition, and wait until no claim with these uids
    exists. The claims go before the pod: otherwise the StatefulSet would create the pod again with the old claim. Kubernetes
    does not hold back the deletion for a pod that has no node.
-3. **DeletePod.** Delete the pod, with the recorded uid as a precondition, if it still exists and has no node. The StatefulSet
+3. **DeletePod.** Delete the pod if it still exists and has no node, with the recorded uid and the `resourceVersion` that was read as
+   preconditions: a pod that gets a node after the read keeps its uid. The StatefulSet
    creates the claims and the pod again. A pod with another uid is already the new one. One with the recorded uid that has a
    node by now is too: the StatefulSet controller also creates missing claims for a Pending pod.
 4. **WaitForMember.** Done when the pod is Ready, the leader lists the peer, the member follows that leader, and its lag is
@@ -218,19 +220,24 @@ goes with it. A full restart stops the new member like the others: the user aske
 **An upgrade after the timeout** never deletes the pod of the new member while the record exists, also not after a resume,
 unless that pod cannot start. Otherwise `selectNext` would pick it as an outdated follower and start its resync again. The
 upgrade restarts the other members as far as its checks allow, and waits for this one with its usual clock. When the time is
-over it pauses, here also with `pauseOnFailure: false`, because it cannot leave out a member that it has not upgraded. A
+over it pauses, here also with `pauseOnFailure: false`, because it cannot leave out a member that it has not upgraded: the
+timeout of a step and `staysPaused` both know this case, so that it does not end with the next reconcile, nor after a run. A
 paused upgrade lets backups run. So that the user can also give the member up, a scale-down that removes it does not wait for
-an upgrade that paused on it. The upgrade goes on by itself once the member has caught up.
+an upgrade that paused on it.
 
 **The step clock of an upgrade** does not run at `SelectPod` and `TransferLeader` while a member is lost and none of the
 cases that end the hold applies, nor during a replacement that has not timed out. It starts again when the replacement is over: `upgrade.startedAt` is
 set to that moment. Otherwise the grace period, or a replacement longer than `stepTimeout`, would pause the upgrade.
 
-**An upgrade that was paused because of the lost member** goes on by itself after `MemberReplaced` **(call)**: what it waited
-for is there. For that, a pause records in `status.upgrade.pausedFor` the members that were not settled, and it ends by
-itself only when the replaced member was the only one. The step does not tell: a user may have left the upgrade paused
-because of another member that has recovered since. A pause for anything else, such as a transfer that failed, has an empty
-list and stays.
+**An upgrade that was paused because of the lost member** goes on by itself once that member has caught up, or was scaled
+away **(call)**: what it waited for is over. For that, a pause records in `status.upgrade.pausedFor` the members that were
+not settled, by the rule of `WaitForMember`, without the revision; only for a pod that the upgrade has restarted the revision
+counts too. Otherwise every member that is not upgraded yet would be in the list. The pause ends by itself only when the
+replaced member was the only one, recorded as `status.upgrade.resumes` in the write that ends the replacement or the
+scale-down. So it survives a restart of the operator and a wait for a run: like the annotation, it waits while
+`status.activeRun` is set, and is stored before any pod is touched. The step does not tell: a user may have left the upgrade
+paused because of another member that has recovered since. A pause for anything else, such as a transfer that failed, has an
+empty list and stays.
 
 **A backup before an upgrade that waits for a replacement** does not run out of time: `clusterAtWork` counts a replacement that
 has not timed out.
@@ -271,14 +278,18 @@ them into a template of their own:
 
 - A cluster-wide install has both templates in its ClusterRole and needs no value.
 - A namespace-scoped install has only the first in its Role. The chart value `nodeReplacement.clusterRole: true` (default false)
-  adds a ClusterRole with just the second one and its binding. Without it the feature reports `NodeLossUnknown` and does nothing.
+  adds a ClusterRole with just the second one and its binding, both with the namespace of the release in the name, as two teams may use
+  the same release name. Without it the feature reports `NodeLossUnknown` and does nothing.
+  The README says today that such an install has no cluster-scoped object besides the CRDs, and gets this exception.
 
 ## Code
 
 - `internal/replacement`: pure functions for "is this volume lost" (claim, volume, nodes, keys) and "may it start, and what
   is next" (status and observations). Tested without an API server.
-- `internal/controller/replace.go`: the I/O and the steps. It runs in step 4 of the reconcile, before scale and upgrade.
-- The decision to start is taken before `applySpec` can start an upgrade or a full restart in the same reconcile.
+- `internal/controller/replace.go`: the I/O and the steps. The steps run in step 4 of the reconcile, before scale and upgrade.
+- The detection and the decision to start run before `gateUpgrade` and `reconcileSecurity`, and `lostMembers` is stored before the
+  template can be written. Otherwise a new image that is already in the spec when the loss is first seen, for example after the
+  operator was down, would be in the template before the hold applies.
 - An existing cluster sees no change of its pod template.
 
 ## Tests
@@ -295,7 +306,8 @@ the steps above. Three clusters: 26.12.1, 27.1.1-SNAPSHOT, and 26.12.1 with the 
 
 Not tried: a big database, TLS, and a storage class other than the one of kind.
 
-- **Unit:** hostname and custom key, `matchFields`, zone key, several terms, no affinity, cordoned node, claim not bound.
+- **Unit:** hostname and custom key, `matchFields`, zone key, several terms, no affinity, cordoned node, claim not bound,
+  a zone key in `--node-keys`.
 - **envtest:** each step repeated after a lost status write; each row of the table; the node returning before and after each
   step; a claim or pod with another uid; no permission; two lost members; the timeout, and catching up after it; one and two
   members; disabled; an upgrade with `pauseOnFailure: false`; a crash between the two claims; an expired certificate before and
@@ -310,8 +322,11 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
   end the hold, and a long one that does; an upgrade that waits at `SelectPod` through the grace period, and one that paused there
   before the loss was known; an upgrade that paused because of another member before the node was lost, which stays paused; a
   backup, and a scale-down of the new member, while an upgrade waits for it after the timeout, with both values of
-  `pauseOnFailure`; a scale-down whose removal was lost with the leader; two lost members of five and a held change.
-- **Chart:** the ClusterRole appears only when asked for; the namespaced Role never names `nodes` or `persistentvolumes`. The test of
+  `pauseOnFailure`; a scale-down whose removal was lost with the leader; two lost members of five and a held change;
+  a member that catches up while a backup runs, and an operator that restarts then; a paused upgrade whose member is scaled away; a
+  new image that is in the spec at the first reconcile that sees the loss; a pod that gets a node between the read and the delete.
+- **Chart:** the ClusterRole appears only when asked for; the namespaced Role never names `nodes` or `persistentvolumes`;
+  two namespaces with the same release name get two ClusterRoles. The test of
   the sync script has a rule that mixes them with namespaced resources.
 - **e2e on kind:** three members, writes running. Stop the container of a worker that holds member 0 and delete its Node. The
   member is replaced on another worker, every acknowledged write is on it, and no other pod restarted. The node returns at the
