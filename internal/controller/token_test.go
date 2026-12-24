@@ -1642,8 +1642,20 @@ var _ = Describe("Cluster token", func() {
 		c := e.get()
 		c.Status.ActiveRun = nil
 		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
-		e.reconcile()
-		Expect(e.condition("Upgrading").Reason).NotTo(Equal("Paused"))
+		// The pods are new, and the one that the upgrade waits for is not Ready yet.
+		Expect(c.Status.Upgrade.CurrentPod).NotTo(BeEmpty())
+		ready := func(is corev1.ConditionStatus) {
+			GinkgoHelper()
+			p := e.pods()[c.Status.Upgrade.CurrentPod]
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: is}}
+			Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+		}
+		ready(corev1.ConditionFalse)
+		for range 2 {
+			e.reconcile()
+			Expect(e.condition("Upgrading").Reason).To(Equal("UpgradingPod"))
+		}
+		ready(corev1.ConditionTrue)
 		e.settle()
 		Expect(e.get().Status.Upgrade).To(BeNil())
 		Expect(templateImage(e.sts())).To(Equal(otherImage))
