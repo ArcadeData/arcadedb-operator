@@ -116,6 +116,15 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 			setProgressing(c, metav1.ConditionFalse, reasonCertificateNameMissing, fmt.Sprintf("the scale-up to %d members waits: %s", want, why))
 			return false, nil
 		}
+		pod, err := r.leftBehind(ctx, c, sts, cur, want)
+		if err != nil {
+			return false, err
+		}
+		if pod != "" {
+			setProgressing(c, metav1.ConditionTrue, reasonScalingUp, fmt.Sprintf("the scale-up to %d members waits until pod %s is gone: "+
+				"an earlier scale-down removed it, and it has a cluster token of before", want, pod))
+			return false, nil
+		}
 		if err := r.setReplicas(ctx, c, sts, want); err != nil {
 			return false, err
 		}

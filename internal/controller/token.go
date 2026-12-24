@@ -361,6 +361,23 @@ func withoutLeftBehind(pods []corev1.Pod, replicas int32) []corev1.Pod {
 	return slices.DeleteFunc(slices.Clone(pods), func(p corev1.Pod) bool { return ordinalOf(p.Name) >= replicas })
 }
 
+// leftBehind returns the first pod from cur up to want that is still being deleted, on token arguments other than those of the
+// pod template, "" without one. A scale-up over it would make it count as a member again.
+func (r *ArcadeDBClusterReconciler) leftBehind(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cur, want int32) (string, error) {
+	pods, err := r.memberPods(ctx, c)
+	if err != nil {
+		return "", err
+	}
+	args := resources.TemplateSettings(&sts.Spec.Template.Spec).TokenArgs
+	for i := range pods {
+		if o := ordinalOf(pods[i].Name); o >= cur && o < want && !pods[i].DeletionTimestamp.IsZero() &&
+			!slices.Equal(resources.PodTokenArgs(&pods[i]), args) {
+			return pods[i].Name, nil
+		}
+	}
+	return "", nil
+}
+
 // restoreTokenArgs gives a pod template whose token arguments somebody changed those that the members run with, before anything is
 // decided on it: a member that starts with others, or without them, cannot work with the rest. A change of the token in the
 // spec does not come this way: it takes a full restart, and the template keeps the arguments until then. It returns the
@@ -378,7 +395,8 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	if err != nil {
 		return nil, err
 	}
-	pods = withoutLeftBehind(pods, replicasOf(live))
+	// The replicas of a StatefulSet that somebody edited do not say that a member left.
+	pods = withoutLeftBehind(pods, max(replicasOf(live), int32(len(c.Status.Members))))
 	ofSpec := resources.TokenArgs(c.Spec.HA.ExtraArgs)
 	args := podTokenArgs(pods, runsTokenArgs(c), ofSpec)
 	switch {

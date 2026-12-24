@@ -1872,7 +1872,7 @@ var _ = Describe("Cluster token", func() {
 	})
 
 	// holdDeletion keeps the pods in their deletion until the end of the spec, as on a lost node.
-	holdDeletion := func(ordinals ...int) {
+	holdDeletion := func(ordinals ...int) (release func()) {
 		GinkgoHelper()
 		set := func(finalizers ...string) {
 			for _, i := range ordinals {
@@ -1884,14 +1884,15 @@ var _ = Describe("Cluster token", func() {
 		}
 		set("arcadedb.com/test")
 		DeferCleanup(func() { set() })
+		return func() { set() }
 	}
 	// leaveBehind is a cluster of one member after a full restart from argA to another token, with a pod of the scale-down before it.
-	leaveBehind := func(to func(c *v1alpha1.ArcadeDBCluster)) {
+	leaveBehind := func(to func(c *v1alpha1.ArcadeDBCluster)) (release func()) {
 		GinkgoHelper()
 		e.create(2, withArg(argA))
 		e.settle()
 		e.expectAvailable()
-		holdDeletion(1)
+		release = holdDeletion(1)
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
 			c.Spec.Replicas = 1
 			c.Annotations["arcadedb.com/force-scale-down"] = annotationOn
@@ -1910,6 +1911,7 @@ var _ = Describe("Cluster token", func() {
 		}
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		Expect(tokenArgs(e.pods()[e.pod(1)].Spec)).To(Equal([]string{argA}))
+		return release
 	}
 
 	It("does not count a pod that a scale-down left behind on the token of before", func() {
@@ -1923,6 +1925,37 @@ var _ = Describe("Cluster token", func() {
 		e.reconcile()
 		Expect(*e.sts().Spec.Replicas).To(Equal(int32(1)))
 		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
+	})
+
+	It("does not scale up over a pod that a scale-down left behind on the token of before", func() {
+		release := leaveBehind(withArg(argB))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+		for range 3 {
+			e.tick()
+			Expect(*e.sts().Spec.Replicas).To(Equal(int32(1)))
+			Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
+		}
+		Expect(e.condition("Progressing").Message).To(ContainSubstring(e.pod(1) + " is gone"))
+		Expect(e.condition("Available").Status).To(Equal(metav1.ConditionTrue))
+		release()
+		e.settle()
+		Expect(e.pods()).To(HaveLen(2))
+		for _, p := range e.pods() {
+			Expect(tokenArgs(p.Spec)).To(Equal([]string{argB}), p.Name)
+		}
+		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenRestored"))
+	})
+
+	It("puts the argument back also when the replicas of the StatefulSet were edited with it", func() {
+		running(withArg(argA))
+		whole := *e.sts().Spec.Template.DeepCopy()
+		sts := e.sts()
+		sts.Spec.Replicas = new(int32)
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		setTokenArg(argB)
+		e.reconcile()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.events()).To(ContainSubstring("ClusterTokenRestored"))
 	})
 
 	It("does not take the argument of a pod that a scale-down left behind next to a generated token", func() {
