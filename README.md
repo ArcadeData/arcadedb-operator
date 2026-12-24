@@ -359,15 +359,17 @@ can be used. The message says how: if members were stopped already, the argument
 and after a failure another restart takes the annotation. A full restart that has not started yet waits as well, and `TLSReady`
 says so.
 
-Outside a full restart, the operator undoes a change of the token arguments in the pod template: it puts back those that most
-members run with, with the Event `ClusterTokenRestored`. When somebody deleted the StatefulSet, it is created again with the
-members that the cluster had, and a change of `replicas` follows as a normal scale. It gets the token arguments of the pods
-that still run, or else those in `ha.extraArgs`. If there are neither, and no pod is left, all
-members start on the token that the spec asks for, without a full restart. If that token cannot be used, or if a full
-restart was recorded and `ha.extraArgs` has no token arguments, the StatefulSet is not created, and `Degraded` has the reason
-`ClusterTokenMissing` and says what to do. A full restart that waits like this fails after the step timeout. If it has not stopped the
-members yet, it then goes on only with the annotation `arcadedb.com/allow-full-restart: "true"`. Backups and restores can start
-meanwhile, once a full restart has failed, and a recorded upgrade or scale-down goes on after them.
+Outside a full restart, the operator undoes a change of the token arguments in the pod template: it puts back those that
+the members run with, with the Event `ClusterTokenRestored`. If the members differ, because some restarted on the
+changed template, it goes by the oldest pod when that one runs the arguments of `ha.extraArgs`, and by most of the pods
+otherwise. When somebody deleted the StatefulSet, it is created again with the members that the cluster had, and a
+change of `replicas` follows as a normal scale. It gets the token arguments of the pods that still run, or else those in
+`ha.extraArgs`. If there are neither, and no pod is left, all members start on the token that the spec asks for, without
+a full restart. If that token cannot be used, or if a full restart was recorded and `ha.extraArgs` has no token
+arguments, the StatefulSet is not created, and `Degraded` has the reason `ClusterTokenMissing` and says what to do. A
+full restart that waits like this fails after the step timeout. If it has not stopped the members yet, it then goes on
+only with the annotation `arcadedb.com/allow-full-restart: "true"`. Backups and restores can start meanwhile, once a
+full restart has failed, and a recorded upgrade or scale-down goes on after them.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the

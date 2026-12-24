@@ -1422,6 +1422,32 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.events()).To(ContainSubstring("ClusterTokenRestored"))
 	})
 
+	for _, arg := range []string{"", argB} {
+		for _, repaired := range []bool{false, true} {
+			It(fmt.Sprintf("goes back to the argument of the spec after most members restarted on another template, replaced %t, repaired %t",
+				arg != "", repaired), func() {
+				running(withArg(argA))
+				whole := *e.sts().Spec.Template.DeepCopy()
+				time.Sleep(1100 * time.Millisecond) // the time of creation has seconds only
+				setTokenArg(arg)
+				for i := range 2 {
+					Expect(k8sClient.Delete(ctx, e.pods()[e.pod(i)], client.GracePeriodSeconds(0))).To(Succeed())
+				}
+				e.kube()
+				Expect(tokenArgs(e.pods()[e.pod(0)].Spec)).NotTo(ContainElement(argA))
+				if repaired {
+					setTemplate(whole)
+				}
+				e.reconcile()
+				Expect(e.sts().Spec.Template).To(Equal(whole))
+				e.kube()
+				e.settle()
+				expectPodsMount("", []string{argA})
+				Expect(e.deletes()).To(ConsistOf(HaveSuffix("-0"), HaveSuffix("-1")), "not the one that kept the argument")
+			})
+		}
+	}
+
 	It("puts the argument back behind the gate of a backup before an upgrade, and changes nothing else", func() {
 		running(withArg(argA))
 		whole := *e.sts().Spec.Template.DeepCopy()
@@ -1595,6 +1621,8 @@ var _ = Describe("Cluster token", func() {
 		deletes := len(e.deletes())
 		lose()
 		Expect(e.get().Status.Upgrade).NotTo(BeNil())
+		e.now = e.now.Add(24 * time.Hour)
+		e.tick()
 		claim()
 		e.edit(withArgA)
 		e.reconcile()
@@ -1608,6 +1636,17 @@ var _ = Describe("Cluster token", func() {
 		}
 		Expect(e.condition("Upgrading").Reason).To(Equal("WaitingForRun"))
 		Expect(e.deletes()).To(HaveLen(deletes))
+
+		By("the run over: the wait does not count for the step timeout")
+		e.now = e.now.Add(time.Hour)
+		c := e.get()
+		c.Status.ActiveRun = nil
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		e.reconcile()
+		Expect(e.condition("Upgrading").Reason).NotTo(Equal("Paused"))
+		e.settle()
+		Expect(e.get().Status.Upgrade).To(BeNil())
+		Expect(templateImage(e.sts())).To(Equal(otherImage))
 	})
 
 	It("lets a run start while the StatefulSet waits, also when a scale-down and an upgrade waited for the run before", func() {
@@ -1735,24 +1774,27 @@ func TestPodTokenArgs(t *testing.T) {
 		}
 	}
 	const a, b = "-Darcadedb.ha.clusterToken=a", "-Darcadedb.ha.clusterToken=b"
+	argA, argB := []string{a}, []string{b}
 	for name, tc := range map[string]struct {
 		pods  []corev1.Pod
+		spec  []string
 		other bool // the token is not one of ha.extraArgs
 		want  []string
 	}{
-		"no pod":                           {},
-		"none has any":                     {pods: []corev1.Pod{pod(0, 1), pod(1, 1)}},
-		"the most":                         {pods: []corev1.Pod{pod(0, 9, b), pod(1, 1, a), pod(2, 1, a)}, want: []string{a}},
-		"a tie, the lower one restarted":   {pods: []corev1.Pod{pod(0, 1, b), pod(1, 9, a)}, want: []string{a}},
-		"a tie, the higher one restarted":  {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1, b)}, want: []string{a}},
-		"a tie with none, which is as old": {pods: []corev1.Pod{pod(0, 1), pod(1, 1, a)}, want: []string{a}},
-		"another token, a tie with none, which is as old": {pods: []corev1.Pod{pod(0, 1), pod(1, 1, a)}, other: true},
-		"another token, a tie with none, which is newer":  {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1)}, other: true},
-		"another token, the most":                         {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1), pod(2, 1)}, other: true},
-		"a tie with none, which is older":                 {pods: []corev1.Pod{pod(0, 9), pod(1, 1, a)}, want: []string{a}},
-		"a tie of pods that are the same age":             {pods: []corev1.Pod{pod(1, 1, b), pod(0, 1, a)}, want: []string{a}},
+		"no pod":                          {spec: argA},
+		"none has any":                    {pods: []corev1.Pod{pod(0, 1), pod(1, 1)}, spec: argA},
+		"the most":                        {pods: []corev1.Pod{pod(0, 9, b), pod(1, 1, a), pod(2, 1, a)}, want: argA},
+		"a tie, the lower one restarted":  {pods: []corev1.Pod{pod(0, 1, b), pod(1, 9, a)}, want: argA},
+		"a tie, the higher one restarted": {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1, b)}, want: argA},
+		"a tie of the same age":           {pods: []corev1.Pod{pod(1, 1, b), pod(0, 1, a)}, want: argA},
+		"most restarted without":          {pods: []corev1.Pod{pod(0, 1), pod(1, 1), pod(2, 9, a)}, want: argA},
+		"most restarted on others, the oldest has those of the spec": {pods: []corev1.Pod{pod(0, 1, b), pod(1, 1, b), pod(2, 9, a)}, spec: argA, want: argA},
+		"most restarted on others, which the spec has too":           {pods: []corev1.Pod{pod(0, 1, b), pod(1, 9, a), pod(2, 9, a)}, spec: argB, want: argA},
+		"all have others than the spec":                              {pods: []corev1.Pod{pod(0, 1, b), pod(1, 1, b)}, spec: argA, want: argB},
+		"another token, one is left without":                         {pods: []corev1.Pod{pod(0, 9, a), pod(1, 9, a), pod(2, 1)}, other: true},
+		"another token, all have some":                               {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1, a)}, other: true, want: argA},
 	} {
-		if got := podTokenArgs(tc.pods, !tc.other); !slices.Equal(got, tc.want) {
+		if got := podTokenArgs(tc.pods, !tc.other, tc.spec); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}

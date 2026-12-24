@@ -319,15 +319,26 @@ func runsTokenArgs(c *v1alpha1.ArcadeDBCluster) bool {
 	return c.Status.ClusterToken != nil && c.Status.ClusterToken.Source == v1alpha1.TokenExtraArgs
 }
 
-// podTokenArgs are the token arguments of ha.extraArgs that the members run with, nil without any: those that most pods have, as
-// one may have restarted on a pod template that somebody changed. Of as many, any count more than none when the token is one of
-// ha.extraArgs, which argsRun tells, and none more than any when it is not. Then those of the oldest pod count, which started
-// before the change.
-func podTokenArgs(pods []corev1.Pod, argsRun bool) []string {
+// podTokenArgs are the token arguments of ha.extraArgs that the members are to go on with, nil without any. Outside a full
+// restart they are the same on every pod, except on one that has restarted on a pod template that somebody changed. argsRun is
+// whether the token is one of ha.extraArgs, and ofSpec are the token arguments there.
+//
+// With another token there are none, as soon as one pod runs without. With one of ha.extraArgs, pods without any never count, as
+// they are on the derived token. If the oldest pod, which started before such a change, runs those of the spec, these are the
+// ones, also when most pods have restarted since. Otherwise it is those that most pods have, and of as many, the older ones.
+func podTokenArgs(pods []corev1.Pod, argsRun bool, ofSpec []string) []string {
 	pods = slices.Clone(pods)
 	slices.SortFunc(pods, func(a, b corev1.Pod) int {
 		return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), cmp.Compare(ordinalOf(a.Name), ordinalOf(b.Name)))
 	})
+	without := func(p corev1.Pod) bool { return len(resources.PodTokenArgs(&p)) == 0 }
+	if !argsRun && slices.ContainsFunc(pods, without) {
+		return nil
+	}
+	pods = slices.DeleteFunc(pods, without)
+	if len(pods) > 0 && slices.Equal(resources.PodTokenArgs(&pods[0]), ofSpec) {
+		return ofSpec
+	}
 	var args []string
 	most := 0
 	for i := range pods {
@@ -337,7 +348,7 @@ func podTokenArgs(pods []corev1.Pod, argsRun bool) []string {
 				n++
 			}
 		}
-		if n > most || n == most && (len(have) > 0) != (len(args) > 0) && (len(have) > 0) == argsRun {
+		if n > most {
 			args, most = have, n
 		}
 	}
@@ -361,8 +372,16 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	if err != nil {
 		return nil, err
 	}
-	args := podTokenArgs(pods, runsTokenArgs(c))
-	if len(pods) == 0 || slices.Equal(args, have) {
+	ofSpec := resources.TokenArgs(c.Spec.HA.ExtraArgs)
+	args := podTokenArgs(pods, runsTokenArgs(c), ofSpec)
+	switch {
+	case len(pods) == 0 || slices.Equal(args, have):
+		return live, nil
+	case runsTokenArgs(c) && len(args) == 0:
+		// No member runs with any: there is nothing to go by, and nothing better than what somebody has put there.
+		return live, nil
+	case len(pods) == 1 && len(c.Status.Members) <= 1 && len(have) > 0 && slices.Equal(have, ofSpec):
+		// The only member has nobody to disagree with.
 		return live, nil
 	}
 	settings := resources.InUse(c, live)
@@ -416,10 +435,10 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		}
 		return ofSpec, lost, nil
 	}
-	if len(pods) > 0 {
-		return podTokenArgs(pods, true), nil, nil
+	if args = podTokenArgs(pods, true, ofSpec); len(args) > 0 {
+		return args, nil, nil
 	}
-	if len(ofSpec) > 0 {
+	if len(ofSpec) > 0 || len(pods) > 0 {
 		return ofSpec, nil, nil
 	}
 	st, reason, msg, err := r.token(ctx, c, true)
@@ -467,6 +486,10 @@ func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1a
 			reason = reasonFullRestartFailed
 		}
 		setUpgrading(c, metav1.ConditionTrue, reason, bounded("full restart for "+changeName(f.Kind)+": "+msg, maxConditionMessage))
+	}
+	if u := c.Status.Upgrade; u != nil && !paused(c) {
+		// Its step cannot go on here. Its time starts again once it can, also after a run that started meanwhile.
+		u.StartedAt = metav1.Time{}
 	}
 	setDegraded(c, reasonClusterTokenMissing, bounded(msg, maxConditionMessage))
 	_, backupsErr := r.reportBackups(ctx, c)
