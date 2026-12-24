@@ -364,8 +364,9 @@ members run with, with the Event `ClusterTokenRestored`. When somebody deleted t
 arguments of the pods that still run, or else with those in `ha.extraArgs`. If there are neither, and no pod is left, all
 members start on the token that the spec asks for, without a full restart. If that token cannot be used, or if a full
 restart was recorded and `ha.extraArgs` has no token arguments, the StatefulSet is not created, and `Degraded` has the reason
-`ClusterTokenMissing` and says what to do. A full restart that waits like this fails after the step timeout, and then no longer
-holds back backups.
+`ClusterTokenMissing` and says what to do. A full restart that waits like this fails after the step timeout. If it has not stopped the
+members yet, it then goes on only with the annotation `arcadedb.com/allow-full-restart: "true"`. Backups and restores can start
+meanwhile, once a full restart has failed, and a recorded upgrade or scale-down goes on after them.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the

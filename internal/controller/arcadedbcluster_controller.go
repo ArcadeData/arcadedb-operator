@@ -206,9 +206,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own. A full restart takes their place.
-	scaleDone, upgradeDone, resumed, err := r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token)
-	if err != nil {
-		return ctrl.Result{}, err
+	var scaleDone, upgradeDone, resumed bool
+	// The stored status may still let a run start next to a recorded change: the one that ends that goes first.
+	if !waitsForLostToken(orig) {
+		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	reportWaitingRestart(c, sec.restart)
 	r.reportToken(c, sec.token)

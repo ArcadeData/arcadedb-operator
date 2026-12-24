@@ -77,6 +77,11 @@ var scaleReasons = map[string]bool{
 func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient) (done bool, err error) {
 	if sd := c.Status.ScaleDown; sd != nil {
 		sd.TargetReplicas = c.Spec.Replicas
+		if run := c.Status.ActiveRun; run != nil && sd.Removing != "" {
+			// It started while the StatefulSet waited for its token.
+			setProgressing(c, metav1.ConditionTrue, reasonWaitingForRun, fmt.Sprintf("the removal of %s waits for %s to finish", sd.Removing, describeRun(run)))
+			return false, nil
+		}
 		if sd.Removing != "" {
 			finished, err := r.removeMember(ctx, c, sts, cl)
 			if err != nil || !finished {

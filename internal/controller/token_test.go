@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1502,13 +1503,22 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.condition("Upgrading").Reason).To(Equal("FullRestartFailed"))
 		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: "b", UID: "u"})
 		Expect(reason).To(BeEmpty())
+		Expect(e.condition("Degraded").Message).To(ContainSubstring(allowFullRestart))
 
-		By("the argument put back")
+		By("the argument put back a day later: nobody stops without the annotation")
+		e.now = e.now.Add(24 * time.Hour)
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
 			c.Spec.HA.ClusterToken = nil
 			withArg(argB)(c)
-			c.Annotations[allowFullRestart] = annotationOn
 		})
+		for range 4 {
+			e.tick()
+		}
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.condition("Degraded").Reason).To(Equal("ClusterTokenMissing"))
+		Expect(e.condition("Degraded").Message).To(And(ContainSubstring(allowFullRestart), ContainSubstring("every member stops")))
+		expectHidden(argB)
+		e.annotate(allowFullRestart)
 		e.settle()
 		Expect(e.get().Status.FullRestart).To(BeNil())
 		expectPodsMount("", []string{argB})
@@ -1527,4 +1537,116 @@ var _ = Describe("Cluster token", func() {
 			Expect(p.Spec.Containers[0].Image).To(Equal(otherImage), name)
 		}
 	})
+
+	// lose deletes the StatefulSet and its pods, once the token argument has left the spec for a Secret that does not exist.
+	lose := func() {
+		GinkgoHelper()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withUserSecret(c)
+		})
+		deleteStatefulSet(true)
+		for range 2 {
+			e.tick()
+		}
+		Expect(e.sts()).To(BeNil())
+		Expect(e.condition("Degraded").Reason).To(Equal("ClusterTokenMissing"))
+	}
+	var run v1alpha1.RunRef
+	// claim is what a run does that starts, and withArgA what the user does then.
+	claim := func() {
+		GinkgoHelper()
+		b := &v1alpha1.ArcadeDBBackup{ObjectMeta: metav1.ObjectMeta{Name: e.name + "-run", Namespace: testNamespace},
+			Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+		b.Status.Phase = v1alpha1.PhaseRunning
+		Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
+		run = v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
+		c := e.get()
+		reason, _ := runBlocked(c, run)
+		Expect(reason).To(BeEmpty())
+		c.Status.ActiveRun = &run
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+	}
+	withArgA := func(c *v1alpha1.ArcadeDBCluster) {
+		c.Spec.HA.ClusterToken = nil
+		withArg(argA)(c)
+	}
+
+	It("lets a run start while the StatefulSet waits during an upgrade, which then waits for the run", func() {
+		running(withArg(argA))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
+		e.while(func() bool { return len(e.deletes()) < 1 }, e.tick)
+		deletes := len(e.deletes())
+		lose()
+		Expect(e.get().Status.Upgrade).NotTo(BeNil())
+		claim()
+		e.edit(withArgA)
+		e.reconcile()
+		Expect(e.sts()).NotTo(BeNil())
+		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: e.name + "-next", UID: "n"})
+		Expect(reason).NotTo(BeEmpty())
+		reason, _ = runBlocked(e.get(), run)
+		Expect(reason).To(BeEmpty(), "it keeps the claim")
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.condition("Upgrading").Reason).To(Equal("WaitingForRun"))
+		Expect(e.deletes()).To(HaveLen(deletes))
+	})
+
+	It("lets a run start while the StatefulSet waits during a scale-down, which then waits for the run", func() {
+		running(withArg(argA))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+		e.reconcile()
+		Expect(e.get().Status.ScaleDown).NotTo(BeNil())
+		lose()
+		Expect(e.get().Status.ScaleDown).NotTo(BeNil())
+
+		By("the argument back: no run can start any more before the scale-down goes on")
+		e.edit(withArgA)
+		e.reconcile()
+		reason, _ := runBlocked(e.get(), run)
+		Expect(reason).To(Equal("WaitingForScaleDown"))
+		Expect(e.get().Status.ScaleDown.StartedAt.IsZero()).To(BeTrue())
+		lose()
+
+		claim()
+		e.edit(withArgA)
+		for range 4 {
+			e.reconcile()
+			e.kube()
+		}
+		Expect(e.get().Status.ScaleDown.Removing).To(Equal(e.pod(2)))
+		Expect(e.get().Status.ScaleDown.StartedAt.IsZero()).To(BeTrue(), "no peer was removed")
+		Expect(e.condition("Progressing").Reason).To(Equal("WaitingForRun"))
+	})
 })
+
+func TestPodTokenArgs(t *testing.T) {
+	now := time.Now()
+	pod := func(ordinal, age int, args ...string) corev1.Pod {
+		return corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("db-%d", ordinal), CreationTimestamp: metav1.NewTime(now.Add(-time.Duration(age) * time.Minute))},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: resources.ContainerName, Command: append([]string{"bin/server.sh"}, args...)}}},
+		}
+	}
+	const a, b = "-Darcadedb.ha.clusterToken=a", "-Darcadedb.ha.clusterToken=b"
+	for name, tc := range map[string]struct {
+		pods []corev1.Pod
+		want []string
+	}{
+		"no pod":                              {},
+		"none has any":                        {pods: []corev1.Pod{pod(0, 1), pod(1, 1)}},
+		"the most":                            {pods: []corev1.Pod{pod(0, 9, b), pod(1, 1, a), pod(2, 1, a)}, want: []string{a}},
+		"a tie, the lower one restarted":      {pods: []corev1.Pod{pod(0, 1, b), pod(1, 9, a)}, want: []string{a}},
+		"a tie, the higher one restarted":     {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1, b)}, want: []string{a}},
+		"a tie with none, which is as old":    {pods: []corev1.Pod{pod(0, 1), pod(1, 1, a)}, want: []string{a}},
+		"a tie with none, which is older":     {pods: []corev1.Pod{pod(0, 9), pod(1, 1, a)}, want: []string{a}},
+		"a tie of pods that are the same age": {pods: []corev1.Pod{pod(1, 1, b), pod(0, 1, a)}, want: []string{a}},
+	} {
+		if got := podTokenArgs(tc.pods); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
