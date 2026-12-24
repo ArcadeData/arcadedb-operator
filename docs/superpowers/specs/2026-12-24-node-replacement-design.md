@@ -101,7 +101,9 @@ The member is lost when all of this holds, read from the API server and not from
 
 Some CSI drivers use a node key of their own, for example TopoLVM. The operator takes more keys from the flag `--node-keys`
 (chart: `nodeReplacement.nodeKeys`, a list, default empty) **(call)**. With an unknown key nothing is ever deleted.
-The well-known keys of zones and regions are refused at startup: a zone without nodes would make its volumes look lost.
+Keys that end in `/zone` or `/region` are refused at startup, which covers the well-known ones and those of the CSI drivers
+of the clouds: a zone without nodes would make its volumes look lost. A configured key that has the same value on two nodes
+does not name a node either: it is ignored, and `Degraded` says so with `NodeLossUnknown`.
 
 A `backups-<pod>` claim is judged the same way and is deleted with the data only when it is lost too. When only that one
 is lost, nothing is replaced **(call)**: both use the same storage class, so this takes a hand-made claim.
@@ -147,7 +149,11 @@ If several members are lost, the lowest ordinal goes first and the next one wait
 With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a new
 image or on new settings, the **whole** pod template stays as it is from the moment a member is lost until the replacement is
 over, and a roll or a full restart for TLS or the token waits (`stepWaits`, `restartWaits`). The exception is a full restart
-after an expired certificate. This applies only while no upgrade is recorded.
+after an expired certificate. This applies only while no upgrade is recorded and every other member runs the update revision.
+
+Without the second condition, the template is new already although no upgrade is recorded, as the upgrade waits for a backup
+or a scale-down. To hold it would not help, and would keep back a fix of a broken image. The new member then starts on the
+new template, as during an upgrade.
 
 The hold must not keep back the change that would repair the cluster, so it ends in these cases:
 
@@ -163,7 +169,7 @@ The hold must not keep back the change that would repair the cluster, so it ends
 The **update revision** is `status.updateRevision` of the StatefulSet, once `status.observedGeneration` has reached its
 generation. `status.currentRevision` does not advance with `OnDelete` and is never used.
 
-During an upgrade the template has the new image already, and the new member starts on it **(call)**. If that image is broken,
+During an upgrade, or one that waits as above, the template has the new image already, and the new member starts on it **(call)**. If that image is broken,
 the member does not come back until the image is fixed. That costs nothing more: its old volume is lost either way, and the
 other members are not touched.
 
@@ -236,8 +242,9 @@ counts too. Otherwise every member that is not upgraded yet would be in the list
 replaced member was the only one, recorded as `status.upgrade.resumes` in the write that ends the replacement or the
 scale-down. So it survives a restart of the operator and a wait for a run: like the annotation, it waits while
 `status.activeRun` is set, and is stored before any pod is touched. The step does not tell: a user may have left the upgrade
-paused because of another member that has recovered since. A pause for anything else, such as a transfer that failed, has an
-empty list and stays.
+paused because of another member that has recovered since. The list is therefore cleared as soon as a member in it is settled
+again without having been replaced or scaled away: from then on only the annotation ends the pause. A pause for anything
+else, such as a transfer that failed, has an empty list and stays.
 
 **A backup before an upgrade that waits for a replacement** does not run out of time: `clusterAtWork` counts a replacement that
 has not timed out.
@@ -307,7 +314,8 @@ the steps above. Three clusters: 26.12.1, 27.1.1-SNAPSHOT, and 26.12.1 with the 
 Not tried: a big database, TLS, and a storage class other than the one of kind.
 
 - **Unit:** hostname and custom key, `matchFields`, zone key, several terms, no affinity, cordoned node, claim not bound,
-  a zone key in `--node-keys`.
+  zone keys in `--node-keys`, well-known and of CSI drivers, a key that two
+  nodes share.
 - **envtest:** each step repeated after a lost status write; each row of the table; the node returning before and after each
   step; a claim or pod with another uid; no permission; two lost members; the timeout, and catching up after it; one and two
   members; disabled; an upgrade with `pauseOnFailure: false`; a crash between the two claims; an expired certificate before and
@@ -324,7 +332,9 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
   backup, and a scale-down of the new member, while an upgrade waits for it after the timeout, with both values of
   `pauseOnFailure`; a scale-down whose removal was lost with the leader; two lost members of five and a held change;
   a member that catches up while a backup runs, and an operator that restarts then; a paused upgrade whose member is scaled away; a
-  new image that is in the spec at the first reconcile that sees the loss; a pod that gets a node between the read and the delete.
+  new image that is in the spec at the first reconcile that sees the loss; a pod that gets a node between the read and the delete;
+  a pause, the recovery of its member and then the loss of its node; an image change during a backup and then a node loss, also
+  with a broken image that is fixed.
 - **Chart:** the ClusterRole appears only when asked for; the namespaced Role never names `nodes` or `persistentvolumes`;
   two namespaces with the same release name get two ClusterRoles. The test of
   the sync script has a rule that mixes them with namespaced resources.
