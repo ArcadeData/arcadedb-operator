@@ -355,6 +355,12 @@ func podTokenArgs(pods []corev1.Pod, argsRun bool, ofSpec []string) []string {
 	return args
 }
 
+// withoutLeftBehind drops the pods at or above the replicas. A scale-down took them out of the group, and one that is stuck in its
+// deletion, such as on a lost node, was not there for a change of the token since.
+func withoutLeftBehind(pods []corev1.Pod, replicas int32) []corev1.Pod {
+	return slices.DeleteFunc(slices.Clone(pods), func(p corev1.Pod) bool { return ordinalOf(p.Name) >= replicas })
+}
+
 // restoreTokenArgs gives a pod template whose token arguments somebody changed those that the members run with, before anything is
 // decided on it: a member that starts with others, or without them, cannot work with the rest. A change of the token in the
 // spec does not come this way: it takes a full restart, and the template keeps the arguments until then. It returns the
@@ -372,6 +378,7 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	if err != nil {
 		return nil, err
 	}
+	pods = withoutLeftBehind(pods, replicasOf(live))
 	ofSpec := resources.TokenArgs(c.Spec.HA.ExtraArgs)
 	args := podTokenArgs(pods, runsTokenArgs(c), ofSpec)
 	switch {
@@ -449,6 +456,9 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		}
 		return ofSpec, lost, nil
 	}
+	if len(c.Status.Members) > 0 {
+		pods = withoutLeftBehind(pods, createdReplicas(c, pods))
+	}
 	if args = podTokenArgs(pods, true, ofSpec); len(args) > 0 {
 		return args, nil, nil
 	}
@@ -519,6 +529,12 @@ func (r *ArcadeDBClusterReconciler) waitForLostToken(ctx context.Context, c *v1a
 	}
 	if conflict {
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
+	if f := c.Status.FullRestart; f != nil && !f.Failed && allowanceSet(c) {
+		// Nothing asks for it before the restart has failed. Kept, it would let the restart go on days later.
+		if err := r.removeAnnotations(ctx, c, security.AnnotationAllowFullRestart); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if err := errors.Join(backupsErr, gate.err); err != nil {
 		return ctrl.Result{}, err

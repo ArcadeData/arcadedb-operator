@@ -1871,6 +1871,85 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.condition("Degraded").Message).To(ContainSubstring(allowFullRestart))
 	})
 
+	It("does not count a pod that a scale-down left behind on the token of before", func() {
+		e.create(2, withArg(argA))
+		e.settle()
+		e.expectAvailable()
+		left := e.pods()[e.pod(1)]
+		left.Finalizers = []string{"arcadedb.com/test"}
+		Expect(k8sClient.Update(ctx, left)).To(Succeed())
+		DeferCleanup(func() {
+			if p := e.pods()[e.pod(1)]; p != nil {
+				p.Finalizers = nil
+				Expect(k8sClient.Update(ctx, p)).To(Succeed())
+			}
+		})
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Replicas = 1
+			c.Annotations["arcadedb.com/force-scale-down"] = annotationOn
+		})
+		e.settle()
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(1)))
+		Expect(e.pods()[e.pod(1)].DeletionTimestamp).NotTo(BeNil())
+
+		time.Sleep(1100 * time.Millisecond) // the time of creation has seconds only
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg(argB)(c)
+			c.Annotations[allowFullRestart] = annotationOn
+		})
+		for range 12 {
+			e.tick()
+		}
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
+		Expect(tokenArgs(e.pods()[e.pod(0)].Spec)).To(Equal([]string{argB}))
+		Expect(tokenArgs(e.pods()[e.pod(1)].Spec)).To(Equal([]string{argA}))
+		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenRestored"))
+
+		By("the StatefulSet deleted: it comes back with the token of the member")
+		deleteStatefulSet(false)
+		e.reconcile()
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(1)))
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
+	})
+
+	It("does not keep an annotation that was set before the restart failed for when the argument is back", func() {
+		startUnwritten()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGenerated(c)
+		})
+		deleteStatefulSet(false)
+		e.tick()
+		e.annotate(allowFullRestart)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		Expect(e.get().Annotations).NotTo(HaveKey(allowFullRestart))
+		e.now = e.now.Add(11 * time.Minute)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeTrue())
+		e.now = e.now.Add(24 * time.Hour)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ClusterToken = nil
+			withArg(argB)(c)
+		})
+		for range 4 {
+			e.tick()
+		}
+		Expect(e.sts()).To(BeNil())
+		Expect(e.deletes()).To(BeEmpty())
+
+		By("set after the failure, it stays until the argument is back")
+		e.edit(withArg(""))
+		e.annotate(allowFullRestart)
+		e.tick()
+		Expect(e.get().Annotations).To(HaveKey(allowFullRestart))
+		e.edit(withArg(argB))
+		e.settle()
+		Expect(e.get().Status.FullRestart).To(BeNil())
+		expectPodsMount("", []string{argB})
+	})
+
 	It("tells a run about every member that may still run while the StatefulSet waits", func() {
 		running(withArg(argA))
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
