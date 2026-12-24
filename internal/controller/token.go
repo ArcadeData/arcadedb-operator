@@ -397,6 +397,10 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	}
 	// The replicas of a StatefulSet that somebody edited do not say that a member left.
 	pods = withoutLeftBehind(pods, max(replicasOf(live), int32(len(c.Status.Members))))
+	// Nor do they say that a pod that is on its way out above the replicas of the spec is a member again.
+	pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool {
+		return !p.DeletionTimestamp.IsZero() && ordinalOf(p.Name) >= c.Spec.Replicas
+	})
 	ofSpec := resources.TokenArgs(c.Spec.HA.ExtraArgs)
 	args := podTokenArgs(pods, runsTokenArgs(c), ofSpec)
 	switch {
