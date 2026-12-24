@@ -67,6 +67,8 @@ status:
     - pod: db-1
       node: worker-2                 # the value that the volume asks for
       since: "2026-12-24T10:00:00Z"
+      blockedSince: null             # since when a replacement cannot start, see "The template of the new member"
+      droppedAt: null                # when the last attempt was dropped, until the next one starts
   nodeReplacement:                   # the replacement under way
     pod: db-1
     node: worker-2
@@ -117,7 +119,7 @@ After `gracePeriod`, when all of this holds:
 | Under way | What the replacement does |
 |---|---|
 | Backup or restore (`status.activeRun`) | Waits for it. It then goes ahead of runs that are Pending, like a scale-down. |
-| Upgrade, paused or not | Starts only between two members: when the upgrade has no current pod, or waits for the lost one. The upgrade then holds still until the replacement is over **(call)**. To wait for its end would deadlock: the upgrade waits for the missing member, and with `pauseOnFailure: false` it never pauses. |
+| Upgrade, paused or not | Starts only between two members: when no pod other than the lost one is gone, terminating, or on the update revision without being settled, which is the rule of `selectNext`. The step does not matter: `TransferLeader` names a current pod and has deleted nothing, and its restart waits for the lost member, so waiting for it would deadlock. The upgrade then holds still until the replacement is over **(call)**. To wait for its end would deadlock: the upgrade waits for the missing member, and with `pauseOnFailure: false` it never pauses. |
 | Upgrade that has not started, with its backup | Waits from the moment the member is lost, and the pod template stays as it is. |
 | Scale or full restart that has not started | The replacement goes first, once the grace period is over. A full restart after an expired certificate goes ahead of it. |
 | Scale-down whose peer removal was not requested yet | Takes it back (`status.scaleDown` is cleared). It starts again afterwards, as the spec still asks for it. Without this, a scale-down that waits for one more Ready member would wait forever. The annotation `force-scale-down` is kept for it. See below for how the status tells. |
@@ -139,8 +141,16 @@ If several members are lost, the lowest ordinal goes first and the next one wait
 With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a new
 image or on new settings, the **whole** pod template stays as it is from the moment a member is lost until the replacement is
 over, and a roll or a full restart for TLS or the token waits (`stepWaits`, `restartWaits`). The exception is a full restart
-after an expired certificate. This applies only while no upgrade is recorded, while a replacement can start (not without a
-majority, and not when the nodes cannot be read), and until it has timed out.
+after an expired certificate. This applies only while no upgrade is recorded.
+
+The hold must not keep back the change that would repair the cluster, so it ends in these cases:
+
+- **The replacement was dropped** (`droppedAt`): until the next attempt starts, whatever waited goes first.
+- **The replacement cannot start** by any condition above, other than the grace period or a backup or restore that runs, for
+  longer than `stepTimeout`, counted from `blockedSince`. A readiness probe that fails once, one failed read of the nodes or an
+  election does not end it, because a template that is written cannot be taken back.
+- **A full restart has failed** and the other members do not run the update revision: at once, as only a restart gets on.
+- **The replacement has timed out.**
 
 The **update revision** is `status.updateRevision` of the StatefulSet, once `status.observedGeneration` has reached its
 generation. `status.currentRevision` does not advance with `OnDelete` and is never used.
@@ -173,8 +183,8 @@ because the claims that prove the loss are gone; the entry in `lostMembers` goes
    within `upgradePolicy.maxLag`: the rule by which an upgrade goes on (`settled`), without that of the revision. A new pod that cannot
    start (its image cannot be pulled, it crashes again and again, or no node takes it) and does not have the update revision
    is deleted, so that a fixed template reaches it: `OnDelete` restarts nothing, and the upgrade cannot get to this pod
-   while it needs it as one of the Ready members. A pod that runs and catches up is never deleted for a change of the
-   template: that would start the resync again.
+   while it needs it as one of the Ready members. A pod that runs and catches up is not deleted for a change of the
+   template, also not by an upgrade after the timeout: that would start the resync again.
 
 **No progress before the point of no return.** `DeleteVolumes` is dropped after `stepTimeout` like `RemovePeer`, when no
 deletion was accepted: the majority was lost, or the API server refuses. `Degraded` says why, the grace period starts again,
@@ -192,17 +202,23 @@ replacement is dropped and starts again after the restart. After it, `DeleteVolu
 the restart, which would otherwise wait for a pod that cannot be scheduled, and only `WaitForMember` waits for its end. The
 other members have the data and are a majority without the new one.
 
-**A step after that point takes longer than `stepTimeout`** **(call: no setting of its own)**. `timedOut` is set and `Degraded`
-says `NodeReplacementTimedOut`. A big database may simply need longer, so nothing is undone, and the replacement finishes
-whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and follow
-their own checks. No other member is replaced. When the member is scaled away, before
-or after the timeout, the record goes with it.
+**A step after that point takes longer than `stepTimeout`** **(call: no setting of its own)**. `timedOut` is set and
+`Degraded` says `NodeReplacementTimedOut`. A big database may simply need longer, so nothing is undone, and the replacement
+finishes whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and
+follow their own checks, with one exception: while the record exists, an upgrade does not delete the pod of the new member,
+and does not take it as the next one, unless that pod cannot start. It waits for it with a step clock that does not run.
+Otherwise `selectNext` would pick it as an outdated follower and start its resync again. A full restart stops it like the
+others: the user asked for that, or the certificate expired. No other member is replaced. When the member is scaled away,
+before or after the timeout, the record goes with it.
 
-**The clock of an upgrade that held still** starts again when the replacement is over: `upgrade.startedAt` is set to that
-moment. Otherwise a replacement that took longer than `stepTimeout` would pause it at once.
+**The step clock of an upgrade** does not run at `SelectPod` and `TransferLeader` while a member is lost and none of the
+cases that end the hold applies, nor during a replacement that has not timed out. It starts again when the replacement is over: `upgrade.startedAt` is
+set to that moment. Otherwise the grace period, or a replacement longer than `stepTimeout`, would pause the upgrade.
 
-**An upgrade that was paused on the lost member** goes on by itself after `MemberReplaced` **(call)**: what it waited for is
-there. One that was paused for anything else stays paused.
+**An upgrade that was paused because of the lost member** goes on by itself after `MemberReplaced` **(call)**: what it waited
+for is there. That is a pause in `WaitReady` on this member, at `SelectPod`, which only ever waits for the other members, or
+at `TransferLeader` after the leadership has moved. It can happen before the loss is known. One that was paused for anything
+else stays paused.
 
 **A backup before an upgrade that waits for a replacement** does not run out of time: `clusterAtWork` counts a replacement that
 has not timed out.
@@ -235,9 +251,15 @@ node.
 New, through the markers: `persistentvolumeclaims` get, `persistentvolumes` get, `nodes` list. Nodes are listed only while a
 member has no node, and only their metadata.
 
-Nodes and volumes are cluster-scoped, so the Role of a namespace-scoped install cannot grant them. For that install the chart
-value `nodeReplacement.clusterRole: true` (default false) adds a ClusterRole with just these two rules and its binding.
-Without it the feature reports `NodeLossUnknown` and does nothing. A cluster-wide install needs no value.
+Nodes and volumes are cluster-scoped, so the Role of a namespace-scoped install cannot grant them, and must not name them:
+the API server refuses a Role with rights that the installing user does not hold, so that a namespace admin could not install
+or upgrade the chart any more, also with the feature off. `hack/sync-chart-crds.sh` copies every rule into the chart today.
+It has to take `nodes` and `persistentvolumes` out, also from a rule that controller-gen has merged with others, and render
+them into a template of their own:
+
+- A cluster-wide install has both templates in its ClusterRole and needs no value.
+- A namespace-scoped install has only the first in its Role. The chart value `nodeReplacement.clusterRole: true` (default false)
+  adds a ClusterRole with just the second one and its binding. Without it the feature reports `NodeLossUnknown` and does nothing.
 
 ## Code
 
@@ -270,8 +292,13 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
   forced scale-down that is taken back; an upgrade paused on the lost member; a waiting backup before an upgrade; an update
   revision that differs from the current one; a renewal, a change of `resources` and one of the token while a member is lost; a
   replacement that takes longer than `stepTimeout` during an upgrade; a claim deletion that is refused; a template that changes
-  while the new member catches up; a scale-down of the member after the timeout; the feature turned off and on again.
-- **Chart:** the ClusterRole appears only when asked for.
+  while the new member catches up; a scale-down of the member after the timeout; the feature turned off and on again; a node lost
+  at `TransferLeader`, before and after the leadership moved; a change of the template after the timeout while the new member still
+  catches up; a held change that goes through after a drop; a short loss of the majority, and of the node reads, that does not
+  end the hold, and a long one that does; an upgrade that waits at `SelectPod` through the grace period, and one that paused there
+  before the loss was known.
+- **Chart:** the ClusterRole appears only when asked for; the namespaced Role never names `nodes` or `persistentvolumes`. The test of
+  the sync script has a rule that mixes them with namespaced resources.
 - **e2e on kind:** three members, writes running. Stop the container of a worker that holds member 0 and delete its Node. The
   member is replaced on another worker, every acknowledged write is on it, and no other pod restarted. The node returns at the
   end, with its zone label, so that the other tests can run. The grace period is 1m.
