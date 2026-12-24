@@ -1407,6 +1407,21 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.deletes()).To(BeEmpty())
 	})
 
+	It("takes an added argument out of the template also when one of two members has restarted on it", func() {
+		e.create(2, withGenerated)
+		e.settle()
+		e.expectAvailable()
+		e.events()
+		whole := *e.sts().Spec.Template.DeepCopy()
+		setTokenArg(argB)
+		Expect(k8sClient.Delete(ctx, e.pods()[e.pod(1)], client.GracePeriodSeconds(0))).To(Succeed())
+		e.kube()
+		Expect(tokenArgs(e.pods()[e.pod(1)].Spec)).To(ContainElement(argB))
+		e.reconcile()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.events()).To(ContainSubstring("ClusterTokenRestored"))
+	})
+
 	It("puts the argument back behind the gate of a backup before an upgrade, and changes nothing else", func() {
 		running(withArg(argA))
 		whole := *e.sts().Spec.Template.DeepCopy()
@@ -1595,6 +1610,27 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.deletes()).To(HaveLen(deletes))
 	})
 
+	It("lets a run start while the StatefulSet waits, also when a scale-down and an upgrade waited for the run before", func() {
+		running(withArg(argA))
+		claim()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Replicas = 2
+			c.Spec.Image = otherImage
+		})
+		for range 3 {
+			e.tick()
+		}
+		Expect(e.condition("Progressing").Reason).To(Equal("WaitingForRun"))
+		lose()
+		c := e.get()
+		Expect(c.Status.ActiveRun).NotTo(BeNil())
+		c.Status.ActiveRun = nil
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		e.tick()
+		reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: e.name + "-next", UID: "n"})
+		Expect(reason).To(BeEmpty())
+	})
+
 	It("lets a run start while the StatefulSet waits during a scale-down, which then waits for the run", func() {
 		running(withArg(argA))
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
@@ -1633,19 +1669,23 @@ func TestPodTokenArgs(t *testing.T) {
 	}
 	const a, b = "-Darcadedb.ha.clusterToken=a", "-Darcadedb.ha.clusterToken=b"
 	for name, tc := range map[string]struct {
-		pods []corev1.Pod
-		want []string
+		pods  []corev1.Pod
+		other bool // the token is not one of ha.extraArgs
+		want  []string
 	}{
-		"no pod":                              {},
-		"none has any":                        {pods: []corev1.Pod{pod(0, 1), pod(1, 1)}},
-		"the most":                            {pods: []corev1.Pod{pod(0, 9, b), pod(1, 1, a), pod(2, 1, a)}, want: []string{a}},
-		"a tie, the lower one restarted":      {pods: []corev1.Pod{pod(0, 1, b), pod(1, 9, a)}, want: []string{a}},
-		"a tie, the higher one restarted":     {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1, b)}, want: []string{a}},
-		"a tie with none, which is as old":    {pods: []corev1.Pod{pod(0, 1), pod(1, 1, a)}, want: []string{a}},
-		"a tie with none, which is older":     {pods: []corev1.Pod{pod(0, 9), pod(1, 1, a)}, want: []string{a}},
-		"a tie of pods that are the same age": {pods: []corev1.Pod{pod(1, 1, b), pod(0, 1, a)}, want: []string{a}},
+		"no pod":                           {},
+		"none has any":                     {pods: []corev1.Pod{pod(0, 1), pod(1, 1)}},
+		"the most":                         {pods: []corev1.Pod{pod(0, 9, b), pod(1, 1, a), pod(2, 1, a)}, want: []string{a}},
+		"a tie, the lower one restarted":   {pods: []corev1.Pod{pod(0, 1, b), pod(1, 9, a)}, want: []string{a}},
+		"a tie, the higher one restarted":  {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1, b)}, want: []string{a}},
+		"a tie with none, which is as old": {pods: []corev1.Pod{pod(0, 1), pod(1, 1, a)}, want: []string{a}},
+		"another token, a tie with none, which is as old": {pods: []corev1.Pod{pod(0, 1), pod(1, 1, a)}, other: true},
+		"another token, a tie with none, which is newer":  {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1)}, other: true},
+		"another token, the most":                         {pods: []corev1.Pod{pod(0, 9, a), pod(1, 1), pod(2, 1)}, other: true},
+		"a tie with none, which is older":                 {pods: []corev1.Pod{pod(0, 9), pod(1, 1, a)}, want: []string{a}},
+		"a tie of pods that are the same age":             {pods: []corev1.Pod{pod(1, 1, b), pod(0, 1, a)}, want: []string{a}},
 	} {
-		if got := podTokenArgs(tc.pods); !slices.Equal(got, tc.want) {
+		if got := podTokenArgs(tc.pods, !tc.other); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}

@@ -320,9 +320,10 @@ func runsTokenArgs(c *v1alpha1.ArcadeDBCluster) bool {
 }
 
 // podTokenArgs are the token arguments of ha.extraArgs that the members run with, nil without any: those that most pods have, as
-// one may have restarted on a pod template that somebody changed. Of as many, any count more than none, and then those of the
-// oldest pod, which started before the change.
-func podTokenArgs(pods []corev1.Pod) []string {
+// one may have restarted on a pod template that somebody changed. Of as many, any count more than none when the token is one of
+// ha.extraArgs, which argsRun tells, and none more than any when it is not. Then those of the oldest pod count, which started
+// before the change.
+func podTokenArgs(pods []corev1.Pod, argsRun bool) []string {
 	pods = slices.Clone(pods)
 	slices.SortFunc(pods, func(a, b corev1.Pod) int {
 		return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), cmp.Compare(ordinalOf(a.Name), ordinalOf(b.Name)))
@@ -336,7 +337,7 @@ func podTokenArgs(pods []corev1.Pod) []string {
 				n++
 			}
 		}
-		if n > most || n == most && len(args) == 0 {
+		if n > most || n == most && (len(have) > 0) != (len(args) > 0) && (len(have) > 0) == argsRun {
 			args, most = have, n
 		}
 	}
@@ -360,7 +361,7 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 	if err != nil {
 		return nil, err
 	}
-	args := podTokenArgs(pods)
+	args := podTokenArgs(pods, runsTokenArgs(c))
 	if len(pods) == 0 || slices.Equal(args, have) {
 		return live, nil
 	}
@@ -416,7 +417,7 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		return ofSpec, lost, nil
 	}
 	if len(pods) > 0 {
-		return podTokenArgs(pods), nil, nil
+		return podTokenArgs(pods, true), nil, nil
 	}
 	if len(ofSpec) > 0 {
 		return ofSpec, nil, nil
