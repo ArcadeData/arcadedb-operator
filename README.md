@@ -182,8 +182,8 @@ Change `spec.replicas`.
   deleted, for example on a lost node, when that pod has a token of before in its arguments.
 - **Down**: one member at a time, highest ordinal first, each through the steps recorded in `status.scaleDown` (so an
   operator restart resumes where it stopped): `TransferLeader` (only if it leads) -> `RemovePeer` (through the leader,
-  only while the cluster is Available and the remaining Ready members are a majority of the new configuration; the
-  leader must confirm the peer is gone, otherwise the removal is asked again and after `stepTimeout` the cluster is
+  only while the cluster is Available and the remaining Ready members that the leader lists are a majority of the new
+  configuration; the leader must confirm the peer is gone, otherwise the removal is asked again and after `stepTimeout` the cluster is
   Degraded `PeerStillPresent`) -> `ShrinkStatefulSet` -> `HandlePVC`.
 - Going **below a majority** of the current members (for example 5 -> 2) is refused (Degraded `BelowMajority`) unless
   the cluster carries `arcadedb.com/force-scale-down: "true"`.

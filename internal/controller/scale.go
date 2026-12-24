@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -72,8 +71,9 @@ var scaleReasons = map[string]bool{
 // It is the only writer of the StatefulSet's replicas after creation. Scale-up
 // is one step; scale-down removes one member at a time, highest ordinal first,
 // through the steps recorded in status.scaleDown. Each step's side effect is
-// idempotent and happens before the status records it, so a step repeated
-// after a status conflict or an operator restart is harmless.
+// idempotent and happens before the status records that it is done, so a step
+// repeated after a status conflict or an operator restart is harmless. That the
+// removal of a peer is asked for is recorded before too, in startedAt.
 func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient) (done bool, err error) {
 	if sd := c.Status.ScaleDown; sd != nil {
 		sd.TargetReplicas = c.Spec.Replicas
@@ -276,8 +276,14 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum, fmt.Sprintf("waiting for the cluster to be Available before removing %s", sd.Removing))
 		return false, nil
 	}
-	if remaining, need := readyRemaining(c, sd.Removing); remaining < need {
-		// Removing the pod must leave a majority of the new configuration alive, or it cannot commit.
+	remaining, others := readyOthers(c, sd.Removing)
+	listed, _, unreadErr := r.listedReady(ctx, c, cl, sd.Removing)
+	if unreadErr == nil {
+		remaining = listed
+	}
+	if need := others/2 + 1; remaining < need {
+		// Removing the pod must leave a majority of the new configuration alive, or it cannot commit. That is less than the
+		// majority of all members, which would never let a cluster go from two members to one.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum,
 			fmt.Sprintf("waiting for %d Ready members besides %s before removing it, %d are", need, sd.Removing, remaining))
 		return false, nil
@@ -288,125 +294,44 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("%s leads again; moving the leadership before removing it", leader))
 		return false, nil
 	}
-	leaderEndpoint := memberEndpoint(r.Endpoint, c, ordinalOf(leader))
 
-	peerID, gone, lookupErr := r.resolvePeerID(ctx, c, cl, leaderEndpoint)
-	if gone {
-		// The leader answered and lists no peer for this pod: it is out of the group.
-		if !sd.StartedAt.IsZero() {
-			// A removal requested by an earlier reconcile is confirmed now.
+	requested := !sd.StartedAt.IsZero()
+	var removal peerRemoval
+	if unreadErr != nil {
+		// Without the leader's list the majority is not known: nothing is asked for.
+		removal = peersUnread(c, sd.Removing, unreadErr)
+	} else if removal, err = r.removeFromGroup(ctx, c, cl, sd.Removing, &sd.StartedAt); err != nil {
+		return false, err
+	}
+	switch {
+	case removal.gone:
+		if requested {
+			who := sd.Removing
+			if removal.asked {
+				who = fmt.Sprintf("peer %s (%s)", removal.peerID, sd.Removing)
+			}
 			actionsTotal.WithLabelValues("remove_peer").Inc()
-			r.event(c, corev1.EventTypeNormal, stepRemovePeer, fmt.Sprintf("Removed %s from the Raft group", sd.Removing))
+			r.event(c, corev1.EventTypeNormal, stepRemovePeer, fmt.Sprintf("Removed %s from the Raft group", who))
 		}
 		sd.Step, sd.StartedAt = stepShrinkStatefulSet, metav1.Time{}
 		return true, nil
-	}
-	if peerID == "" {
-		setScaleDegraded(c, reasonPeerUnresolved, fmt.Sprintf("cannot resolve the peer id of %s: not in status.members and the peers of leader %s cannot be read or do not list the leader itself: %v", sd.Removing, leader, lookupErr))
+	case removal.problem != "":
+		setScaleDegraded(c, reasonPeerUnresolved, removal.problem)
+		return false, nil
+	case removal.waits == "":
+		// Only startedAt was set: the next reconcile asks, once it is stored.
+		setProgressing(c, metav1.ConditionTrue, reasonScalingDown, fmt.Sprintf("removing %s (target %d members)", sd.Removing, sd.TargetReplicas))
 		return false, nil
 	}
 
-	if sd.StartedAt.IsZero() {
-		sd.StartedAt = r.metaNow()
-	}
-	cctx, cancel := context.WithTimeout(ctx, actionTimeout)
-	defer cancel()
-	// A 404 or a success is not taken on trust: the leader must stop listing the peer.
-	removeErr := cl.RemovePeer(cctx, leaderEndpoint, peerID)
-	if errors.Is(removeErr, arcade.ErrNotFound) {
-		removeErr = nil
-	}
-	peers, lookupErr := r.leaderPeers(ctx, c, cl, leaderEndpoint)
-	if removeErr == nil && lookupErr == nil && !peerListed(peers, sd.Removing, peerID) {
-		actionsTotal.WithLabelValues("remove_peer").Inc()
-		r.event(c, corev1.EventTypeNormal, stepRemovePeer, fmt.Sprintf("Removed peer %s (%s) from the Raft group", peerID, sd.Removing))
-		sd.Step, sd.StartedAt = stepShrinkStatefulSet, metav1.Time{}
-		return true, nil
-	}
-
 	// Unconfirmed: stay in RemovePeer and ask again on the next reconcile.
-	why := fmt.Sprintf("leader %s still lists it", leader)
-	switch {
-	case removeErr != nil:
-		why = fmt.Sprintf("the removal through %s failed: %v", leader, removeErr)
-	case lookupErr != nil:
-		why = fmt.Sprintf("the peers of leader %s cannot be read: %v", leader, lookupErr)
-	}
-	logf.FromContext(ctx).Info("peer removal not confirmed", "pod", sd.Removing, "peer", peerID, "reason", why)
-	if r.now().After(sd.StartedAt.Add(stepTimeout(c))) {
+	logf.FromContext(ctx).Info("peer removal not confirmed", "pod", sd.Removing, "peer", removal.peerID, "reason", removal.waits)
+	if requested && r.now().After(sd.StartedAt.Add(stepTimeout(c))) {
 		setScaleDegraded(c, reasonPeerStillPresent, fmt.Sprintf("%s (peer %s) is still in the Raft group %s after its removal was requested: %s",
-			sd.Removing, peerID, stepTimeout(c), why))
+			sd.Removing, removal.peerID, stepTimeout(c), removal.waits))
 	}
-	setProgressing(c, metav1.ConditionTrue, reasonScalingDown, fmt.Sprintf("waiting for leader %s to confirm that %s left the Raft group: %s", leader, sd.Removing, why))
+	setProgressing(c, metav1.ConditionTrue, reasonScalingDown, fmt.Sprintf("waiting for leader %s to confirm that %s left the Raft group: %s", leader, sd.Removing, removal.waits))
 	return false, nil
-}
-
-// resolvePeerID returns the Raft peer id of status.scaleDown.removing: the one
-// it reported, else the leader's peer whose id or address starts with its
-// hostname. gone is true only when the leader answered and lists no such peer.
-// Otherwise an empty id comes with the error that kept the leader from answering.
-func (r *ArcadeDBClusterReconciler) resolvePeerID(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, leaderEndpoint string) (id string, gone bool, err error) {
-	host := c.Status.ScaleDown.Removing
-	for _, m := range c.Status.Members {
-		if m.Pod == host && m.PeerID != "" {
-			return m.PeerID, false, nil
-		}
-	}
-	peers, err := r.leaderPeers(ctx, c, cl, leaderEndpoint)
-	if err != nil {
-		return "", false, err
-	}
-	for _, p := range peers {
-		for _, s := range []string{p.ID, p.Address, p.HTTPAddress} {
-			if hostMatches(s, host) {
-				return p.ID, false, nil
-			}
-		}
-	}
-	return "", true, nil
-}
-
-// leaderPeers returns the peers the leader lists, only when the list names the
-// leader itself: a list that does not cannot prove that a pod is gone.
-func (r *ArcadeDBClusterReconciler) leaderPeers(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, leaderEndpoint string) ([]arcade.Peer, error) {
-	cctx, cancel := context.WithTimeout(ctx, observeTimeout)
-	defer cancel()
-	m, err := cl.Status(cctx, leaderEndpoint)
-	if err != nil {
-		logf.FromContext(ctx).Info("cannot read the leader's peers", "leader", c.Status.Leader, "error", err.Error())
-		return nil, err
-	}
-	if !listsHost(m.Peers, c.Status.Leader) {
-		return nil, fmt.Errorf("the peers of %s do not list %s itself", c.Status.Leader, c.Status.Leader)
-	}
-	return m.Peers, nil
-}
-
-// peerListed reports whether peers still hold the peer id or a peer whose id or address names host.
-func peerListed(peers []arcade.Peer, host, peerID string) bool {
-	for _, p := range peers {
-		if p.ID == peerID || hostMatches(p.ID, host) || hostMatches(p.Address, host) || hostMatches(p.HTTPAddress, host) {
-			return true
-		}
-	}
-	return false
-}
-
-// listsHost reports whether a peer's id or address names host.
-func listsHost(peers []arcade.Peer, host string) bool {
-	for _, p := range peers {
-		if hostMatches(p.ID, host) || hostMatches(p.Address, host) || hostMatches(p.HTTPAddress, host) {
-			return true
-		}
-	}
-	return false
-}
-
-// readyRemaining counts the Ready members other than removing, and the
-// majority of the configuration left once removing is out.
-func readyRemaining(c *v1alpha1.ArcadeDBCluster, removing string) (ready, need int) {
-	ready, others := readyOthers(c, removing)
-	return ready, others/2 + 1
 }
 
 // readyOthers counts the members other than pod, and how many of them are Ready.
@@ -421,18 +346,6 @@ func readyOthers(c *v1alpha1.ArcadeDBCluster, pod string) (ready, others int) {
 		}
 	}
 	return ready, others
-}
-
-// hostMatches reports whether s is host, or starts with host followed by a
-// separator, so pod-1 does not match pod-10.
-func hostMatches(s, host string) bool {
-	if !strings.HasPrefix(s, host) {
-		return false
-	}
-	if len(s) == len(host) {
-		return true
-	}
-	return strings.ContainsRune(".:_", rune(s[len(host)]))
 }
 
 // handlePVC deletes the removed member's volumes when pvcRetention is Delete,
