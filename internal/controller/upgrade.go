@@ -524,6 +524,9 @@ func (r *ArcadeDBClusterReconciler) skipTimedOut(c *v1alpha1.ArcadeDBCluster, u 
 // is stored. The merge patch touches only those keys, so it needs no
 // resourceVersion; c is left as it is.
 func (r *ArcadeDBClusterReconciler) removeAnnotations(ctx context.Context, c *v1alpha1.ArcadeDBCluster, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
 	cp := c.DeepCopy()
 	patch := client.MergeFrom(c.DeepCopy())
 	for _, k := range keys {

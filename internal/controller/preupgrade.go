@@ -34,6 +34,7 @@ import (
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 )
 
@@ -328,9 +329,11 @@ func (r *ArcadeDBClusterReconciler) awaitStart(ctx context.Context, c *v1alpha1.
 //   - A scale-down is in progress. It has no timeout: a stuck one shows in its own condition, and the backup waits with it.
 //   - A pod restarts for another change. This counts as long as no step of that restart timed out, also with pauseOnFailure
 //     false, where a stuck one goes on looking for something to do and never pauses.
+//   - A member is lost with its node, or being replaced, and that holds the backup back: see blocked.
 func (r *ArcadeDBClusterReconciler) clusterAtWork(c *v1alpha1.ArcadeDBCluster) bool {
 	u := c.Status.Upgrade
 	return c.Status.ActiveRun != nil || c.Status.ScaleDown != nil || restartRuns(c) ||
+		replacement.Engaged(&c.Status, r.now(), stepTimeout(c)) ||
 		(u != nil && u.CurrentPod != "" && len(u.TimedOut) == 0 && !paused(c) && !r.stepTimedOut(c, u))
 }
 

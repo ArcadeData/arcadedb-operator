@@ -213,7 +213,7 @@ func (r *RunReconciler) start(ctx context.Context, run Run, c *v1alpha1.ArcadeDB
 	}
 
 	ref := refOf(run)
-	if reason, msg := runBlocked(c, ref); reason != "" {
+	if reason, msg := r.blocked(c, ref); reason != "" {
 		return r.wait(ctx, run, c, reason, msg)
 	}
 	if c.Status.ActiveRun == nil && !isPreUpgradeBackup(c, ref) {

@@ -170,6 +170,18 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
+	// Before the template can be written: the loss of a member holds it.
+	read := c.ResourceVersion
+	loss, wrote, err := r.detectLoss(ctx, c)
+	switch {
+	case apierrors.IsConflict(err), err == nil && wrote:
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	case err != nil:
+		return ctrl.Result{}, err
+	case c.ResourceVersion != read:
+		orig = c.Status.DeepCopy()
+	}
+
 	sts, gate, sec, orig, err := r.applySpec(ctx, c, orig)
 	switch {
 	case apierrors.IsConflict(err):
@@ -201,14 +213,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 
 	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
 	c.Status = status.Compute(c, obs, r.now())
-	switch {
-	case problem != nil:
-		setDegraded(c, problem.reason, problem.message)
-	case anyUnauthorized(obs):
-		setDegraded(c, reasonUnauthorized, "a member rejected the root password from Secret "+c.Spec.CredentialsSecret)
-	default:
-		clearDegraded(c)
-	}
+	reportAccess(c, problem, obs)
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
 	// stored: the schedules are no reason to stop looking after the members.
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
@@ -227,6 +232,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		reportHeldImage(c)
 	}
 	r.reportExpiry(c, sec.expiry)
+	r.reportLoss(c, loss)
 	// Like the backups: no reason to lose the status.
 	retiredErr := r.deleteRetired(ctx, c, sts, orig.RetiredSecrets)
 
@@ -240,14 +246,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	}
 	// One-shot annotations are consumed only once the status that used them is stored.
-	consumed := consumedAnnotations(orig, c, resumed)
-	if sec.dropAllowance {
-		consumed = append(consumed, security.AnnotationAllowFullRestart)
-	}
-	if len(consumed) > 0 {
-		if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
-			return ctrl.Result{}, err
-		}
+	consumed := consumedAnnotations(orig, c, resumed, sec.dropAllowance)
+	if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
+		return ctrl.Result{}, err
 	}
 	if err := errors.Join(backupsErr, gate.err, retiredErr); err != nil {
 		return ctrl.Result{}, err
@@ -293,7 +294,8 @@ func (r *ArcadeDBClusterReconciler) nextLook(c *v1alpha1.ArcadeDBCluster, proble
 	switch {
 	case problem != nil:
 		after = requeueCredential
-	case !done, !available(c), tls != nil && sourceProblem(tls.Reason):
+	case !done, !available(c), len(c.Status.LostMembers) > 0, tls != nil && sourceProblem(tls.Reason):
+		// Nodes are not watched either, so a lost member is looked at as often.
 		after = requeueNotReady
 	}
 	if !lookAgain.IsZero() {
@@ -325,7 +327,8 @@ func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1
 	return false, nil
 }
 
-// applySpec decides on the image and on TLS, and brings the owned objects in line. stored is the status as it is stored
+// applySpec decides on the image and on TLS, and brings the owned objects in line. A lost member holds the pod template, except
+// for a full restart that writes it: that one waited for the member, or its certificate expired. stored is the status as it is stored
 // after that: the writes in between store all of it, so what is still to be written is counted from them.
 func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (
 	sts *appsv1.StatefulSet, gate upgradeGate, sec securityOutcome, stored *v1alpha1.ArcadeDBClusterStatus, err error,
@@ -357,8 +360,18 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	switch {
 	case sec.keepTemplate:
 		keep = templateImage(live)
-	case sec.writeTemplate && gate.closed():
-		keep, sec.settingsOnly = "", true
+	case sec.writeTemplate:
+		if gate.closed() {
+			keep, sec.settingsOnly = "", true
+		}
+	case gate.closed() || !r.holdsTemplate(c):
+	case live == nil:
+		// Only the image can be kept.
+		keep = c.Status.LastCompletedImage
+	case rollUnwritten(c):
+		sec.settingsOnly = true
+	default:
+		keep = templateImage(live)
 	}
 	sts, err = r.applyOwned(ctx, c, live, sec, keep)
 	if err == nil && sec.writeTemplate && sts.Generation != live.Generation {
@@ -437,8 +450,9 @@ func createdReplicas(c *v1alpha1.ArcadeDBCluster, pods []corev1.Pod) int32 {
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
 // the resume of a paused upgrade, the force of a scale-down that finished, and
-// the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it.
-func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, resumed bool) []string {
+// the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it. dropAllowance
+// is for that of a full restart.
+func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, resumed, dropAllowance bool) []string {
 	var keys []string
 	if resumed {
 		keys = append(keys, AnnotationResumeUpgrade)
@@ -451,7 +465,22 @@ func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.Arcad
 		!exemptRoll(orig.SecurityRoll, orig.Upgrade.TargetRevision) {
 		keys = append(keys, AnnotationAllowDisruptiveUpgrade)
 	}
+	if dropAllowance {
+		keys = append(keys, security.AnnotationAllowFullRestart)
+	}
 	return keys
+}
+
+// reportAccess sets Degraded from what keeps the operator from asking the members, and clears it without that.
+func reportAccess(c *v1alpha1.ArcadeDBCluster, problem *accessProblem, obs []status.Observation) {
+	switch {
+	case problem != nil:
+		setDegraded(c, problem.reason, problem.message)
+	case anyUnauthorized(obs):
+		setDegraded(c, reasonUnauthorized, "a member rejected the root password from Secret "+c.Spec.CredentialsSecret)
+	default:
+		clearDegraded(c)
+	}
 }
 
 // reportDegraded keeps the transition time of a Degraded condition cleared and
@@ -462,9 +491,10 @@ func (r *ArcadeDBClusterReconciler) reportDegraded(c *v1alpha1.ArcadeDBCluster, 
 		// Cleared and set again within this reconcile is no transition.
 		cond.LastTransitionTime = prevDegraded.LastTransitionTime
 	}
-	if cond != nil && cond.Status == metav1.ConditionTrue &&
+	// The Event of a lost member comes with its entry: once, whatever else the condition says in between.
+	if cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason != reasonNodeLost &&
 		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
-		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
+		r.event(c, corev1.EventTypeWarning, cond.Reason, bounded(cond.Message, maxEventMessage))
 	}
 }
 

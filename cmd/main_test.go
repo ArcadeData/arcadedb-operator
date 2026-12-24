@@ -20,11 +20,14 @@ import (
 	"flag"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -118,6 +121,19 @@ func TestManagerHasNoWebhookServer(t *testing.T) {
 	}
 	if !opts.LeaderElection || opts.HealthProbeBindAddress != ":8081" {
 		t.Fatalf("options not carried: %+v", opts)
+	}
+}
+
+func TestTheClusterReconcilerGetsTheNodeKeys(t *testing.T) {
+	// Nothing listens there, and nothing is asked before the manager starts.
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"},
+		managerOptions(metricsserver.Options{BindAddress: "0"}, "0", false, cache.Options{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"topology.topolvm.io/node"}
+	if got := clusterReconciler(mgr, keys).NodeKeys; !slices.Equal(got, keys) {
+		t.Fatalf("want %v, got %v", keys, got)
 	}
 }
 

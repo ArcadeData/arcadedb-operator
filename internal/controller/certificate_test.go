@@ -97,6 +97,8 @@ type tlsEnv struct {
 	templates []string
 	// log are the events seen so far.
 	log []string
+	// play is what the rest of Kubernetes does after a reconcile: kube, unless an env that is built on this one has its own.
+	play func()
 }
 
 func newTLSEnv() *tlsEnv {
@@ -119,6 +121,7 @@ func newTLSEnv() *tlsEnv {
 			e.fake.Unlock()
 		}
 	}
+	e.play = e.kube
 	e.restartOperator()
 	return e
 }
@@ -428,9 +431,30 @@ func (e *tlsEnv) reconcile() {
 // kube plays the StatefulSet controller and the kubelet.
 func (e *tlsEnv) kube() {
 	GinkgoHelper()
-	sts := e.sts()
+	sts := e.observeTemplate()
 	if sts == nil {
 		return
+	}
+	pods := e.pods()
+	for i := range int(*sts.Spec.Replicas) {
+		if pods[e.pod(i)] == nil && !e.down[i] {
+			e.setReady(e.createPod(sts, i))
+		}
+	}
+	for name, p := range pods {
+		if ordinalOf(name) >= *sts.Spec.Replicas {
+			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
+		}
+	}
+	e.joinGroup(sts)
+}
+
+// observeTemplate gives the StatefulSet the revision of its pod template, as its controller does. It is nil when there is none.
+func (e *tlsEnv) observeTemplate() *appsv1.StatefulSet {
+	GinkgoHelper()
+	sts := e.sts()
+	if sts == nil {
+		return nil
 	}
 	if last := mounted(sts.Spec.Template.Spec); len(e.templates) == 0 || e.templates[len(e.templates)-1] != last {
 		e.templates = append(e.templates, last)
@@ -443,26 +467,30 @@ func (e *tlsEnv) kube() {
 		sts.Status.UpdateRevision, sts.Status.ObservedGeneration, sts.Status.Replicas = rev, sts.Generation, *sts.Spec.Replicas
 		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 	}
-	pods := e.pods()
-	for i := range int(*sts.Spec.Replicas) {
-		if pods[e.pod(i)] != nil || e.down[i] {
-			continue
-		}
-		p := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: e.pod(i), Namespace: testNamespace, Labels: maps.Clone(sts.Spec.Template.Labels)},
-			Spec:       *sts.Spec.Template.Spec.DeepCopy(),
-		}
-		p.Labels["controller-revision-hash"] = rev
-		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "data"})
-		Expect(k8sClient.Create(ctx, p)).To(Succeed())
-		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+	return sts
+}
+
+// createPod creates a pod on the revision of the StatefulSet. It is not Ready yet.
+func (e *tlsEnv) createPod(sts *appsv1.StatefulSet, i int) *corev1.Pod {
+	GinkgoHelper()
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: e.pod(i), Namespace: testNamespace, Labels: maps.Clone(sts.Spec.Template.Labels)},
+		Spec:       *sts.Spec.Template.Spec.DeepCopy(),
 	}
-	for name, p := range pods {
-		if ordinalOf(name) >= *sts.Spec.Replicas {
-			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
-		}
-	}
+	p.Labels["controller-revision-hash"] = sts.Status.UpdateRevision
+	p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "data"})
+	Expect(k8sClient.Create(ctx, p)).To(Succeed())
+	return p
+}
+
+func (e *tlsEnv) setReady(p *corev1.Pod) {
+	GinkgoHelper()
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+}
+
+// joinGroup makes a member of the Raft group for every pod of the StatefulSet.
+func (e *tlsEnv) joinGroup(sts *appsv1.StatefulSet) {
 	e.fake.Lock()
 	defer e.fake.Unlock()
 	defer e.listPeers()
@@ -487,7 +515,7 @@ func (e *tlsEnv) tick() {
 	GinkgoHelper()
 	e.reconcile()
 	e.expectMembersTrustEachOther()
-	e.kube()
+	e.play()
 	e.expectMembersTrustEachOther()
 }
 

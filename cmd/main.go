@@ -125,6 +125,23 @@ func managerOptions(
 	}
 }
 
+// clusterReconciler builds the reconciler of the clusters. nodeKeys are those of --node-keys.
+func clusterReconciler(mgr ctrl.Manager, nodeKeys []string) *controller.ArcadeDBClusterReconciler {
+	return &controller.ArcadeDBClusterReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
+		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
+		Arcade: func(user, password string, caPEM []byte) (arcade.ArcadeClient, error) {
+			return memberClient(user, password, caPEM)
+		},
+		Endpoint: resources.PodEndpoint,
+		Now:      time.Now,
+		NodeKeys: nodeKeys,
+	}
+}
+
 // workerCommand is the first argument that makes the image run a backup or restore Job instead of the operator.
 const workerCommand = "worker"
 
@@ -251,19 +268,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.ArcadeDBClusterReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		//nolint:staticcheck // the reconciler uses record.EventRecorder, the old events API
-		Recorder: mgr.GetEventRecorderFor("arcadedb-operator"),
-		Arcade: func(user, password string, caPEM []byte) (arcade.ArcadeClient, error) {
-			return memberClient(user, password, caPEM)
-		},
-		Endpoint: resources.PodEndpoint,
-		Now:      time.Now,
-		NodeKeys: nodeKeys,
-	}).SetupWithManager(mgr); err != nil {
+	if err := clusterReconciler(mgr, nodeKeys).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbcluster")
 		os.Exit(1)
 	}
