@@ -174,6 +174,8 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	case err != nil:
 		return ctrl.Result{}, err
+	case sec.tokenLost != nil:
+		return r.waitForLostToken(ctx, c, orig, gate, sec.tokenLost)
 	case !sec.ready:
 		return r.waitForCertificate(ctx, c, orig)
 	}
@@ -204,9 +206,12 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own. A full restart takes their place.
-	scaleDone, upgradeDone, resumed, err := r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token)
-	if err != nil {
-		return ctrl.Result{}, err
+	var scaleDone, upgradeDone, resumed bool
+	// The stored status may still let a run start next to a recorded change: the one that ends that goes first.
+	if !waitsForLostToken(orig) {
+		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	reportWaitingRestart(c, sec.restart)
 	r.reportToken(c, sec.token)
@@ -330,6 +335,9 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	if err != nil {
 		return nil, gate, sec, stored, err
 	}
+	if live, err = r.restoreTokenArgs(ctx, c, live); err != nil {
+		return nil, gate, sec, stored, err
+	}
 	sec, err = r.reconcileSecurity(ctx, c, live, gate)
 	if sec.stored != nil {
 		stored = sec.stored
@@ -394,6 +402,29 @@ func (r *ArcadeDBClusterReconciler) dropOrphanClaim(ctx context.Context, c *v1al
 	logf.FromContext(ctx).Info("Releasing the claim of a run that is gone or finished", "kind", ref.Kind, "name", ref.Name, "uid", ref.UID)
 	c.Status.ActiveRun = nil
 	return nil
+}
+
+// createdReplicas is the number of replicas to create the StatefulSet with: that of the spec for a new cluster, and the members that
+// the cluster has when somebody deleted the StatefulSet. A member that goes leaves the Raft group first, so the way to the
+// replicas of the spec is the scale. The status lags behind a scale-up, so the pods count too: those above the replicas would be
+// deleted, and may have joined.
+func createdReplicas(c *v1alpha1.ArcadeDBCluster, pods []corev1.Pod) int32 {
+	if len(c.Status.Members) == 0 {
+		return c.Spec.Replicas
+	}
+	if sd := c.Status.ScaleDown; sd != nil && (sd.Step == stepShrinkStatefulSet || sd.Step == stepHandlePVC) {
+		if o := ordinalOf(sd.Removing); o > 0 {
+			// It is out of the group already.
+			return o
+		}
+	}
+	size := int32(len(c.Status.Members))
+	for i := range pods {
+		if pods[i].DeletionTimestamp.IsZero() {
+			size = max(size, ordinalOf(pods[i].Name)+1)
+		}
+	}
+	return size
 }
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
@@ -682,6 +713,12 @@ func (r *ArcadeDBClusterReconciler) applyStatefulSet(ctx context.Context, c *v1a
 	if live == nil {
 		// Replicas is written only here; scaling afterwards belongs to the scale state machine.
 		sts := desired
+		pods, err := r.memberPods(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		size := createdReplicas(c, pods)
+		sts.Spec.Replicas = &size
 		if keepImage != "" {
 			setTemplateImage(sts, keepImage)
 		}

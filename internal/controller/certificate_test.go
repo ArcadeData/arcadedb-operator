@@ -650,7 +650,7 @@ var _ = Describe("Certificates of a cluster", func() {
 			Expect(e.sts()).NotTo(BeNil())
 			https, replication := servesTLS(e.sts().Spec.Template.Spec)
 			Expect([]bool{https, replication}).To(Equal([]bool{true, true}))
-			Expect(slices.Index(e.writes, "create Secret X-tls-"+copyName(e, data)[len(e.name)+5:])).To(Equal(0), "%v", e.writes)
+			Expect(slices.Index(e.writes, "create Secret "+strings.ReplaceAll(copyName(e, data), e.name, "X"))).To(Equal(0), "%v", e.writes)
 			Expect(e.writes[1]).To(Equal("status X"))
 			e.settle()
 			e.expectTLSReady("AsExpected", "")
@@ -1696,7 +1696,7 @@ var _ = Describe("Certificates of a cluster", func() {
 			used := e.get().Status.TLS.SecretName
 			Expect(k8sClient.Delete(ctx, e.secret(used))).To(Succeed())
 			e.settle()
-			Expect(e.writes).To(Equal([]string{"create Secret " + strings.Replace(used, e.name, "X", 1)}))
+			Expect(e.writes).To(Equal([]string{"create Secret " + strings.ReplaceAll(used, e.name, "X")}))
 			Expect(metav1.IsControlledBy(e.secret(used), e.get())).To(BeTrue())
 			e.expectAvailable()
 		})

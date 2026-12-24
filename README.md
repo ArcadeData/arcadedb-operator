@@ -357,7 +357,20 @@ on are neither in `ha.extraArgs` nor in the pod template any more: the restart w
 The pod template stays as it is and no member is stopped, until you put the arguments back or the spec asks for a token that
 can be used. The message says how: if members were stopped already, the arguments have to go back into the pod template too,
 and after a failure another restart takes the annotation. A full restart that has not started yet waits as well, and `TLSReady`
-says so. A rolling upgrade does not wait: do not take the token arguments out of the pod template by hand.
+says so.
+
+Outside a full restart, the operator undoes a change of the token arguments in the pod template: it puts back those that
+the members run with, with the Event `ClusterTokenRestored`. If the members differ, because some restarted on the
+changed template, it goes by the oldest pod when that one runs the arguments of `ha.extraArgs`, and by most of the pods
+otherwise. When somebody deleted the StatefulSet, it is created again with the members that the cluster had, and a
+change of `replicas` follows as a normal scale. It gets the token arguments of the pods that still run, or else those in
+`ha.extraArgs`. If there are neither, and no pod is left, all members start on the token that the spec asks for, without
+a full restart. If that token cannot be used, or if a full restart was recorded and `ha.extraArgs` has no token
+arguments, the StatefulSet is not created, and `Degraded` has the reason `ClusterTokenMissing` and says what to do. A
+full restart that waits like this fails after the step timeout. If it has not stopped the members yet, it then goes on
+only with the annotation `arcadedb.com/allow-full-restart: "true"`. Backups and restores can start meanwhile, once a
+full restart has failed, and a recorded upgrade or scale-down goes on after them. Only the
+[backup before an upgrade](#backup-before-an-upgrade) still goes first, and the other runs then wait for its upgrade.
 
 After an expiry the restart goes ahead of a [backup before an upgrade](#backup-before-an-upgrade) and of a scale-down, because
 neither gets anywhere while the members cannot be reached. Behind a backup it changes only the TLS and token settings of the
@@ -964,11 +977,11 @@ Conditions:
 | `QuorumLost` | The opposite of `Available` (detection only: the operator does not recover a lost quorum). | same as `Available` |
 | `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
 | `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
-| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
+| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `ClusterTokenMissing` (the StatefulSet was deleted and is not created without its token), `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
 
-Events of TLS and the token: `SecurityRollStarted`, `FullRestartStarted`, `FullRestartPods` (the pods deleted to start
+Events of TLS and the token: `ClusterTokenRestored`, `SecurityRollStarted`, `FullRestartStarted`, `FullRestartPods` (the pods deleted to start
 them on the new template), `FullRestartComplete`, `ServiceNameNotCovered` (the certificate lacks the name of a Service: a
 warning only), `ReplicationTLSNeedsNewerServer` (encrypted replication on an image whose tag is a version older than
 27.1.1, once per change of the spec: a warning only), and a Warning Event with the reason of each new problem condition

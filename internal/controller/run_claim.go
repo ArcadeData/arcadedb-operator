@@ -76,20 +76,26 @@ func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBClu
 
 // runBlocked returns why ref may not hold the claim on the cluster now, or "": another run holds it, pods are being
 // removed, upgraded or restarted all at once, or such a change waits for the run before this one and goes first, so that a queue of runs cannot
-// hold it up. A paused upgrade restarts nothing, so it does not block. The backup before an upgrade goes ahead of both the
+// hold it up. A paused upgrade restarts nothing, so it does not block, and neither does an upgrade or a scale-down while the
+// StatefulSet waits for its token: see waitForLostToken. The backup before an upgrade goes ahead of both the
 // upgrade and every other run. This is the only place that decides it.
 func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {
+	still := waitsForLostToken(&c.Status)
 	switch {
 	case c.Status.ActiveRun != nil && *c.Status.ActiveRun != ref:
 		return reasonWaitingForRun, "waiting for " + describeRun(c.Status.ActiveRun) + " to finish"
-	case c.Status.ScaleDown != nil:
+	case c.Status.ActiveRun != nil:
+		// ref holds the claim already: what waits, waits for it.
+		return "", ""
+	case c.Status.ScaleDown != nil && !still:
 		return reasonWaitingForScaleDown, "waiting for the scale-down of the cluster to finish"
-	case c.Status.Upgrade != nil && !paused(c):
+	case c.Status.Upgrade != nil && !paused(c) && !still:
 		return reasonWaitingForUpgrade, "waiting for the upgrade of the cluster to finish"
 	case restartRuns(c):
 		return reasonWaitingForFullRestart, "waiting for the full restart of the cluster to finish"
-	case c.Status.ActiveRun != nil:
-		// ref holds the claim already: what waits, waits for it.
+	case still && (isPreUpgradeBackup(c, ref) || !preUpgradeGoesFirst(c)):
+		// No other change goes first, as none can start, and the conditions may be those of before. But the backup before an
+		// upgrade stays the newest state before it.
 		return "", ""
 	case waitsForRun(c, v1alpha1.ConditionProgressing):
 		return reasonWaitingForScaleDown, "the scale-down of the cluster goes first"
