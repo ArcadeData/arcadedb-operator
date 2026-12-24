@@ -131,6 +131,7 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		if err != nil {
 			return securityOutcome{}, err
 		}
+		pods = withoutLeftBehind(pods, createdReplicas(c, pods))
 		tokenArgs = podTokenArgs(pods, false, resources.TokenArgs(c.Spec.HA.ExtraArgs))
 	}
 	out, err := r.decideSecurity(ctx, c, live, tokenArgs, gate)

@@ -1871,19 +1871,27 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.condition("Degraded").Message).To(ContainSubstring(allowFullRestart))
 	})
 
-	It("does not count a pod that a scale-down left behind on the token of before", func() {
+	// holdDeletion keeps the pods in their deletion until the end of the spec, as on a lost node.
+	holdDeletion := func(ordinals ...int) {
+		GinkgoHelper()
+		set := func(finalizers ...string) {
+			for _, i := range ordinals {
+				if p := e.pods()[e.pod(i)]; p != nil {
+					p.Finalizers = finalizers
+					Expect(k8sClient.Update(ctx, p)).To(Succeed())
+				}
+			}
+		}
+		set("arcadedb.com/test")
+		DeferCleanup(func() { set() })
+	}
+	// leaveBehind is a cluster of one member after a full restart from argA to another token, with a pod of the scale-down before it.
+	leaveBehind := func(to func(c *v1alpha1.ArcadeDBCluster)) {
+		GinkgoHelper()
 		e.create(2, withArg(argA))
 		e.settle()
 		e.expectAvailable()
-		left := e.pods()[e.pod(1)]
-		left.Finalizers = []string{"arcadedb.com/test"}
-		Expect(k8sClient.Update(ctx, left)).To(Succeed())
-		DeferCleanup(func() {
-			if p := e.pods()[e.pod(1)]; p != nil {
-				p.Finalizers = nil
-				Expect(k8sClient.Update(ctx, p)).To(Succeed())
-			}
-		})
+		holdDeletion(1)
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
 			c.Spec.Replicas = 1
 			c.Annotations["arcadedb.com/force-scale-down"] = annotationOn
@@ -1894,16 +1902,20 @@ var _ = Describe("Cluster token", func() {
 
 		time.Sleep(1100 * time.Millisecond) // the time of creation has seconds only
 		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
-			withArg(argB)(c)
+			to(c)
 			c.Annotations[allowFullRestart] = annotationOn
 		})
 		for range 12 {
 			e.tick()
 		}
 		Expect(e.get().Status.FullRestart).To(BeNil())
+		Expect(tokenArgs(e.pods()[e.pod(1)].Spec)).To(Equal([]string{argA}))
+	}
+
+	It("does not count a pod that a scale-down left behind on the token of before", func() {
+		leaveBehind(withArg(argB))
 		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
 		Expect(tokenArgs(e.pods()[e.pod(0)].Spec)).To(Equal([]string{argB}))
-		Expect(tokenArgs(e.pods()[e.pod(1)].Spec)).To(Equal([]string{argA}))
 		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenRestored"))
 
 		By("the StatefulSet deleted: it comes back with the token of the member")
@@ -1911,6 +1923,32 @@ var _ = Describe("Cluster token", func() {
 		e.reconcile()
 		Expect(*e.sts().Spec.Replicas).To(Equal(int32(1)))
 		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
+	})
+
+	It("does not take the argument of a pod that a scale-down left behind next to a generated token", func() {
+		leaveBehind(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGenerated(c)
+		})
+		Expect(tokenArgs(e.pods()[e.pod(0)].Spec)).To(Equal([]string{tokenPathArg}))
+		deleteStatefulSet(false)
+		Expect(k8sClient.Delete(ctx, e.pods()[e.pod(0)], client.GracePeriodSeconds(0))).To(Succeed())
+		e.reconcile()
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{tokenPathArg}))
+	})
+
+	It("puts the argument back also when every member that has it is being deleted", func() {
+		running(withArg(argA))
+		whole := *e.sts().Spec.Template.DeepCopy()
+		holdDeletion(0, 1, 2)
+		for _, p := range e.pods() {
+			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
+			Expect(e.pods()[p.Name].DeletionTimestamp).NotTo(BeNil())
+		}
+		setTokenArg(argB)
+		e.reconcile()
+		Expect(e.sts().Spec.Template).To(Equal(whole))
+		Expect(e.events()).To(ContainSubstring("ClusterTokenRestored"))
 	})
 
 	It("does not keep an annotation that was set before the restart failed for when the argument is back", func() {
@@ -1921,6 +1959,7 @@ var _ = Describe("Cluster token", func() {
 		})
 		deleteStatefulSet(false)
 		e.tick()
+		Expect(e.condition("Degraded").Message).To(ContainSubstring("one that is set earlier is removed"))
 		e.annotate(allowFullRestart)
 		e.tick()
 		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())

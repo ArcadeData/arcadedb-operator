@@ -447,8 +447,8 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 		case len(ofSpec) == 0 && failed && stops:
 			lost = &restartNote{msg: tokenArgsGone + ", and " + allow + goesOn}
 		case len(ofSpec) == 0 && stops:
-			lost = &restartNote{msg: tokenArgsGone + goesOn + fmt.Sprintf(". After the step timeout of %s that takes the annotation %s too",
-				stepTimeout(c), security.AnnotationAllowFullRestart)}
+			lost = &restartNote{msg: tokenArgsGone + goesOn + fmt.Sprintf(". After the step timeout of %s that takes the annotation %s: \"true\" too: "+
+				"set it once the restart has failed, as one that is set earlier is removed", stepTimeout(c), security.AnnotationAllowFullRestart)}
 		case len(ofSpec) == 0:
 			lost = &restartNote{msg: tokenArgsGone}
 		case failed && stops && c.Annotations[security.AnnotationAllowFullRestart] != annotationOn:
