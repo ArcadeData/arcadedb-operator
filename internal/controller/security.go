@@ -111,7 +111,7 @@ func (s *securityState) replicas() int32 {
 func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, gate upgradeGate) (
 	securityOutcome, error,
 ) {
-	inUse := resources.InUse(c, live)
+	tokenArgs := resources.InUse(c, live).TokenArgs
 	var stored *v1alpha1.ArcadeDBClusterStatus
 	if live == nil && runsTokenArgs(c) {
 		args, lost, err := r.tokenWithoutStatefulSet(ctx, c)
@@ -121,20 +121,19 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 		if !runsTokenArgs(c) {
 			stored = c.Status.DeepCopy()
 		}
-		inUse = resources.InUse(c, nil)
-		inUse.TokenArgs = args
+		tokenArgs = args
 	} else if live == nil && c.Status.ClusterToken != nil && c.Status.FullRestart != nil {
 		// The restart is to a token that is none of ha.extraArgs. Arguments there have come later, and wait for the annotation.
-		inUse.TokenArgs = nil
+		tokenArgs = nil
 	} else if live == nil && c.Status.ClusterToken != nil && len(c.Status.Members) > 0 {
 		// Token arguments of the spec are a change that waits for the annotation, also when somebody deleted the StatefulSet.
 		pods, err := r.memberPods(ctx, c)
 		if err != nil {
 			return securityOutcome{}, err
 		}
-		inUse.TokenArgs = podTokenArgs(pods, false, resources.TokenArgs(c.Spec.HA.ExtraArgs))
+		tokenArgs = podTokenArgs(pods, false, resources.TokenArgs(c.Spec.HA.ExtraArgs))
 	}
-	out, err := r.decideSecurity(ctx, c, live, inUse, gate)
+	out, err := r.decideSecurity(ctx, c, live, tokenArgs, gate)
 	if out.stored == nil {
 		out.stored = stored
 	}
@@ -154,7 +153,7 @@ func (r *ArcadeDBClusterReconciler) reconcileSecurity(ctx context.Context, c *v1
 	return out, err
 }
 
-func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, inUse resources.Settings, gate upgradeGate) (
+func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet, tokenArgs []string, gate upgradeGate) (
 	securityOutcome, error,
 ) {
 	s := &securityState{live: live, known: map[string]*tlsmaterial.Material{}}
@@ -165,7 +164,8 @@ func (r *ArcadeDBClusterReconciler) decideSecurity(ctx context.Context, c *v1alp
 		}
 		dropUnusedTLS(c, s)
 	}
-	s.inUse = inUse
+	s.inUse = resources.InUse(c, live)
+	s.inUse.TokenArgs = tokenArgs
 	isNew := live == nil && len(c.Status.Members) == 0
 	if c.Spec.TLS == nil && (c.Status.TLS == nil || isNew) {
 		return r.withoutTLS(ctx, c, s, gate)

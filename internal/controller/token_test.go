@@ -1313,6 +1313,16 @@ var _ = Describe("Cluster token", func() {
 				Expect(e.get().Status.InitialPeers).To(Equal(int32(3)))
 				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 3 })
 
+				By("a Secret that cannot be used")
+				for _, bad := range []map[string][]byte{{"wrong": []byte(userTokenA)}, {tokenKey: []byte("tiny-secret")}} {
+					e.setSecret(userName(), bad)
+					e.tick()
+					Expect(e.sts()).To(BeNil())
+					Expect(e.condition("Degraded").Reason).To(Equal("ClusterTokenMissing"))
+					Expect(e.condition("Degraded").Message).To(ContainSubstring(userName()))
+				}
+				expectHidden("tiny-secret")
+
 				By("the Secret made: every member starts on it, without a full restart")
 				setUserToken(userTokenA)
 				e.settle()
@@ -1462,6 +1472,50 @@ var _ = Describe("Cluster token", func() {
 		}
 		Expect(e.sts().Spec.Template).To(Equal(whole))
 		Expect(e.deletes()).To(BeEmpty())
+	})
+
+	It("puts the argument back in its place behind the gate, as another order would restart the members", func() {
+		const other = "-Dfoo=1"
+		running(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.HA.ExtraArgs = []string{argA, other} })
+		whole := *e.sts().Spec.Template.DeepCopy()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ExtraArgs = []string{other}
+			withGate(c)
+		})
+		e.tick()
+		setTokenArg("")
+		for range 3 {
+			e.tick()
+			Expect(e.sts().Spec.Template).To(Equal(whole))
+		}
+		Expect(e.deletes()).To(BeEmpty())
+	})
+
+	It("keeps the arguments out of the error when the API server refuses to put them back, and tries again after a conflict", func() {
+		running(withArg(argA))
+		setTokenArg("")
+		var refuse error
+		e.r.Client = interceptor.NewClient(watchClient(), interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*appsv1.StatefulSet); ok && refuse != nil {
+					return refuse
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		refuse = apierrors.NewInvalid(statefulSetKind, e.name, field.ErrorList{field.Invalid(field.NewPath("spec"), argA, "bad "+argA)})
+		_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+		Expect(err).To(MatchError(ContainSubstring("put the token arguments back")))
+		Expect(err.Error()).NotTo(ContainSubstring(argTokenA))
+
+		refuse = apierrors.NewConflict(statefulSets, e.name, errors.New("changed"))
+		res, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueConflict))
+		refuse = nil
+		_, err = e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argA}))
 	})
 
 	It("replaces a template that is changed too much to put the argument back into, and says so", func() {
@@ -1734,6 +1788,28 @@ var _ = Describe("Cluster token", func() {
 			Expect(e.pods()).To(HaveLen(5))
 		})
 	}
+
+	It("needs the annotation also when nobody was there to record that the restart failed", func() {
+		startUnwritten()
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			withArg("")(c)
+			withGenerated(c)
+		})
+		deleteStatefulSet(false)
+		e.tick()
+		Expect(e.get().Status.FullRestart.Failed).To(BeFalse())
+		e.now = e.now.Add(24 * time.Hour)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.HA.ClusterToken = nil
+			withArg(argB)(c)
+		})
+		for range 4 {
+			e.tick()
+		}
+		Expect(e.sts()).To(BeNil())
+		Expect(e.deletes()).To(BeEmpty())
+		Expect(e.condition("Degraded").Message).To(ContainSubstring(allowFullRestart))
+	})
 
 	It("needs the annotation for a failed restart also when one member is left and the replicas were lowered", func() {
 		failUnobserved()

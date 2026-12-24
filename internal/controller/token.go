@@ -393,6 +393,11 @@ func (r *ArcadeDBClusterReconciler) restoreTokenArgs(ctx context.Context, c *v1a
 		setTemplateImage(desired, templateImage(live))
 		template = desired.Spec.Template
 	}
+	for i := range pods {
+		if resources.OrderTokenArgs(&template, &pods[i]) {
+			break
+		}
+	}
 	sts.Spec.Template = template
 	if err := r.Update(ctx, sts); err != nil {
 		return nil, fmt.Errorf("put the token arguments back into the pod template: %w", statefulSetError(c, err, live, sts))
@@ -420,17 +425,19 @@ func (r *ArcadeDBClusterReconciler) tokenWithoutStatefulSet(ctx context.Context,
 	if f := c.Status.FullRestart; f != nil {
 		// The pods may be those of before the restart.
 		stops := f.Step == v1alpha1.FullRestartStopping && len(pods) > 0 && max(createdReplicas(c), int32(len(pods))) > 1
+		// The operator may not have been there to record it.
+		failed := f.Failed || r.now().After(f.StartedAt.Add(stepTimeout(c)))
 		allow := "set the annotation " + security.AnnotationAllowFullRestart + ": \"true\""
 		const goesOn = ". The full restart then goes on: every member stops, and the databases are unavailable until they are back"
 		switch {
-		case len(ofSpec) == 0 && f.Failed && stops:
+		case len(ofSpec) == 0 && failed && stops:
 			lost = &restartNote{msg: tokenArgsGone + ", and " + allow + goesOn}
 		case len(ofSpec) == 0 && stops:
 			lost = &restartNote{msg: tokenArgsGone + goesOn + fmt.Sprintf(". After the step timeout of %s that takes the annotation %s too",
 				stepTimeout(c), security.AnnotationAllowFullRestart)}
 		case len(ofSpec) == 0:
 			lost = &restartNote{msg: tokenArgsGone}
-		case f.Failed && stops && c.Annotations[security.AnnotationAllowFullRestart] != annotationOn:
+		case failed && stops && c.Annotations[security.AnnotationAllowFullRestart] != annotationOn:
 			lost = &restartNote{msg: "the full restart failed before it stopped the members. To create the StatefulSet, " + allow + goesOn}
 		}
 		return ofSpec, lost, nil

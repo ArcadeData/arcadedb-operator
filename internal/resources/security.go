@@ -111,6 +111,23 @@ func templateTokenArgs(spec *corev1.PodSpec) []string {
 // PodTokenArgs are the token arguments of extraArgs that a member runs with, nil without any.
 func PodTokenArgs(pod *corev1.Pod) []string { return templateTokenArgs(&pod.Spec) }
 
+// OrderTokenArgs gives the template the arguments of the pod when they differ only in the place of those of the token, and
+// reports whether they do. In another place they would be another revision.
+func OrderTokenArgs(template *corev1.PodTemplateSpec, pod *corev1.Pod) bool {
+	ofServer := func(c corev1.Container) bool { return c.Name == ContainerName }
+	t, p := slices.IndexFunc(template.Spec.Containers, ofServer), slices.IndexFunc(pod.Spec.Containers, ofServer)
+	if t < 0 || p < 0 {
+		return false
+	}
+	to, from := &template.Spec.Containers[t], pod.Spec.Containers[p]
+	rest := func(args []string) []string { return slices.DeleteFunc(slices.Clone(args), isTokenArg) }
+	if !slices.Equal(TokenArgs(to.Command), TokenArgs(from.Command)) || !slices.Equal(rest(to.Command), rest(from.Command)) {
+		return false
+	}
+	to.Command = slices.Clone(from.Command)
+	return true
+}
+
 // TokenArgs are the arguments that set the cluster token or how it is read.
 func TokenArgs(extraArgs []string) []string {
 	var token []string
