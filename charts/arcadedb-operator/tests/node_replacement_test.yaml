@@ -1,0 +1,92 @@
+suite: node replacement
+templates:
+  - templates/rbac.yaml
+  - templates/deployment.yaml
+release:
+  name: op
+  namespace: ops
+tests:
+  - it: adds no cluster-scoped object to a namespaced install by default
+    template: templates/rbac.yaml
+    set:
+      watchNamespace: team-a
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Role
+        documentIndex: 0
+      - isKind:
+          of: RoleBinding
+        documentIndex: 1
+  - it: adds a ClusterRole for nodes and volumes when asked for
+    template: templates/rbac.yaml
+    set:
+      watchNamespace: team-a
+      nodeReplacement.clusterRole: true
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: ClusterRole
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: op-arcadedb-operator-ops-nodes
+        documentIndex: 2
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [nodes]
+              verbs: [list]
+            - apiGroups: [""]
+              resources: [persistentvolumes]
+              verbs: [get]
+        documentIndex: 2
+      - isKind:
+          of: ClusterRoleBinding
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: op-arcadedb-operator-ops-nodes
+        documentIndex: 3
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: op-arcadedb-operator-ops-nodes
+        documentIndex: 3
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: op-arcadedb-operator
+              namespace: ops
+        documentIndex: 3
+  # Two teams may use the same release name.
+  - it: names the ClusterRole after the namespace of the release
+    template: templates/rbac.yaml
+    release:
+      name: op
+      namespace: other
+    set:
+      watchNamespace: team-a
+      nodeReplacement.clusterRole: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: op-arcadedb-operator-other-nodes
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: op-arcadedb-operator-other-nodes
+        documentIndex: 3
+  - it: needs no extra ClusterRole for a cluster-wide install
+    template: templates/rbac.yaml
+    set:
+      nodeReplacement.clusterRole: true
+    asserts:
+      - hasDocuments:
+          count: 2

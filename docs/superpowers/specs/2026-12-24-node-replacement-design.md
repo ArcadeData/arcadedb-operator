@@ -103,10 +103,12 @@ Some CSI drivers use a node key of their own, for example TopoLVM. The operator 
 (chart: `nodeReplacement.nodeKeys`, a list, default empty) **(call)**. With an unknown key nothing is ever deleted.
 Keys that end in `/zone` or `/region` are refused at startup, which covers the well-known ones and those of the CSI drivers
 of the clouds: a zone without nodes would make its volumes look lost. A configured key that has the same value on two nodes
-does not name a node either: it is ignored, and `Degraded` says so with `NodeLossUnknown`.
-An ignored key still speaks against a loss: a node with the value asked for leaves it unknown. A node whose name is a
+does not name a node either: it is ignored, and `Degraded` says so with `NodeLossUnknown`, but only when the answer is not
+certain without it. An ignored key still speaks against a loss: a node with the value asked for leaves it unknown. A node whose name is a
 value asked for keeps the volume, and a key that no node has proves nothing, so configure a key only when its driver soon
 labels a Node object that was made anew, or uses node names as values.
+One risk is accepted: with a driver whose values are not node names, and its label missing on some nodes only, a volume can
+look lost although its node exists.
 
 A `backups-<pod>` claim is judged the same way and is deleted with the data only when it is lost too. When only that one
 is lost, nothing is replaced **(call)**: both use the same storage class, so this takes a hand-made claim.

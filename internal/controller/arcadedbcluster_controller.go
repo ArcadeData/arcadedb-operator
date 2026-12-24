@@ -80,6 +80,8 @@ type ArcadeDBClusterReconciler struct {
 	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32, https bool) string
 	// Now is the clock; tests fix it.
 	Now func() time.Time
+	// NodeKeys are the node labels besides kubernetes.io/hostname that name one node, from --node-keys.
+	NodeKeys []string
 
 	// waitingSince is when this process first looked at a backup that had not started; firstWait sets it.
 	waitingSince time.Time
@@ -91,7 +93,11 @@ type ArcadeDBClusterReconciler struct {
 // - arcadedbclusters/finalizers update: SetControllerReference sets blockOwnerDeletion on the owned
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
 // - pods: read uncached (get, list) and deleted for an upgrade; never watched.
-// - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
+// - persistentvolumeclaims: read, to find the volume of a member that has no node, and deleted: after a scale-down with
+//   pvcRetention Delete, and when the volume was lost with its node.
+// - persistentvolumes: read, to tell whether that volume was on a node that is gone. Never deleted.
+// - nodes: listed, their metadata only, while a member has no node.
+//   Volumes and nodes are cluster-scoped, so the chart grants these two apart from the other rules.
 // - arcadedbbackups: read, created, watched, and deleted before its start when not wanted any more, for the backup before an upgrade.
 // - secrets: read uncached by name; the copies of certificates that the pods mount are created, and deleted once no pod
 //   refers to them. Never listed or watched, which would show every Secret of the namespace.
@@ -104,7 +110,9 @@ type ArcadeDBClusterReconciler struct {
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;delete
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=list
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;delete

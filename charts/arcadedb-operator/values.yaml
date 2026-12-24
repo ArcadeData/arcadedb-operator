@@ -7,6 +7,17 @@
 # NetworkPolicy. Cluster-wide mode keeps authenticated HTTPS metrics.
 watchNamespace: ""
 
+# For clusters with spec.nodeReplacement.enabled, which replaces a member whose volume was on a node that is gone.
+nodeReplacement:
+  # Node labels, besides kubernetes.io/hostname, by which a PersistentVolume names its node, as some CSI drivers
+  # have their own. A key must have one value per node, and a key of a zone or a region is refused. Configure one
+  # only when its driver soon labels a Node object that was made anew, or uses node names as values.
+  nodeKeys: []
+  # Only with watchNamespace: nodes and PersistentVolumes are cluster-scoped, so the Role cannot grant them. true adds
+  # a ClusterRole for just these two, and its binding, which takes the right to create them. Without it no member is
+  # replaced.
+  clusterRole: false
+
 image:
   repository: arcadedata/arcadedb-operator
   # Defaults to the chart appVersion.

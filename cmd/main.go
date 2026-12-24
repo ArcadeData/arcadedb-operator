@@ -50,6 +50,7 @@ import (
 	arcadedbv1alpha1 "github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
 	"github.com/ArcadeData/arcadedb-operator/internal/controller"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/worker"
 	// +kubebuilder:scaffold:imports
@@ -150,6 +151,7 @@ func main() {
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var enableLeaderElection bool
 	var probeAddr string
+	var nodeKeysFlag string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
@@ -167,6 +169,9 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics server")
+	flag.StringVar(&nodeKeysFlag, "node-keys", "", "Comma-separated node labels, besides kubernetes.io/hostname, "+
+		"by which a PersistentVolume names its node, for node replacement. A key must have one value per node. "+
+		"Configure it only when its driver soon labels a Node object that was made anew, or uses node names as values.")
 	opts := zapOptions()
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -223,6 +228,11 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
+	nodeKeys, err := replacement.ParseNodeKeys(nodeKeysFlag)
+	if err != nil {
+		setupLog.Error(err, "Invalid configuration")
+		os.Exit(1)
+	}
 	cacheOpts, err := cacheOptions(os.Getenv("WATCH_NAMESPACE"))
 	if err != nil {
 		setupLog.Error(err, "Invalid configuration")
@@ -252,6 +262,7 @@ func main() {
 		},
 		Endpoint: resources.PodEndpoint,
 		Now:      time.Now,
+		NodeKeys: nodeKeys,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "arcadedbcluster")
 		os.Exit(1)

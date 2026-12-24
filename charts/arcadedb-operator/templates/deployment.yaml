@@ -44,6 +44,9 @@ spec:
             - --metrics-secure=false
             {{- end }}
             {{- end }}
+            {{- with .Values.nodeReplacement.nodeKeys }}
+            - --node-keys={{ join "," . }}
+            {{- end }}
           env:
             # The image of the backup Jobs: the operator's own.
             - name: OPERATOR_IMAGE

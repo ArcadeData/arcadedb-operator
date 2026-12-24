@@ -20,6 +20,7 @@
   - persistentvolumeclaims
   verbs:
   - delete
+  - get
 - apiGroups:
   - ""
   resources:
@@ -137,4 +138,18 @@
   - patch
   - update
   - watch
+{{- end -}}
+{{- define "arcadedb-operator.nodeRules" -}}
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - list
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
 {{- end -}}

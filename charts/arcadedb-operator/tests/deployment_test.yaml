@@ -60,6 +60,21 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --metrics-bind-address=:8443
+  - it: passes the node keys to the operator
+    set:
+      nodeReplacement.nodeKeys: [a/b, c/d]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-keys=a/b,c/d
+  - it: passes no node keys by default
+    set:
+      leaderElection.enabled: false
+      metrics.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [--health-probe-bind-address=:8081]
   - it: passes scheduling values through
     set:
       nodeSelector:

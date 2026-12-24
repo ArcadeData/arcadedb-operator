@@ -18,6 +18,8 @@ package main
 
 import (
 	"flag"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -116,5 +118,23 @@ func TestManagerHasNoWebhookServer(t *testing.T) {
 	}
 	if !opts.LeaderElection || opts.HealthProbeBindAddress != ":8081" {
 		t.Fatalf("options not carried: %+v", opts)
+	}
+}
+
+// A key that names a zone must end the operator, not be dropped: it runs this test binary as the operator.
+func TestAZoneAsNodeKeyIsRefused(t *testing.T) {
+	const run = "RUN_MAIN"
+	if os.Getenv(run) != "" {
+		os.Args = []string{os.Args[0], "--node-keys=topology.kubernetes.io/zone"}
+		main()
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAZoneAsNodeKeyIsRefused$")
+	// Without a cluster to reach, so that a main that accepts the key ends too.
+	cmd.Env = append(os.Environ(), run+"=1", "OPERATOR_IMAGE=repo/operator:1", "KUBECONFIG=/nonexistent")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "Invalid configuration") ||
+		!strings.Contains(string(out), "topology.kubernetes.io/zone") {
+		t.Fatalf("want an invalid configuration that names the key, got %v:\n%s", err, out)
 	}
 }
