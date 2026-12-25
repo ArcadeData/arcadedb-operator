@@ -140,8 +140,7 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 		if u == nil {
 			setUpgrading(c, metav1.ConditionFalse, reasonAsExpected, "no upgrade in progress")
 		} else {
-			setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod,
-				fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", sts.Generation))
+			r.reportUnobserved(c, u, sts.Generation)
 		}
 		return u == nil, false, nil
 	}
@@ -223,6 +222,20 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	return done, resumed, err
 }
 
+// reportUnobserved says that the upgrade waits for the StatefulSet controller. The reason is the only record of a pause, and of a
+// wait that came out of one, so it stays.
+func (r *ArcadeDBClusterReconciler) reportUnobserved(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState, generation int64) {
+	reason := reasonUpgradingPod
+	switch {
+	case paused(c):
+		r.pause(c, u)
+		return
+	case halted(c, u):
+		reason = meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading).Reason
+	}
+	setUpgrading(c, metav1.ConditionTrue, reason, fmt.Sprintf("waiting for the StatefulSet controller to observe generation %d", generation))
+}
+
 // startUpgrade records the start of an upgrade once a pod is outdated and nothing goes first. done is true when none is needed.
 func (r *ArcadeDBClusterReconciler) startUpgrade(c *v1alpha1.ArcadeDBCluster, v *upgradeView) (done bool) {
 	recordRoll(c, v.target)
@@ -276,9 +289,9 @@ func pausesOnTimeout(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState) bool
 	return c.Spec.UpgradePolicy.ShouldPauseOnFailure() || waitsForNewMember(c, u)
 }
 
-// waitsForNewMember reports whether the step cannot end before a new member has caught up whose replacement timed out: the upgrade
-// waits for it, or for the majority that it does not count for. The restart of another member and a transfer that fails are not
-// about it.
+// waitsForNewMember reports whether the step may wait for a new member whose replacement timed out: for itself, or for the majority
+// that it does not count for. The restart of another member and a transfer that fails are not about it. At SelectPod it is true
+// also when another member adds to the wait, or is all of it: to pause once too often is the safe side.
 func waitsForNewMember(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState) bool {
 	pod := replacedPod(c)
 	switch {
@@ -346,6 +359,11 @@ func reportFrozen(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState) {
 		fmt.Sprintf("the upgrade stands still at step %s until the replacement of %s, whose node is gone, is over", describeStep(u), pod))
 }
 
+// reportAwaitsReplacement says that the upgrade, which does not stand still, has nothing left but the member that is being replaced.
+func reportAwaitsReplacement(c *v1alpha1.ArcadeDBCluster, pod string) {
+	setUpgrading(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement, fmt.Sprintf("waiting for %s: %s is not over", waitsForNodeReplacement, pod))
+}
+
 // memberReplaced ends the wait of an upgrade for pod, in the write that ends the replacement or the scale-down of it. A pause ends
 // only when pod was all that the upgrade was paused for. The step may name pod although the upgrade has yet to restart it, or
 // although it is gone, so it is chosen again.
@@ -389,13 +407,14 @@ func (r *ArcadeDBClusterReconciler) forgetSettled(ctx context.Context, c *v1alph
 
 // unsettled returns the members that are not as good as any other one, by the rule that ends a replacement: the revision does not
 // count, or every member that the upgrade has yet to restart would be among them. It counts for the one that it waits for. When
-// the list of the leader cannot be read, what the members say decides.
+// the list of the leader cannot be read, what the members say decides. A member that is being replaced is unsettled until its
+// record is gone, whatever it says now: only the end of the replacement ends a pause for it.
 func (r *ArcadeDBClusterReconciler) unsettled(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, v *upgradeView, u *v1alpha1.UpgradeState) []string {
 	var pods []string
 	peers, err := r.leaderPeers(ctx, c, cl)
 	for i := range v.replicas {
 		name := podName(c, i)
-		ok := name != v.behind && v.caughtUp(c, name) && (err != nil || peerListed(peers, name, reportedPeerID(c, name)))
+		ok := name != replacedPod(c) && v.caughtUp(c, name) && (err != nil || peerListed(peers, name, reportedPeerID(c, name)))
 		if u.Step == stepWaitReady && u.CurrentPod == name {
 			ok = ok && v.settled(c, name)
 		}
@@ -408,9 +427,11 @@ func (r *ArcadeDBClusterReconciler) unsettled(ctx context.Context, c *v1alpha1.A
 
 // finishStep ends a WaitReady whose pod settled, and records the end of a
 // leadership transfer once another member leads, observing how long each took.
+// The wait for a member that is being replaced ends with its replacement, see
+// memberReplaced: selectNext would only start it again, with a new time.
 func (r *ArcadeDBClusterReconciler) finishStep(c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState) {
 	switch {
-	case u.Step == stepWaitReady && v.settled(c, u.CurrentPod) && available(c):
+	case u.Step == stepWaitReady && u.CurrentPod != replacedPod(c) && v.settled(c, u.CurrentPod) && available(c):
 		upgradeStepSeconds.WithLabelValues(stepWaitReady).Observe(r.now().Sub(u.StartedAt.Time).Seconds())
 		u.Step, u.CurrentPod, u.StartedAt = stepSelectPod, "", r.metaNow()
 	case u.Step == stepTransferLeader && u.TransferTarget != "" && c.Status.Leader != "" && c.Status.Leader != u.CurrentPod:
@@ -427,6 +448,10 @@ func (r *ArcadeDBClusterReconciler) advanceUpgrade(ctx context.Context, c *v1alp
 		if u.CurrentPod == replacedPod(c) && len(v.outdatedBut(u.CurrentPod)) > 0 {
 			// Its replacement timed out: the others need not wait for it any more.
 			break
+		}
+		if u.CurrentPod == replacedPod(c) {
+			reportAwaitsReplacement(c, u.CurrentPod)
+			return false, nil
 		}
 		// finishStep moved a settled pod on to SelectPod already.
 		setUpgrading(c, metav1.ConditionTrue, reasonUpgradingPod,
@@ -465,7 +490,7 @@ func (r *ArcadeDBClusterReconciler) selectNext(ctx context.Context, c *v1alpha1.
 	outdated := v.outdatedBut(replaced)
 	if len(outdated) == 0 && replaced != "" {
 		u.Step, u.CurrentPod, u.StartedAt = stepWaitReady, replaced, r.metaNow()
-		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement, fmt.Sprintf("waiting for %s: %s is not over", waitsForNodeReplacement, replaced))
+		reportAwaitsReplacement(c, replaced)
 		return false, nil
 	}
 	if len(outdated) == 0 {
@@ -576,7 +601,7 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState, p *corev1.Pod) (bool, error) {
 	if p.Name == replacedPod(c) {
 		// Never chosen. Another pod would start the resync again. One that cannot start is deleted by the replacement.
-		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement, fmt.Sprintf("waiting for %s: %s is not over", waitsForNodeReplacement, p.Name))
+		reportAwaitsReplacement(c, p.Name)
 		return false, nil
 	}
 	if why := restartBlocked(c, p.Name, v.behind, disruptiveTwoMembers(c, v)); why != "" {
@@ -668,7 +693,8 @@ func (r *ArcadeDBClusterReconciler) stepTimedOut(c *v1alpha1.ArcadeDBCluster, u 
 	return r.now().After(u.StartedAt.Add(stepTimeout(c)))
 }
 
-// pause stops the upgrade at its timed-out step until the resume annotation or a new revision.
+// pause stops the upgrade at its timed-out step until the resume annotation, a new revision or status.upgrade.resumes, which the
+// end of a replacement sets.
 func (r *ArcadeDBClusterReconciler) pause(c *v1alpha1.ArcadeDBCluster, u *v1alpha1.UpgradeState) {
 	msg := fmt.Sprintf("upgrade paused: step %s exceeded the step timeout of %s; set annotation %s=\"true\" to resume",
 		describeStep(u), stepTimeout(c), AnnotationResumeUpgrade)

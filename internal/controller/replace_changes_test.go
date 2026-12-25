@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -64,6 +66,22 @@ func (e *replaceEnv) mayRun() string {
 	GinkgoHelper()
 	reason, _ := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: "unknown-run", UID: "1"})
 	return reason
+}
+
+// failsOnce is a client whose call to the leader fails once: the one with the number failAt.
+type failsOnce struct {
+	*arcade.Fake
+	failAt, calls int
+}
+
+func (f *failsOnce) Status(ctx context.Context, endpoint string) (*arcade.Member, error) {
+	m, err := f.Fake.Status(ctx, endpoint)
+	if err == nil && m.IsLeader {
+		if f.calls++; f.calls == f.failAt {
+			return nil, errors.New("connection reset")
+		}
+	}
+	return m, err
 }
 
 var _ = Describe("Node replacement and scaling", func() {
@@ -572,6 +590,7 @@ var _ = Describe("Node replacement and upgrades", func() {
 		transfers = "TransferLeader"
 		removes   = "RemovePeer"
 		awaits    = "WaitForMember"
+		waits     = "WaitReady"
 		resume    = "arcadedb.com/resume-upgrade"
 	)
 	var e *replaceEnv
@@ -1014,6 +1033,48 @@ var _ = Describe("Node replacement and upgrades", func() {
 		expectUpgraded(3)
 	})
 
+	// failsAt is a reconcile in which the call to the leader with that number fails.
+	failsAt := func(call int) {
+		GinkgoHelper()
+		connect := e.r.Arcade
+		once := &failsOnce{Fake: e.fake, failAt: call}
+		e.r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return once, nil }
+		e.reconcile()
+		e.r.Arcade = connect
+	}
+	// pausedAtTransfer and pausedAtWaitReady are upgrades that only the annotation lets go on.
+	pausedAtTransfer := func() {
+		GinkgoHelper()
+		atTransfer()
+		pauses()
+	}
+	pausedAtWaitReady := func() {
+		GinkgoHelper()
+		restarts(4)
+		silence(4, true)
+		pauses()
+		silence(4, false)
+		e.pass(1)
+	}
+
+	// awaitsNew is an upgrade of five that waits for the last member alone, which is new, has the new image, and does not answer.
+	awaitsNew := func() {
+		GinkgoHelper()
+		restarts(4)
+		loses(4)
+		e.until(awaits, func() { e.pass(1) })
+		silence(4, true)
+		untilUpgrade(func(u *v1alpha1.UpgradeState) bool {
+			return u.Step == waits && u.CurrentPod == e.pod(4) && !u.Frozen && len(e.deletes()) >= 5
+		}, func() { e.pass(1) })
+	}
+	pausedOnNew := func() {
+		GinkgoHelper()
+		awaitsNew()
+		pauses()
+		Expect(upgrade().PausedFor).To(Equal([]string{e.pod(4)}))
+	}
+
 	// timedOut is a replacement of the member that has run out of time, as the new one does not answer.
 	timedOut := func(members int32, lost int, pause bool) {
 		GinkgoHelper()
@@ -1268,5 +1329,156 @@ var _ = Describe("Node replacement and upgrades", func() {
 	},
 		Entry("which works", false),
 		Entry("which is broken, and then fixed", true),
+	)
+
+	DescribeTable("keeps what it paused for while one look at the new member fails", func(look func()) {
+		timedOut(3, 0, true)
+		e.edit(image)
+		pauses()
+		Expect(upgrade().PausedFor).To(Equal([]string{e.pod(0)}))
+		silence(0, false)
+		look()
+		if e.step() != "" {
+			Expect(upgrade().PausedFor).To(Equal([]string{e.pod(0)}))
+		}
+		e.settle()
+		expectUpgraded(3)
+	},
+		Entry("as the first call to the leader fails", func() { failsAt(1) }),
+		Entry("as the second one fails", func() { failsAt(2) }),
+		Entry("as the third one fails", func() { failsAt(3) }),
+	)
+
+	It("keeps what it paused for while the nodes cannot be read and another member may be lost", func() {
+		e.running(5, replacing)
+		pausedOnNew()
+		// Not the one that the new volume is on.
+		another := 0
+		for e.get().Status.Leader == e.pod(another) || e.volumeNode(4) == e.node(another) {
+			another++
+		}
+		e.lose(another)
+		e.unreadable = nodeKind
+		silence(4, false)
+		for range 2 {
+			e.reconcile()
+			Expect(e.step()).To(Equal(awaits), "it is not looked at")
+			Expect(upgrade().PausedFor).To(Equal([]string{e.pod(4)}))
+		}
+		e.unreadable = ""
+		e.until("", e.tick)
+		Expect(upgrade().Resumes).To(BeTrue())
+		e.while(func() bool { return len(e.lost()) > 0 || e.step() != "" }, func() { e.pass(1) })
+		e.settle()
+		expectUpgraded(5)
+	})
+
+	DescribeTable("keeps an upgrade paused while the StatefulSet changes", func(atStep string, lost int, prepare func()) {
+		e.running(5, patience)
+		prepare()
+		Expect(upgrade().Step).To(Equal(atStep))
+		Expect(upgrade().PausedFor).To(BeEmpty())
+		if lost >= 0 {
+			loses(lost)
+			e.pass(1)
+		}
+		taken := len(e.deletes())
+		message := e.condition("Upgrading").Message
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = v1alpha1.PVCDelete })
+		for range 2 {
+			e.reconcile()
+			sts := e.sts()
+			Expect(sts.Status.ObservedGeneration).To(BeNumerically("<", sts.Generation))
+			Expect(reason()).To(Equal("Paused"))
+			Expect(e.condition("Upgrading").Message).To(Equal(message))
+			e.expectDegraded("UpgradePaused")
+			Expect(e.mayRun()).To(BeEmpty())
+		}
+
+		By("what it paused for is over")
+		stuck = false
+		if lost >= 0 {
+			e.while(func() bool { return e.step() == "" }, func() { e.pass(1) })
+			e.until("", e.tick)
+		}
+		e.pass(12)
+		Expect(reason()).To(Equal("Paused"))
+		Expect(upgrade().PausedFor).To(BeEmpty())
+		Expect(e.deletes()).To(HaveLen(taken))
+		Expect(strings.Count(e.events(), "UpgradeStepTimeout")).To(Equal(1))
+
+		By("the annotation")
+		e.annotate(resume)
+		e.settle()
+		expectUpgraded(5)
+	},
+		Entry("at TransferLeader", transfers, -1, pausedAtTransfer),
+		Entry("at TransferLeader, with a lost member", transfers, 2, pausedAtTransfer),
+		Entry("at WaitReady", waits, -1, pausedAtWaitReady),
+		Entry("at WaitReady, with a lost member", waits, 0, pausedAtWaitReady),
+	)
+
+	It("keeps the wait of a paused upgrade for a run while the StatefulSet changes", func() {
+		e.running(5, patience)
+		pausedAtTransfer()
+		end := e.run()
+		e.annotate(resume)
+		e.reconcile()
+		Expect(reason()).To(Equal("WaitingForRun"))
+		loses(2)
+		e.pass(1)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = v1alpha1.PVCDelete })
+		e.reconcile()
+		Expect(reason()).To(Equal("WaitingForRun"))
+		stuck = false
+		e.pass(1)
+		Expect(upgrade().Frozen).To(BeFalse())
+		end()
+		e.reconcile()
+		Expect(e.get().Annotations).NotTo(HaveKey(resume), "used, and not left for a later pause")
+		e.while(func() bool { return len(e.lost()) > 0 || e.step() != "" }, func() { e.pass(1) })
+		e.settle()
+		expectUpgraded(5)
+	})
+
+	DescribeTable("pauses for a new member that answers but is not known to be in the group", func(pause bool) {
+		e.running(5, replacing, pausing(pause))
+		awaitsNew()
+		silence(4, false)
+		e.fake.Lock()
+		for _, m := range e.fake.Members {
+			m.Peers = slices.DeleteFunc(slices.Clone(m.Peers), func(p arcade.Peer) bool { return p.ID == e.pod(4) })
+		}
+		e.fake.Unlock()
+		look := func() {
+			e.now = e.now.Add(time.Minute)
+			e.reconcile()
+		}
+		look()
+		start := upgrade().StartedAt
+		e.writes = nil
+		for !e.now.After(start.Add(9 * time.Minute)) {
+			look()
+			Expect(upgrade().StartedAt).To(Equal(start))
+			Expect(reason()).NotTo(Equal("Paused"))
+		}
+		Expect(e.writes).To(BeEmpty())
+		look()
+		look()
+		Expect(reason()).To(Equal("Paused"))
+		Expect(upgrade().PausedFor).To(Equal([]string{e.pod(4)}))
+		Expect(e.mayRun()).To(BeEmpty())
+		e.writes = nil
+		look()
+		look()
+		Expect(e.writes).To(BeEmpty())
+
+		By("the leader lists it")
+		e.kube()
+		e.settle()
+		expectUpgraded(5)
+	},
+		Entry("with pauseOnFailure", true),
+		Entry("without pauseOnFailure", false),
 	)
 })
