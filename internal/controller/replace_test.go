@@ -2009,7 +2009,7 @@ var _ = Describe("Node replacement", func() {
 			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
 			taken := slices.Clone(e.done)
 			e.pass(4)
-			Expect(e.get().Status.ScaleDown.Removing).To(Equal(e.pod(2)))
+			Expect(e.get().Status.ScaleDown).To(HaveValue(HaveField("Removing", e.pod(2))))
 			Expect(e.done).To(Equal(taken))
 			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(3))))
 			Expect(e.condition("Progressing").Message).To(notCounted())

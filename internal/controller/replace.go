@@ -64,6 +64,8 @@ type replaceView struct {
 	unsure map[string]bool
 	// found is what was read of the members that are lost.
 	found map[string]memberLoss
+	// scaleTakenBack is that this reconcile took back a scale-down, which starts again after the replacement.
+	scaleTakenBack bool
 }
 
 // memberLoss is what the claims of a member say.
@@ -303,9 +305,10 @@ func (r *ArcadeDBClusterReconciler) judgeClaim(ctx context.Context, c *v1alpha1.
 }
 
 // othersOf says what the pods of the members that are not lost tell, nor being replaced. A lost one tells nothing: it neither runs a
-// revision nor settles before it is replaced, so that two lost members would wait for each other.
+// revision nor settles before it is replaced, so that two lost members would wait for each other. It also names the member that a
+// scale-down is about to remove.
 func othersOf(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, pods *upgradeView) replacement.Others {
-	var others replacement.Others
+	others := replacement.Others{Leaving: nextRemoval(c, replicasOf(sts))}
 	if pods.target == "" || sts.Status.ObservedGeneration < sts.Generation {
 		return others
 	}
@@ -488,6 +491,21 @@ func replacementGoesFirst(c *v1alpha1.ArcadeDBCluster) bool {
 	}
 	cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionProgressing)
 	return cond != nil && cond.Reason == reasonReplacingMember
+}
+
+// scaleWaitsFor returns the lost member whose replacement goes ahead of a scale that has not started, "" without one: from the end
+// of its grace period, until it is over or nothing holds other changes back any more. removing is the member that the scale-down
+// removes next, "" for a scale-up: when that is the lost one, the scale-down goes first. Nothing waits for a replacement that
+// never comes.
+func (r *ArcadeDBClusterReconciler) scaleWaitsFor(c *v1alpha1.ArcadeDBCluster, v *replaceView, removing string) string {
+	next := replacement.Next(&c.Status)
+	if next == nil || next.Pod == removing || r.now().Before(replacement.GraceEnds(c, next)) || v.wait.Reason == replacement.WaitTooFewMembers {
+		return ""
+	}
+	if due := v.wait.Reason == "" || v.wait.Reason == replacement.WaitRun; due || replacement.Engaged(&c.Status) {
+		return next.Pod
+	}
+	return ""
 }
 
 func describeLoss(m *v1alpha1.LostMember) string {

@@ -113,10 +113,11 @@ type Wait struct {
 	Holds           bool // the hold does not end by it: the grace period, a run, another replacement
 }
 
-// Others is what the pods other than the lost ones say.
+// Others is what the StatefulSet and the pods other than the lost ones say.
 type Others struct {
 	Updated *bool  // all run the update revision; nil: not known
 	Busy    string // during an upgrade: the pod that is gone, terminating, or updated and not settled
+	Leaving string // the member that a scale-down removes next, which may start and is not in the status yet
 }
 
 // MayStart returns the member to replace next, "" when none is lost, and what it waits for, zero when it may start. It decides
@@ -131,7 +132,7 @@ func MayStart(c *v1alpha1.ArcadeDBCluster, others Others, now time.Time) (pod st
 	if r := c.Status.NodeReplacement; r != nil && (r.Pod != pod || !r.TimedOut) {
 		return pod, Wait{Reason: WaitReplacement, Message: "the replacement of " + r.Pod + " is not over", Holds: true}
 	}
-	for _, w := range []Wait{majorityWait(c, pod), scaleDownWait(c, pod), fullRestartWait(c, others), upgradeWait(c, others)} {
+	for _, w := range []Wait{majorityWait(c, pod), scaleDownWait(c, others, pod), fullRestartWait(c, others), upgradeWait(c, others)} {
 		if w.Reason != "" {
 			return pod, w
 		}
@@ -170,10 +171,13 @@ func majorityWait(c *v1alpha1.ArcadeDBCluster, pod string) Wait {
 }
 
 // scaleDownWait: a scale-down that has chosen its member goes on or is taken back first. That is up to the scale-down, as it
-// knows whether the removal of the peer was asked for.
-func scaleDownWait(c *v1alpha1.ArcadeDBCluster, pod string) Wait {
+// knows whether the removal of the peer was asked for. One that has not started goes first only when it removes pod itself.
+func scaleDownWait(c *v1alpha1.ArcadeDBCluster, others Others, pod string) Wait {
 	sd := c.Status.ScaleDown
 	switch {
+	case others.Leaving == pod:
+		// While it waits for a run, that is what the replacement would wait for too.
+		return Wait{Reason: WaitScaleDown, Message: "a scale-down is to remove the same member", Holds: c.Status.ActiveRun != nil}
 	case sd == nil || sd.Removing == "":
 		return Wait{}
 	case sd.Removing == pod:

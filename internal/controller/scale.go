@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 )
 
 // Scale-down steps recorded in status.scaleDown.step.
@@ -64,7 +66,7 @@ const (
 // scaleReasons are the Progressing reasons this state machine owns; it leaves any other reason alone.
 var scaleReasons = map[string]bool{
 	reasonScalingUp: true, reasonScalingDown: true, reasonWaitingForQuorum: true, reasonWaitingForLeader: true, reasonScaleDeferred: true,
-	reasonWaitingForRun: true, reasonCertificateNameMissing: true,
+	reasonWaitingForRun: true, reasonCertificateNameMissing: true, reasonWaitingForNodeReplacement: true,
 }
 
 // reconcileScale moves the StatefulSet replica count towards spec.replicas.
@@ -74,7 +76,21 @@ var scaleReasons = map[string]bool{
 // idempotent and happens before the status records that it is done, so a step
 // repeated after a status conflict or an operator restart is harmless. That the
 // removal of a peer is asked for is recorded before too, in startedAt.
-func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient) (done bool, err error) {
+//
+// The replacement of a lost member goes ahead of what has not started, and of a removal that can be taken back. loss is what this
+// reconcile knows about it.
+func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient,
+	loss *replaceView) (done bool, err error) {
+	if loss.wait.Reason == replacement.WaitScaleDown {
+		if loss.scaleTakenBack, err = r.takeBackScaleDown(ctx, c, cl); err != nil {
+			return false, err
+		}
+		if loss.scaleTakenBack {
+			// The replacement waits for nothing now.
+			r.noteWait(c, loss)
+			return false, nil
+		}
+	}
 	if sd := c.Status.ScaleDown; sd != nil {
 		sd.TargetReplicas = c.Spec.Replicas
 		if run := c.Status.ActiveRun; run != nil && sd.Removing != "" {
@@ -100,7 +116,7 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 	}
 	switch {
 	case want < cur:
-		r.startRemoval(c, cur, want)
+		r.startRemoval(c, loss, cur, want)
 		return false, nil
 	case c.Status.ScaleDown != nil:
 		// The target was raised to or above the members left: the scale-down is over.
@@ -108,6 +124,10 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down finished")
 	}
 	if want > cur {
+		if lost := r.scaleWaitsFor(c, loss, ""); lost != "" {
+			scaleWaits(c, want, lost)
+			return false, nil
+		}
 		why, err := r.uncoveredMembers(ctx, c, cur, want)
 		if err != nil {
 			return false, err
@@ -162,17 +182,85 @@ func scaleDownAccepted(c *v1alpha1.ArcadeDBCluster, cur int32) bool {
 	return want < cur && (want >= cur/2+1 || c.Annotations[AnnotationForceScaleDown] == annotationOn)
 }
 
+// nextRemoval returns the member that a scale-down removes next, when that is not recorded yet and nothing but a run or a
+// replacement can keep it from starting, and "" otherwise. cur is the number of replicas of the StatefulSet.
+func nextRemoval(c *v1alpha1.ArcadeDBCluster, cur int32) string {
+	if sd := c.Status.ScaleDown; sd != nil && sd.Removing != "" || c.Status.Upgrade != nil || c.Status.FullRestart != nil || !scaleDownAccepted(c, cur) {
+		return ""
+	}
+	return podName(c, cur-1)
+}
+
+// scaleWaits reports that the scale to want members waits for the replacement of the member lost. When Progressing is about that
+// replacement already, it stays: the runs go by it.
+func scaleWaits(c *v1alpha1.ArcadeDBCluster, want int32, lost string) {
+	if !replacementGoesFirst(c) {
+		setProgressing(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement,
+			fmt.Sprintf("the scale to %d members waits for the replacement of %s, whose node is gone", want, lost))
+	}
+}
+
+// takeBackScaleDown clears a scale-down whose member is still in the Raft group, when it alone keeps the replacement of another
+// member from starting: each would wait for the other. The spec still asks for it, so it starts again afterwards. The leader's list
+// decides, as startedAt goes when the leadership moves back to the member: while that list cannot be read, nothing is taken back.
+// A removal that was asked for may still be under way. Only when that is long ago, and too few members are Ready to ask again, was
+// it lost with its leader. One that gets through after all does no harm, as the replacement counts only members that are listed.
+func (r *ArcadeDBClusterReconciler) takeBackScaleDown(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient) (taken bool, err error) {
+	sd := c.Status.ScaleDown
+	if sd == nil || sd.Removing == "" || !slices.Contains([]string{"", stepTransferLeader, stepRemovePeer}, sd.Step) {
+		return false, nil
+	}
+	without := c.DeepCopy()
+	without.Status.ScaleDown = nil
+	lost, wait := replacement.MayStart(without, replacement.Others{}, r.now())
+	if lost == "" || lost == sd.Removing || wait.Reason != "" {
+		return false, nil
+	}
+	peers, err := r.leaderPeers(ctx, c, cl)
+	if err != nil {
+		// Only the end of the operator is an error. The scale-down says what cannot be read.
+		return false, ctx.Err()
+	}
+	if _, listed := resolvePeerID(c, peers, sd.Removing); !listed {
+		return false, nil
+	}
+	if !sd.StartedAt.IsZero() {
+		if !r.now().After(sd.StartedAt.Add(stepTimeout(c))) {
+			return false, nil
+		}
+		ready, _, err := r.listedReady(ctx, c, cl, sd.Removing, "")
+		if err != nil {
+			return false, ctx.Err()
+		}
+		if _, others := readyOthers(c, sd.Removing, ""); ready >= majorityOf(others) {
+			return false, nil
+		}
+	}
+	setProgressing(c, metav1.ConditionTrue, reasonReplacingMember,
+		fmt.Sprintf("the replacement of %s is due. The scale-down, which has not removed %s yet, starts again after it", lost, sd.Removing))
+	c.Status.ScaleDown = nil
+	return true, nil
+}
+
+func majorityOf(members int) int { return members/2 + 1 }
+
 // startRemoval picks the highest ordinal as the next member to remove. It
 // only records the choice: nothing is called until a later reconcile, so the
 // decision to remove a member is never acted on before the status write that
 // carries it, made from the resourceVersion this reconcile read, has succeeded.
 // The same write excludes a backup or restore that claims the cluster meanwhile;
-// one that holds the claim already is waited for.
-func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, cur, want int32) {
+// one that holds the claim already is waited for, and so is the replacement of another member.
+func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, loss *replaceView, cur, want int32) {
 	if !scaleDownAccepted(c, cur) {
 		c.Status.ScaleDown = nil
 		setScaleDegraded(c, reasonBelowMajority, fmt.Sprintf("refusing to scale from %d to %d: below a majority of %d voters", cur, want, cur))
-		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")
+		if !replacementGoesFirst(c) {
+			setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down refused")
+		}
+		return
+	}
+	if lost := r.scaleWaitsFor(c, loss, podName(c, cur-1)); lost != "" {
+		scaleWaits(c, want, lost)
 		return
 	}
 	if run := c.Status.ActiveRun; run != nil {
@@ -224,6 +312,9 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 		sd.Step = stepHandlePVC
 		fallthrough
 	case stepHandlePVC:
+		// In the write that stores this step: the member is gone from the group and the StatefulSet, and nobody else ends its
+		// replacement. Before that write the step is repeated, and gets here again.
+		r.forgetLost(c, sd.Removing)
 		ok, err := r.handlePVC(ctx, c, sts, ord)
 		if err != nil || !ok {
 			return false, err
@@ -233,6 +324,16 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 	}
 	sd.Removing, sd.Step, sd.TransferTarget, sd.StartedAt = "", "", "", metav1.Time{}
 	return true, nil
+}
+
+// forgetLost removes what the status says about the loss of a member that was scaled away, and its replacement: no other member is
+// replaced while that is recorded.
+func (r *ArcadeDBClusterReconciler) forgetLost(c *v1alpha1.ArcadeDBCluster, pod string) {
+	if n := c.Status.NodeReplacement; n != nil && n.Pod == pod {
+		c.Status.NodeReplacement = nil
+		r.eventDropped(c, pod, "it was scaled away")
+	}
+	c.Status.LostMembers = slices.DeleteFunc(c.Status.LostMembers, func(m v1alpha1.LostMember) bool { return m.Pod == pod })
 }
 
 // transferLeader moves the leadership off the member being removed, asking
@@ -290,7 +391,7 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 	if unreadErr == nil {
 		remaining = listed
 	}
-	if need := others/2 + 1; remaining < need {
+	if need := majorityOf(others); remaining < need {
 		// Removing the pod must leave a majority of the new configuration alive, or it cannot commit. That is less than the
 		// majority of all members, which would never let a cluster go from two members to one.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum,
