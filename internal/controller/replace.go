@@ -41,8 +41,8 @@ const (
 	reasonNodeLost                  = "NodeLost"
 	reasonNodeLossUnknown           = "NodeLossUnknown"
 	reasonWaitingForNodeReplacement = "WaitingForNodeReplacement"
-	// reasonReplacingMember on Progressing also stands for a replacement that is due and waits for a run: it holds back the
-	// runs queued behind that one.
+	// reasonReplacingMember on Progressing also stands for a replacement that is due and waits for a run. It only reports: what
+	// holds runs back is in lostMembers, see noteDue.
 	reasonReplacingMember = "ReplacingMember"
 	// reasonNodeReplacementTimedOut: a replacement that is past the point of no return holds nothing back any more.
 	reasonNodeReplacementTimedOut = "NodeReplacementTimedOut"
@@ -154,6 +154,7 @@ func (r *ArcadeDBClusterReconciler) startReplacement(c *v1alpha1.ArcadeDBCluster
 	}
 	c.Status.NodeReplacement = n
 	next.DroppedAt, next.DroppedReason, next.DroppedMessage = metav1.Time{}, "", ""
+	r.noteDue(c, v)
 	return true
 }
 
@@ -369,6 +370,28 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 			m.BlockedSince, m.HoldEnded = since, ended
 		}
 	}
+	r.noteDue(c, v)
+}
+
+// noteDue records in lostMembers whether the replacement of the next one is due: it can start, or waits only for a run that is under
+// way. The queued runs go by it. This is the only place that sets or clears it, for every entry, and it runs whenever the wait is
+// found out, also early in the reconcile, so that no old value stays when the rest of it fails.
+func (r *ArcadeDBClusterReconciler) noteDue(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
+	next := replacement.Next(&c.Status)
+	due := c.Status.NodeReplacement == nil && next != nil && !r.now().Before(replacement.GraceEnds(c, next)) &&
+		(v.wait.Reason == "" || v.wait.Reason == replacement.WaitRun)
+	for i := range c.Status.LostMembers {
+		m := &c.Status.LostMembers[i]
+		m.Due = due && m.Pod == next.Pod
+	}
+}
+
+// dueMember is the lost member whose replacement is due, nil without one.
+func dueMember(st *v1alpha1.ArcadeDBClusterStatus) *v1alpha1.LostMember {
+	if at := slices.IndexFunc(st.LostMembers, func(m v1alpha1.LostMember) bool { return m.Due }); at >= 0 {
+		return &st.LostMembers[at]
+	}
+	return nil
 }
 
 // judgeWait looks at the wait again once the members were observed, and ends the hold when it is one that has lasted too long. The
@@ -475,9 +498,10 @@ func describeWait(step, waits string) string {
 
 // announceReplacement keeps Progressing at ReplacingMember while the replacement of a lost member is due and has not started: it
 // waits for a run, and goes ahead of those that are queued behind it.
-func (r *ArcadeDBClusterReconciler) announceReplacement(c *v1alpha1.ArcadeDBCluster, v replaceView) {
-	next := replacement.Next(&c.Status)
-	if next != nil && !r.now().Before(replacement.GraceEnds(c, next)) && (v.wait.Reason == "" || v.wait.Reason == replacement.WaitRun) {
+func (r *ArcadeDBClusterReconciler) announceReplacement(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
+	// Also without a StatefulSet, when nothing else has noted it.
+	r.noteDue(c, v)
+	if next := dueMember(&c.Status); next != nil {
 		msg := "the replacement of " + next.Pod + " is due"
 		if run := c.Status.ActiveRun; run != nil {
 			msg = fmt.Sprintf("the replacement of %s waits for %s to finish", next.Pod, describeRun(run))
@@ -495,8 +519,7 @@ func replacementGoesFirst(c *v1alpha1.ArcadeDBCluster) bool {
 	if n := c.Status.NodeReplacement; n != nil {
 		return !n.TimedOut
 	}
-	cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionProgressing)
-	return cond != nil && cond.Reason == reasonReplacingMember
+	return dueMember(&c.Status) != nil
 }
 
 // scaleWaitsFor returns the lost member whose replacement goes ahead of a scale that has not started, "" without one: from the end

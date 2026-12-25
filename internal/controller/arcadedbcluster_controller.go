@@ -144,6 +144,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 	orig := c.Status.DeepCopy()
+	before := orig
 	r.warnAboutReplicationTLS(c)
 
 	// The initial peer list is fixed before the StatefulSet is first built, and never changes after that.
@@ -229,7 +230,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 	reportWaitingRestart(c, sec.restart)
-	r.reportToken(c, sec.token)
+	r.reportToken(c, sec.token, before)
 	if sec.hold {
 		reportHeldImage(c)
 	}
@@ -268,7 +269,7 @@ func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c
 	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote, loss *replaceView) (scaleDone, upgradeDone, resumed bool, err error) {
 	var busy bool
 	if c.Status.NodeReplacement == nil {
-		r.announceReplacement(c, *loss)
+		r.announceReplacement(c, loss)
 	} else if busy, err = r.replaceMember(ctx, c, sts, cl, loss); err != nil {
 		return false, false, false, err
 	}

@@ -625,20 +625,42 @@ func tlsStep(in security.Input, step security.Step) security.Step {
 	return security.Step{}
 }
 
-// reportToken sets Progressing for the token, unless a scale has something to say there. A reason of the token that has gone
-// is cleared.
-func (r *ArcadeDBClusterReconciler) reportToken(c *v1alpha1.ArcadeDBCluster, note *restartNote) {
+// reportToken sets Progressing for the token, unless a scale has something to say there. While the replacement of a member goes
+// first, the reason stays that of the replacement, and the note is added to its message. A reason of the token that has gone is
+// cleared. before is the status that this reconcile read: it tells whether the Event of the note was sent already.
+func (r *ArcadeDBClusterReconciler) reportToken(c *v1alpha1.ArcadeDBCluster, note *restartNote, before *v1alpha1.ArcadeDBClusterStatus) {
 	prog := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionProgressing)
 	switch {
 	case prog != nil && scaleReasons[prog.Reason]:
 	case note != nil:
-		if note.reason != reasonFullRestartWaits && (prog == nil || prog.Reason != note.reason) {
+		if note.reason != reasonFullRestartWaits && (prog == nil || prog.Reason != note.reason) && !toldNextToReplacement(before, note, prog) {
 			r.event(c, corev1.EventTypeWarning, note.reason, bounded(note.msg, maxEventMessage))
+		}
+		if prog != nil && prog.Reason == reasonReplacingMember && replacementGoesFirst(c) {
+			added := bounded(besideReplacement(note)+note.msg, maxConditionMessage/2)
+			setProgressing(c, metav1.ConditionTrue, reasonReplacingMember, bounded(prog.Message, maxConditionMessage-len(added))+added)
+			return
 		}
 		setProgressing(c, metav1.ConditionFalse, note.reason, bounded(note.msg, maxConditionMessage))
 	case prog != nil && tokenReasons[prog.Reason]:
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "no scaling in progress")
 	}
+}
+
+// besideReplacement goes before the text of a note that is added to the message about a replacement.
+func besideReplacement(note *restartNote) string { return ". " + note.reason + ": " }
+
+// toldNextToReplacement reports whether the stored Progressing has the note already, although now it is about a replacement, or was
+// until now: every reconcile writes that anew.
+func toldNextToReplacement(before *v1alpha1.ArcadeDBClusterStatus, note *restartNote, now *metav1.Condition) bool {
+	stored := meta.FindStatusCondition(before.Conditions, v1alpha1.ConditionProgressing)
+	switch {
+	case stored == nil:
+		return false
+	case stored.Reason == reasonReplacingMember:
+		return strings.Contains(stored.Message, besideReplacement(note))
+	}
+	return stored.Reason == note.reason && (before.NodeReplacement != nil || now != nil && now.Reason == reasonReplacingMember)
 }
 
 // firstToken gives a new cluster its token, for the write of the initial peers: later, a cluster with initial peers and
@@ -665,6 +687,6 @@ func (r *ArcadeDBClusterReconciler) firstToken(ctx context.Context, c *v1alpha1.
 func (r *ArcadeDBClusterReconciler) waitForToken(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus, reason, msg string) (
 	ctrl.Result, error,
 ) {
-	r.reportToken(c, &restartNote{reason: reason, msg: msg + "; the members start once the token is good"})
+	r.reportToken(c, &restartNote{reason: reason, msg: msg + "; the members start once the token is good"}, orig)
 	return r.waitForCertificate(ctx, c, orig)
 }

@@ -68,6 +68,11 @@ type LostMember struct {
 	// +optional
 	HoldEnded bool `json:"holdEnded,omitempty"`
 
+	// due is true while the replacement can start, or waits only for a backup or restore that runs. It then goes ahead of the
+	// runs that are queued behind that one.
+	// +optional
+	Due bool `json:"due,omitempty"`
+
 	// droppedAt is when the last attempt to replace the member was dropped, until the next one starts.
 	// +optional
 	DroppedAt metav1.Time `json:"droppedAt,omitzero"`
