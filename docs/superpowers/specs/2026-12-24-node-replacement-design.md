@@ -253,7 +253,7 @@ other members have the data and are a majority without the new one.
 finishes whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and
 follow their own checks. For these the new member does not count for the majority of the others while it lags, although it may be
 Ready, and it is not asked to lead: so an upgrade of three members waits for it. No other member is replaced. When the member is
-scaled away, before or after the timeout, the record goes with it. A full restart stops the new member like the others: the user asked for that, or the certificate expired.
+scaled away, the record goes with it. That is possible only after the timeout: before it, no scale goes on next to a recorded replacement. A full restart stops the new member like the others: the user asked for that, or the certificate expired.
 
 **An upgrade after the timeout** never deletes the pod of the new member while the record exists, also not after a resume,
 unless that pod cannot start. Otherwise `selectNext` would pick it as an outdated follower and start its resync again. The

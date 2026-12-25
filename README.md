@@ -292,7 +292,8 @@ Before the first claim is deleted, a replacement can be dropped, with the Event 
 - the grace period is not over any more: you made `gracePeriod` longer, or the node came back and went again, which starts a new one.
   The next attempt starts when that period ends.
 
-After that deletion the replacement is finished in any case, unless you scale the member away, which gives the same Event.
+After that deletion the replacement is finished in any case, unless you scale the member away, which gives the same Event. Such a
+scale-down acts only after [`NodeReplacementTimedOut`](#when-it-takes-too-long): until then every scale waits for the replacement.
 
 > **Never delete the claim of a lost member by hand.** While the member is still in the Raft group, a new claim starts an empty
 > server under its old identity, which has lost the record of what it voted for and acknowledged. Acknowledged writes can be lost.
@@ -309,7 +310,7 @@ new settings:
 |---|---|
 | `image`, `version`, `resources` and every other change of the pod template, rolling restarts, full restarts, the backup before an upgrade | From the moment the member is lost. |
 | An upgrade that has started | Stands still, and its step timeout with it. A pod that is restarting comes back first. A new member then starts on the new image. |
-| Scaling | From the end of the grace period. A scale-down that removes the lost member itself goes first. |
+| Scaling | From the end of the grace period. A scale-down that removes the lost member itself goes first, but only before its replacement has started. |
 | Backups and restores | From the end of the grace period. |
 
 A full restart after a certificate has expired does not wait, but changes only the settings of TLS and the token. The other
