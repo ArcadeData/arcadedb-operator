@@ -130,29 +130,31 @@ func (r *ArcadeDBClusterReconciler) judgeStep(ctx context.Context, c *v1alpha1.A
 	taken := r.now().Sub(n.StartedAt.Time)
 	switch {
 	case wait.gone != "":
-		r.dropUnlessPassed(ctx, c, n, reasonNodeLost, wait.gone+r.describeGroup(ctx, c, cl, n))
+		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, wait.gone)
 	case wait.msg == "" || n.TimedOut:
 	case passed:
 		// Also while something cannot be read: nothing is dropped or deleted for it, and the others need not wait.
 		restarts := restartRuns(c) && wait.clockStops
 		n.TimedOut = taken > limit && !restarts
 	case wait.clockStops:
-		// Not with a write on every look, so at least the other half is left when this ends.
-		if taken > limit/2 {
-			n.StartedAt = r.metaNow()
+		// Not with a write on every look, so between a quarter and a half of the time is left when this ends. Never more than that, so
+		// that one read that fails now and then does not start the time again.
+		if taken > limit*3/4 {
+			n.StartedAt = metav1.NewTime(r.now().Add(-limit / 2))
 		}
 	case taken > limit && n.Step == v1alpha1.ReplaceRemovePeer:
-		r.dropUnlessPassed(ctx, c, n, reasonPeerStillPresent, fmt.Sprintf("it did not leave the Raft group within %s: %s", limit, wait.msg))
+		r.dropUnlessPassed(ctx, c, cl, n, reasonPeerStillPresent, fmt.Sprintf("it did not leave the Raft group within %s: %s", limit, wait.msg))
 	case taken > limit:
-		r.dropUnlessPassed(ctx, c, n, reasonNodeLost, fmt.Sprintf("its volumes were not deleted within %s: %s", limit, wait.msg))
+		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, fmt.Sprintf("its volumes were not deleted within %s: %s", limit, wait.msg))
 	}
 }
 
 // dropUnlessPassed drops the replacement, unless the claim of the data is deleted or that cannot be read. It reads again, as a
 // deletion may be accepted although its answer was lost.
-func (r *ArcadeDBClusterReconciler) dropUnlessPassed(ctx context.Context, c *v1alpha1.ArcadeDBCluster, n *v1alpha1.NodeReplacementState, reason, msg string) {
+func (r *ArcadeDBClusterReconciler) dropUnlessPassed(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, n *v1alpha1.NodeReplacementState,
+	reason, msg string) {
 	if passed, err := r.pastDeletion(ctx, c, n); err == nil && !passed {
-		r.dropReplacement(c, reason, msg)
+		r.dropReplacement(c, reason, msg+r.describeGroup(ctx, c, cl, n))
 	}
 }
 
@@ -180,7 +182,8 @@ func (r *ArcadeDBClusterReconciler) eventDropped(c *v1alpha1.ArcadeDBCluster, po
 	r.event(c, corev1.EventTypeNormal, "NodeReplacementCancelled", bounded("Dropped the replacement of "+pod+": "+msg, maxEventMessage))
 }
 
-// describeGroup says that the member of a dropped replacement is out of the Raft group, "" when it is not.
+// describeGroup says that the member of a replacement that is dropped is out of the Raft group, "" when it is not. Without a client,
+// or a leader that answers, the step tells.
 func (r *ArcadeDBClusterReconciler) describeGroup(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, n *v1alpha1.NodeReplacementState) string {
 	out := ". The member is out of the Raft group, and joins it again when it starts"
 	peers, err := r.leaderPeers(ctx, c, cl)
@@ -275,7 +278,7 @@ func (r *ArcadeDBClusterReconciler) majorityWithout(ctx context.Context, c *v1al
 	if !available(c) {
 		return "waiting for the cluster to be Available"
 	}
-	ready, need, err := r.listedReady(ctx, c, cl, pod)
+	ready, need, err := r.listedReady(ctx, c, cl, pod, "")
 	switch {
 	case err != nil:
 		return peersUnreadable(c.Status.Leader, err)
@@ -398,8 +401,21 @@ func (r *ArcadeDBClusterReconciler) deletePodAsRead(ctx context.Context, c *v1al
 // it.
 func (r *ArcadeDBClusterReconciler) awaitMember(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient,
 	n *v1alpha1.NodeReplacementState, pods *upgradeView) (waits string) {
+	if waits := r.newMemberWaits(ctx, c, cl, n, pods); waits != "" {
+		return cmp.Or(r.restartStuck(ctx, c, sts, n), waits)
+	}
+	c.Status.NodeReplacement = nil
+	actionsTotal.WithLabelValues("replace_member").Inc()
+	r.event(c, corev1.EventTypeNormal, "MemberReplaced", fmt.Sprintf("%s has a new volume and has caught up with the leader", n.Pod))
+	return ""
+}
+
+// newMemberWaits returns what the new member lacks to be as good as any other one, "" when it has caught up with the leader that
+// lists it.
+func (r *ArcadeDBClusterReconciler) newMemberWaits(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, n *v1alpha1.NodeReplacementState,
+	pods *upgradeView) string {
 	if !pods.caughtUp(c, n.Pod) {
-		return cmp.Or(r.restartStuck(ctx, c, sts, n), "waiting for it to be Ready, caught up and following the leader")
+		return "waiting for it to be Ready, caught up and following the leader"
 	}
 	peers, err := r.leaderPeers(ctx, c, cl)
 	switch {
@@ -408,10 +424,24 @@ func (r *ArcadeDBClusterReconciler) awaitMember(ctx context.Context, c *v1alpha1
 	case !peerListed(peers, n.Pod, reportedPeerID(c, n.Pod)):
 		return fmt.Sprintf("waiting for leader %s to list it", c.Status.Leader)
 	}
-	c.Status.NodeReplacement = nil
-	actionsTotal.WithLabelValues("replace_member").Inc()
-	r.event(c, corev1.EventTypeNormal, "MemberReplaced", fmt.Sprintf("%s has a new volume and has caught up with the leader", n.Pod))
 	return ""
+}
+
+// memberBehind returns the member that is being replaced while it has not caught up, "" without one. It may be Ready, but does not
+// have the data yet, so it does not count where another member is restarted or removed, and must not lead.
+func (r *ArcadeDBClusterReconciler) memberBehind(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, pods *upgradeView) string {
+	if n := c.Status.NodeReplacement; n != nil && r.newMemberWaits(ctx, c, cl, n, pods) != "" {
+		return n.Pod
+	}
+	return ""
+}
+
+// describeBehind says why a Ready member does not count, for the message of what waits for more of them.
+func describeBehind(c *v1alpha1.ArcadeDBCluster, behind string) string {
+	if m := memberOf(c, behind); m == nil || !m.Ready {
+		return ""
+	}
+	return fmt.Sprintf("; %s is Ready but does not count, as it has a new volume and has not caught up", behind)
 }
 
 // restartStuck deletes a new pod that cannot start and does not have the update revision, so that a fixed template reaches it:

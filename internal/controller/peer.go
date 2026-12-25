@@ -86,14 +86,15 @@ func (r *ArcadeDBClusterReconciler) removeFromGroup(ctx context.Context, c *v1al
 	return removal, nil
 }
 
-// listedReady counts the Ready members other than pod that the leader lists, and the majority of all members.
-func (r *ArcadeDBClusterReconciler) listedReady(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, pod string) (ready, need int, err error) {
+// listedReady counts the Ready members other than pod and behind that the leader lists, and the majority of all members. behind is
+// that of memberBehind.
+func (r *ArcadeDBClusterReconciler) listedReady(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, pod, behind string) (ready, need int, err error) {
 	peers, err := r.leaderPeers(ctx, c, cl)
 	if err != nil {
 		return 0, 0, err
 	}
 	for _, m := range c.Status.Members {
-		if m.Pod != pod && m.Ready && peerListed(peers, m.Pod, m.PeerID) {
+		if m.Pod != pod && m.Pod != behind && m.Ready && peerListed(peers, m.Pod, m.PeerID) {
 			ready++
 		}
 	}

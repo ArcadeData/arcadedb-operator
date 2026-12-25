@@ -192,15 +192,23 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 	if ord < 0 {
 		return false, fmt.Errorf("status.scaleDown.removing %q is not a pod of %s", sd.Removing, c.Name)
 	}
+	behind := ""
+	if n := c.Status.NodeReplacement; n != nil && n.Pod != sd.Removing {
+		pods, err := r.upgradeView(ctx, c, sts, sts.Status.UpdateRevision)
+		if err != nil {
+			return false, err
+		}
+		behind = r.memberBehind(ctx, c, cl, pods)
+	}
 	switch sd.Step {
 	case "", stepTransferLeader:
-		ok, err := r.transferLeader(ctx, c, cl, ord)
+		ok, err := r.transferLeader(ctx, c, cl, ord, behind)
 		if err != nil || !ok {
 			return false, err
 		}
 		fallthrough
 	case stepRemovePeer:
-		ok, err := r.removePeer(ctx, c, cl, ord)
+		ok, err := r.removePeer(ctx, c, cl, ord, behind)
 		if err != nil || !ok {
 			return false, err
 		}
@@ -229,8 +237,8 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 
 // transferLeader moves the leadership off the member being removed, asking
 // again on each reconcile while it still leads. ok is true once a remaining
-// member leads.
-func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, ord int32) (ok bool, err error) {
+// member leads. behind, see memberBehind, is never asked to.
+func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, ord int32, behind string) (ok bool, err error) {
 	sd := c.Status.ScaleDown
 	leader := c.Status.Leader
 	if leader != "" && ordinalOf(leader) < ord {
@@ -242,12 +250,12 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 		return false, nil
 	}
 	// Prefer a member that stays after the whole scale-down, else one that stays after this pod.
-	target := lowestReadyBelow(c, min(sd.TargetReplicas, ord))
+	target := lowestReadyBelow(c, min(sd.TargetReplicas, ord), behind)
 	if target == nil {
-		target = lowestReadyBelow(c, ord)
+		target = lowestReadyBelow(c, ord, behind)
 	}
 	if target == nil || target.PeerID == "" {
-		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("no Ready member to take the leadership from %s", sd.Removing))
+		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("no Ready member to take the leadership from %s", sd.Removing)+describeBehind(c, behind))
 		return false, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, actionTimeout)
@@ -267,8 +275,9 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 }
 
 // removePeer removes the member from the Raft group through the leader, only
-// while the cluster is Available. ok is true once the peer is out of the group.
-func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, ord int32) (ok bool, err error) {
+// while the cluster is Available. behind, see memberBehind, does not count for the majority. ok is true once the peer is out of
+// the group.
+func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, ord int32, behind string) (ok bool, err error) {
 	sd := c.Status.ScaleDown
 	sd.Step = stepRemovePeer
 	leader := c.Status.Leader
@@ -276,8 +285,8 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum, fmt.Sprintf("waiting for the cluster to be Available before removing %s", sd.Removing))
 		return false, nil
 	}
-	remaining, others := readyOthers(c, sd.Removing)
-	listed, _, unreadErr := r.listedReady(ctx, c, cl, sd.Removing)
+	remaining, others := readyOthers(c, sd.Removing, behind)
+	listed, _, unreadErr := r.listedReady(ctx, c, cl, sd.Removing, behind)
 	if unreadErr == nil {
 		remaining = listed
 	}
@@ -285,7 +294,7 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 		// Removing the pod must leave a majority of the new configuration alive, or it cannot commit. That is less than the
 		// majority of all members, which would never let a cluster go from two members to one.
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForQuorum,
-			fmt.Sprintf("waiting for %d Ready members besides %s before removing it, %d are", need, sd.Removing, remaining))
+			fmt.Sprintf("waiting for %d Ready members besides %s before removing it, %d are", need, sd.Removing, remaining)+describeBehind(c, behind))
 		return false, nil
 	}
 	if ordinalOf(leader) >= ord {
@@ -334,14 +343,14 @@ func (r *ArcadeDBClusterReconciler) removePeer(ctx context.Context, c *v1alpha1.
 	return false, nil
 }
 
-// readyOthers counts the members other than pod, and how many of them are Ready.
-func readyOthers(c *v1alpha1.ArcadeDBCluster, pod string) (ready, others int) {
+// readyOthers counts the members other than pod, and how many of them are Ready, without behind, see memberBehind.
+func readyOthers(c *v1alpha1.ArcadeDBCluster, pod, behind string) (ready, others int) {
 	for _, m := range c.Status.Members {
 		if m.Pod == pod {
 			continue
 		}
 		others++
-		if m.Ready {
+		if m.Ready && m.Pod != behind {
 			ready++
 		}
 	}
@@ -409,13 +418,13 @@ func (r *ArcadeDBClusterReconciler) setReplicas(ctx context.Context, c *v1alpha1
 	return nil
 }
 
-// lowestReadyBelow returns the Ready member with the lowest ordinal below ord.
-func lowestReadyBelow(c *v1alpha1.ArcadeDBCluster, ord int32) *v1alpha1.MemberStatus {
+// lowestReadyBelow returns the Ready member with the lowest ordinal below ord, but not behind.
+func lowestReadyBelow(c *v1alpha1.ArcadeDBCluster, ord int32, behind string) *v1alpha1.MemberStatus {
 	var best *v1alpha1.MemberStatus
 	for i := range c.Status.Members {
 		m := &c.Status.Members[i]
 		o := ordinalOf(m.Pod)
-		if m.Ready && o >= 0 && o < ord && (best == nil || o < ordinalOf(best.Pod)) {
+		if m.Ready && m.Pod != behind && o >= 0 && o < ord && (best == nil || o < ordinalOf(best.Pod)) {
 			best = m
 		}
 	}

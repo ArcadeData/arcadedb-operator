@@ -1333,7 +1333,7 @@ var _ = Describe("Node replacement", func() {
 				Expect(e.done).To(ContainElements(removed, volumes, archives))
 			}
 		})
-		for _, step := range []string{"RemovePeer", atVolumes} {
+		for _, step := range []string{stepRemovePeer, atVolumes} {
 			for _, what := range slices.Sorted(maps.Keys(obstacles)) {
 				blocked = append(blocked, Entry("at "+step+", while "+what, step, what))
 			}
@@ -1762,6 +1762,11 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.lost()[0].Since.Time).To(BeTemporally("==", since))
 			Expect(e.lost()[0].DroppedAt.Time).To(BeTemporally("==", since))
 			e.expectDegraded(reason, why, at(since.Add(10*time.Minute)))
+			if step == atVolumes {
+				e.expectDegraded(reason, "is out of the Raft group")
+			} else {
+				Expect(e.condition("Degraded").Message).NotTo(ContainSubstring("is out of the Raft group"))
+			}
 			Expect(e.events()).To(ContainSubstring("NodeReplacementCancelled"))
 			Expect(e.claim(0).UID).To(Equal(uid))
 			Expect(mayRun()).To(BeEmpty())
@@ -1950,6 +1955,117 @@ var _ = Describe("Node replacement", func() {
 			Entry("the last, which an upgrade restarts first", 2),
 		)
 
+		// lags lets the new member 0 be Ready and far behind until the replacement has timed out.
+		lags := func(replicas int32) {
+			GinkgoHelper()
+			e.running(replicas, replacing, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.MaxLag = 5 })
+			e.begin()
+			e.until("WaitForMember", e.reconcile)
+			e.kube()
+			e.fake.Lock()
+			e.fake.Members[e.pod(0)].LeaderCommitIndex = 999999
+			e.fake.Unlock()
+			e.pass(12)
+			Expect(e.get().Status.NodeReplacement.TimedOut).To(BeTrue())
+			Expect(memberOf(e.get(), e.pod(0)).Ready).To(BeTrue())
+			e.expectAvailable()
+			e.writes = nil
+		}
+		catchUp := func() {
+			e.fake.Lock()
+			defer e.fake.Unlock()
+			m := e.fake.Members[e.pod(0)]
+			m.AppliedIndex = m.LeaderCommitIndex
+		}
+		notCounted := func() OmegaMatcher {
+			return And(ContainSubstring("waiting for"), ContainSubstring(e.pod(0)+" is Ready but does not count"))
+		}
+
+		It("lets no upgrade restart another member of three while the new one lags", func() {
+			lags(3)
+			e.edit(image)
+			e.pass(4)
+			Expect(e.get().Status.Upgrade).NotTo(BeNil())
+			Expect(e.deletes()).To(BeEmpty())
+			Expect(e.condition("Upgrading").Message).To(notCounted())
+			catchUp()
+			e.settle()
+			Expect(e.get().Status.NodeReplacement).To(BeNil())
+			Expect(e.deletes()).To(ConsistOf("X-0", "X-1", "X-2"))
+			Expect(e.get().Status.LastCompletedImage).To(Equal(otherImage))
+		})
+
+		It("lets an upgrade restart the others of five while the new one lags", func() {
+			lags(5)
+			e.edit(image)
+			e.pass(8)
+			Expect(e.deletes()).To(ContainElements("X-4", "X-3"))
+			Expect(e.deletes()).NotTo(ContainElement("X-0"))
+			Expect(e.step()).To(Equal("WaitForMember"))
+		})
+
+		It("scales no other member of three away while the new one lags", func() {
+			lags(3)
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+			taken := slices.Clone(e.done)
+			e.pass(4)
+			Expect(e.get().Status.ScaleDown.Removing).To(Equal(e.pod(2)))
+			Expect(e.done).To(Equal(taken))
+			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(3))))
+			Expect(e.condition("Progressing").Message).To(notCounted())
+			catchUp()
+			e.settle()
+			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+			Expect(e.get().Status.ScaleDown).To(BeNil())
+		})
+
+		It("does not hand the leadership to a new member that lags", func() {
+			lags(3)
+			e.lead(e.pod(2))
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+			e.pass(3)
+			transfers := slices.DeleteFunc(e.fake.CallsSnapshot(), func(call string) bool { return !strings.HasPrefix(call, "transfer:") })
+			Expect(transfers).To(Equal([]string{"transfer:" + e.pod(2) + "->" + e.pod(1)}))
+		})
+
+		It("still scales the new member itself away while it lags", func() {
+			e.running(3, replacing, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.MaxLag = 5 })
+			e.beginWith(2)
+			e.until("WaitForMember", e.reconcile)
+			e.kube()
+			e.fake.Lock()
+			e.fake.Members[e.pod(2)].LeaderCommitIndex = 999999
+			e.fake.Unlock()
+			e.pass(12)
+			Expect(e.get().Status.NodeReplacement.TimedOut).To(BeTrue())
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+			e.pass(5)
+			Expect(e.sts().Spec.Replicas).To(HaveValue(Equal(int32(2))))
+		})
+
+		It("leaves no more than half of the time after a read that fails", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.keepsPeers = true
+			start := e.get().Status.NodeReplacement.StartedAt.Time
+			look := func(after time.Duration) time.Time {
+				GinkgoHelper()
+				e.unreadable, e.now = nodeKind, start.Add(after)
+				e.reconcile()
+				e.unreadable = ""
+				return e.get().Status.NodeReplacement.StartedAt.Time
+			}
+			Expect(look(7 * time.Minute)).To(BeTemporally("==", start))
+			Expect(look(8 * time.Minute)).To(BeTemporally("==", start.Add(3*time.Minute)))
+			e.now = start.Add(13 * time.Minute)
+			e.reconcile()
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.now = e.now.Add(time.Minute)
+			e.reconcile()
+			Expect(e.step()).To(BeEmpty())
+			e.expectDegraded("PeerStillPresent")
+		})
+
 		It("lets a backup run after the timeout, and ends during it", func() {
 			e.running(3, replacing)
 			e.begin()
@@ -2116,6 +2232,11 @@ var _ = Describe("Node replacement", func() {
 				Expect(e.step()).To(BeEmpty())
 				Expect(restart().SettingsOnly).To(BeTrue(), "the hold of before the drop")
 				Expect(e.lost()[0].DroppedAt.Time).To(BeTemporally("==", e.now))
+				group := "is out of the Raft group"
+				if step == "RemovePeer" {
+					group = "may have been asked for"
+				}
+				Expect(e.lost()[0].DroppedMessage).To(ContainSubstring(group))
 				Expect(e.lost()[0].Since.Time).To(BeTemporally("==", e.now))
 				e.unreadable = ""
 

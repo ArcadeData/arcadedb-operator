@@ -325,10 +325,7 @@ func (r *ArcadeDBClusterReconciler) dropForRestart(ctx context.Context, c *v1alp
 	if passed, err := r.pastDeletion(ctx, c, n); err != nil || passed {
 		return "", ""
 	}
-	why = aheadOfReplacement
-	if n.Step == v1alpha1.ReplaceDeleteVolumes {
-		why += ". The member is out of the Raft group, and joins it again when it starts"
-	}
+	why = aheadOfReplacement + r.describeGroup(ctx, c, nil, n)
 	return r.forgetReplacement(c, reasonNodeLost, why), why
 }
 

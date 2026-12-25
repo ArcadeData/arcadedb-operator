@@ -104,6 +104,8 @@ type upgradeView struct {
 	// pods holds the existing pods by name, ordinals 0..replicas-1 only.
 	pods   map[string]*corev1.Pod
 	maxLag int64
+	// behind is the member that does not count for a majority, see memberBehind.
+	behind string
 }
 
 func (v *upgradeView) revision(p *corev1.Pod) string {
@@ -145,6 +147,8 @@ func (r *ArcadeDBClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1a
 	if err != nil {
 		return false, false, err
 	}
+
+	v.behind = r.memberBehind(ctx, c, cl, v)
 
 	if u == nil {
 		recordRoll(c, target)
@@ -407,7 +411,7 @@ func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement, fmt.Sprintf("waiting for %s: %s is not over", waitsForNodeReplacement, p.Name))
 		return false, nil
 	}
-	if why := restartBlocked(c, p.Name, disruptiveTwoMembers(c, v)); why != "" {
+	if why := restartBlocked(c, p.Name, v.behind, disruptiveTwoMembers(c, v)); why != "" {
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForQuorum, why)
 		return false, nil
 	}
@@ -451,9 +455,9 @@ func (r *ArcadeDBClusterReconciler) deleteForUpgrade(ctx context.Context, c *v1a
 
 // restartBlocked returns why pod may not be restarted now, or "" when it may:
 // the cluster must be Available with a leader, pod must not lead, and the Ready
-// members other than pod must be a majority of all the members. skipMajority
+// members other than pod must be a majority of all the members, without behind, which does not count. skipMajority
 // drops only the last check (a two-member cluster with the disruptive annotation or a renewal).
-func restartBlocked(c *v1alpha1.ArcadeDBCluster, pod string, skipMajority bool) string {
+func restartBlocked(c *v1alpha1.ArcadeDBCluster, pod, behind string, skipMajority bool) string {
 	leader := c.Status.Leader
 	switch {
 	case !available(c) || leader == "":
@@ -463,14 +467,14 @@ func restartBlocked(c *v1alpha1.ArcadeDBCluster, pod string, skipMajority bool) 
 	case skipMajority:
 		return ""
 	}
-	ready, others := readyOthers(c, pod)
+	ready, others := readyOthers(c, pod, behind)
 	voters := others
 	if slices.ContainsFunc(c.Status.Members, func(m v1alpha1.MemberStatus) bool { return m.Pod == pod }) {
 		voters++
 	}
 	// pod stays a voter while it restarts, so the others must be a majority of every voter.
 	if need := voters/2 + 1; ready < need {
-		return fmt.Sprintf("waiting for %d Ready members besides %s before restarting it, %d are", need, pod, ready)
+		return fmt.Sprintf("waiting for %d Ready members besides %s before restarting it, %d are", need, pod, ready) + describeBehind(c, behind)
 	}
 	return ""
 }
