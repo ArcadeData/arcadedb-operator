@@ -293,6 +293,8 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 		// Recorded, as the template that this restart writes ends the hold: the other members do not run it yet.
 		SettingsOnly: replacement.HoldsTemplate(&c.Status),
 	}
+	// Only then: without the replacement nothing holds the template.
+	dropped, why := r.dropForRestart(ctx, c)
 	c.Status.SecurityRoll, c.Status.Upgrade = nil, nil
 	setUpgrading(c, metav1.ConditionTrue, reasonFullRestart, "a full restart for "+changeName(step.Kind)+" has started")
 	if c.Spec.TLS != nil || c.Status.TLS != nil {
@@ -303,10 +305,31 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 	}
 	r.event(c, corev1.EventTypeNormal, "FullRestartStarted", "Started a full restart for "+changeName(step.Kind)+
 		": every member stops, and the databases are unavailable until they are back")
+	if dropped != "" {
+		r.eventDropped(c, dropped, why)
+	}
 	if to != nil && to == s.source {
 		r.warnAboutServiceName(c, to)
 	}
 	return nil
+}
+
+// dropForRestart takes the replacement of a member out of the status when nothing was deleted for it yet: nobody has a majority
+// during the restart, and it starts again afterwards. When that cannot be read the record stays, and replaceMember drops it once it
+// can. It returns the pod, "" when nothing was dropped, and why; the caller stores the status.
+func (r *ArcadeDBClusterReconciler) dropForRestart(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (pod, why string) {
+	n := c.Status.NodeReplacement
+	if n == nil {
+		return "", ""
+	}
+	if passed, err := r.pastDeletion(ctx, c, n); err != nil || passed {
+		return "", ""
+	}
+	why = aheadOfReplacement
+	if n.Step == v1alpha1.ReplaceDeleteVolumes {
+		why += ". The member is out of the Raft group, and joins it again when it starts"
+	}
+	return r.forgetReplacement(c, reasonNodeLost, why), why
 }
 
 // reconcileFullRestart takes the members through a full restart, in place of the scale and the upgrade. The revision is

@@ -79,7 +79,7 @@ func (r *RunReconciler) pendingRuns(ctx context.Context, c *v1alpha1.ArcadeDBClu
 // removed, upgraded or restarted all at once, or such a change waits for the run before this one and goes first, so that a queue of runs cannot
 // hold it up. A paused upgrade restarts nothing, so it does not block, and neither does an upgrade or a scale-down while the
 // StatefulSet waits for its token: see waitForLostToken. The backup before an upgrade goes ahead of both the
-// upgrade and every other run. Every run waits for a member that is being replaced, or is due to be. That backup waits for a lost
+// upgrade and every other run. Every run waits for a member that is being replaced, unless that has timed out, or is due to be. That backup waits for a lost
 // member as the upgrade does, also during the grace period. Both do so unless the StatefulSet waits for its token: nothing
 // can replace the member then. This is the only place that decides it.
 func runBlocked(c *v1alpha1.ArcadeDBCluster, ref v1alpha1.RunRef) (reason, msg string) {

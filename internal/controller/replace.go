@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -43,14 +44,17 @@ const (
 	// reasonReplacingMember on Progressing also stands for a replacement that is due and waits for a run: it holds back the
 	// runs queued behind that one.
 	reasonReplacingMember = "ReplacingMember"
+	// reasonNodeReplacementTimedOut: a replacement that is past the point of no return holds nothing back any more.
+	reasonNodeReplacementTimedOut = "NodeReplacementTimedOut"
 
 	waitsForNodeReplacement = "the replacement of a member whose node is gone"
 )
 
 // replaceView is what one reconcile found out about lost members, for the steps and the conditions.
 type replaceView struct {
-	passed, known bool   // the point of no return; known is false when something could not be read
+	passed, known bool   // passed the point of no return, for certain; known is false when something could not be read
 	unknown       string // for NodeLossUnknown
+	waits         string // what the step of the replacement waits for
 	// wait is what the replacement of the next lost member waits for, zero when it is due.
 	wait replacement.Wait
 	// sts, pods and unsure are what the wait was decided on: unsure are the members that could not be judged. sts is nil when
@@ -143,27 +147,40 @@ func (r *ArcadeDBClusterReconciler) startReplacement(c *v1alpha1.ArcadeDBCluster
 	if p := v.pods.pods[next.Pod]; p != nil {
 		n.PodUID = p.UID
 	}
-	c.Status.NodeReplacement, next.DroppedAt = n, metav1.Time{}
+	c.Status.NodeReplacement = n
+	next.DroppedAt, next.DroppedReason, next.DroppedMessage = metav1.Time{}, "", ""
 	return true
 }
 
-// findPassed finds out whether the replacement is past the point of no return: the claim of the data, which is deleted first, is
-// gone or on its way. That it was somebody else who deleted it makes no difference. The other claim does not tell, as the
-// member may still run on its data.
+// findPassed notes whether the replacement is past the point of no return.
 func (r *ArcadeDBClusterReconciler) findPassed(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *replaceView) {
 	n := c.Status.NodeReplacement
-	switch {
-	case n == nil || n.Step == v1alpha1.ReplaceRemovePeer:
-	case n.Step != v1alpha1.ReplaceDeleteVolumes:
-		v.passed = true
-	case len(n.Claims) > 0:
-		claim, err := r.recordedClaim(ctx, c, n.Claims[0])
-		if err != nil {
-			v.known, v.unknown = false, fmt.Sprintf("it is not known whether the volume of %s is deleted: %v", n.Pod, err)
-			return
-		}
-		v.passed = claim == nil || !claim.DeletionTimestamp.IsZero()
+	if n == nil {
+		return
 	}
+	var err error
+	if v.passed, err = r.pastDeletion(ctx, c, n); err != nil {
+		v.known, v.unknown = false, fmt.Sprintf("it is not known whether the volume of %s is deleted: %v", n.Pod, err)
+	}
+}
+
+// pastDeletion reports whether the replacement is past the point of no return: the claim of the data, which is deleted first, is
+// gone or on its way. That it was somebody else who deleted it makes no difference. The other claim does not tell, as the
+// member may still run on its data.
+func (r *ArcadeDBClusterReconciler) pastDeletion(ctx context.Context, c *v1alpha1.ArcadeDBCluster, n *v1alpha1.NodeReplacementState) (bool, error) {
+	switch {
+	case n.Step == v1alpha1.ReplaceRemovePeer:
+		return false, nil
+	case n.Step != v1alpha1.ReplaceDeleteVolumes:
+		return true, nil
+	case len(n.Claims) == 0:
+		return false, nil
+	}
+	claim, err := r.recordedClaim(ctx, c, n.Claims[0])
+	if err != nil {
+		return false, err
+	}
+	return claim == nil || !claim.DeletionTimestamp.IsZero(), nil
 }
 
 // recordedClaim reads the claim, nil when it is gone or another one has its name.
@@ -359,56 +376,92 @@ func (r *ArcadeDBClusterReconciler) judgeWait(c *v1alpha1.ArcadeDBCluster, v *re
 	}
 }
 
-// reportLoss marks the cluster Degraded for the lost members, or because it is not known whether there are any. Another reason to be
-// Degraded stays, with this one in its message: it may be for somebody to act on.
+// reportLoss marks the cluster Degraded for a replacement that takes too long, for the lost members, or because it is not known
+// whether there are any. Another reason to be Degraded stays, with this one in its message: it may be for somebody to act on.
 func (r *ArcadeDBClusterReconciler) reportLoss(c *v1alpha1.ArcadeDBCluster, v replaceView) {
-	next := replacement.Next(&c.Status)
-	reason, msg := reasonNodeLossUnknown, v.unknown
-	if next != nil {
-		var parts []string
-		for i := range c.Status.LostMembers {
-			parts = append(parts, describeLoss(&c.Status.LostMembers[i]))
-		}
-		grace := replacement.GraceEnds(c, next)
-		n := c.Status.NodeReplacement
-		switch {
-		case n != nil && n.Pod == next.Pod && !n.TimedOut:
-			parts = append(parts, next.Pod+" is being replaced, see "+v1alpha1.ConditionProgressing)
-		case v.wait.Reason == "":
-			parts = append(parts, "The replacement of "+next.Pod+" is due")
-		case v.wait.Reason == replacement.WaitGracePeriod:
-			parts = append(parts, next.Pod+" is replaced after the grace period, at "+describeTime(grace))
-		case v.wait.Reason == replacement.WaitTooFewMembers:
-			parts = append(parts, next.Pod+" is not replaced: "+v.wait.Message)
-		case r.now().Before(grace):
-			parts = append(parts, fmt.Sprintf("%s is not replaced before %s, the end of the grace period, and not while this lasts: %s",
-				next.Pod, describeTime(grace), v.wait.Message))
-		default:
-			parts = append(parts, next.Pod+" is not replaced yet: "+v.wait.Message)
-		}
-		if v.wait.Reason != reasonNodeLossUnknown {
-			reason = reasonNodeLost
-			if v.unknown != "" {
-				parts = append(parts, v.unknown)
-			}
-		}
-		switch {
-		case next.HoldEnded:
-			parts = append(parts, "Changes that wait for the replacement go on, as it could not start for longer than "+stepTimeout(c).String())
-		case replacement.HoldsTemplate(&c.Status) && !next.BlockedSince.IsZero():
-			parts = append(parts, "The pod template stays as it is, and changes of it wait. They go on once this has lasted for "+stepTimeout(c).String())
-		case replacement.HoldsTemplate(&c.Status):
-			parts = append(parts, "Until then the pod template stays as it is, and changes of it wait")
-		}
-		msg = strings.Join(parts, ". ")
+	var reason string
+	var parts []string
+	if n := c.Status.NodeReplacement; n != nil && n.TimedOut {
+		reason = reasonNodeReplacementTimedOut
+		parts = append(parts, fmt.Sprintf("the replacement of %s, whose node %s is gone, takes longer than %s. It goes on, no other member is replaced "+
+			"before it is over, and other changes do not wait for it any more. It is at step %s", n.Pod, n.Node, stepTimeout(c), describeWait(n.Step, v.waits)))
 	}
-	if msg == "" {
+	if replacement.Next(&c.Status) != nil {
+		lossReason, lossParts := r.describeLost(c, v)
+		reason, parts = cmp.Or(reason, lossReason), append(parts, lossParts...)
+	} else if v.unknown != "" {
+		reason = cmp.Or(reason, reasonNodeLossUnknown)
+		if v.unknown != v.waits || len(parts) == 0 {
+			parts = append(parts, v.unknown)
+		}
+	}
+	if len(parts) == 0 {
 		return
 	}
+	msg := strings.Join(parts, ". ")
 	if cur := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded); cur != nil && cur.Status == metav1.ConditionTrue {
 		reason, msg = cur.Reason, cur.Message+"; "+msg
 	}
 	setDegraded(c, reason, bounded(msg, maxConditionMessage))
+}
+
+// describeLost says which members are lost, when the next one is replaced or why it is not, and what that holds back.
+func (r *ArcadeDBClusterReconciler) describeLost(c *v1alpha1.ArcadeDBCluster, v replaceView) (reason string, parts []string) {
+	next := replacement.Next(&c.Status)
+	dropped := false
+	for i := range c.Status.LostMembers {
+		m := &c.Status.LostMembers[i]
+		parts = append(parts, describeLoss(m))
+		if !m.DroppedAt.IsZero() {
+			dropped = true
+			reason = cmp.Or(reason, m.DroppedReason)
+			parts = append(parts, fmt.Sprintf("Its replacement was dropped at %s: %s", describeTime(m.DroppedAt.Time), m.DroppedMessage))
+		}
+	}
+	grace := replacement.GraceEnds(c, next)
+	n := c.Status.NodeReplacement
+	switch {
+	case n != nil && n.Pod == next.Pod && !n.TimedOut:
+		// Not only on Progressing, which may be about something else.
+		parts = append(parts, fmt.Sprintf("%s is being replaced, at step %s", next.Pod, describeWait(n.Step, v.waits)))
+	case v.wait.Reason == "":
+		parts = append(parts, "The replacement of "+next.Pod+" is due")
+	case v.wait.Reason == replacement.WaitGracePeriod:
+		parts = append(parts, next.Pod+" is replaced after the grace period, at "+describeTime(grace))
+	case v.wait.Reason == replacement.WaitTooFewMembers:
+		parts = append(parts, next.Pod+" is not replaced: "+v.wait.Message)
+	case r.now().Before(grace):
+		parts = append(parts, fmt.Sprintf("%s is not replaced before %s, the end of the grace period, and not while this lasts: %s",
+			next.Pod, describeTime(grace), v.wait.Message))
+	default:
+		parts = append(parts, next.Pod+" is not replaced yet: "+v.wait.Message)
+	}
+	if v.wait.Reason == reasonNodeLossUnknown {
+		reason = reasonNodeLossUnknown
+	} else {
+		reason = cmp.Or(reason, reasonNodeLost)
+		if v.unknown != "" {
+			parts = append(parts, v.unknown)
+		}
+	}
+	switch {
+	case n == nil && dropped:
+		parts = append(parts, "Changes that waited for the replacement go first")
+	case next.HoldEnded:
+		parts = append(parts, "Changes that wait for the replacement go on, as it could not start for longer than "+stepTimeout(c).String())
+	case replacement.HoldsTemplate(&c.Status) && !next.BlockedSince.IsZero():
+		parts = append(parts, "The pod template stays as it is, and changes of it wait. They go on once this has lasted for "+stepTimeout(c).String())
+	case replacement.HoldsTemplate(&c.Status):
+		parts = append(parts, "Until then the pod template stays as it is, and changes of it wait")
+	}
+	return reason, parts
+}
+
+func describeWait(step, waits string) string {
+	if waits == "" {
+		return step
+	}
+	return step + "; " + waits
 }
 
 // announceReplacement keeps Progressing at ReplacingMember while the replacement of a lost member is due and has not started: it
@@ -443,10 +496,17 @@ func describeLoss(m *v1alpha1.LostMember) string {
 
 func describeTime(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
-// restartHeld reports whether a roll or a full restart waits for a lost member, or for one that is being replaced.
+// restartHeld reports whether a roll or a full restart waits for a lost member, or for one that is being replaced. After a failed
+// full restart that the other members do not run, the new member cannot join them, and only another restart gets on.
 func restartHeld(c *v1alpha1.ArcadeDBCluster) bool {
-	n := c.Status.NodeReplacement
-	return replacement.HoldsTemplate(&c.Status) || n != nil && !n.TimedOut
+	if replacement.HoldsTemplate(&c.Status) {
+		return true
+	}
+	n, f := c.Status.NodeReplacement, c.Status.FullRestart
+	if n == nil || n.TimedOut {
+		return false
+	}
+	return f == nil || !f.Failed || n.OthersUpdated == nil || *n.OthersUpdated
 }
 
 // rollUnwritten reports whether a change of TLS is recorded that the pod template does not have yet: the operator stopped, or lost a

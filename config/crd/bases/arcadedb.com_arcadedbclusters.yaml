@@ -687,6 +687,13 @@ spec:
                         member was dropped, until the next one starts.
                       format: date-time
                       type: string
+                    droppedMessage:
+                      description: droppedMessage says why the last attempt was dropped.
+                      type: string
+                    droppedReason:
+                      description: 'droppedReason is the reason of the Degraded condition
+                        until the next attempt starts: PeerStillPresent, or NodeLost.'
+                      type: string
                     holdEnded:
                       description: |-
                         holdEnded is true once the replacement could not start for longer than upgradePolicy.stepTimeout, so changes that

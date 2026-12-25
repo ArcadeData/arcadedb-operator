@@ -224,7 +224,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	var scaleDone, upgradeDone, resumed bool
 	// The stored status may still let a run start next to a recorded change: the one that ends that goes first.
 	if !waitsForLostToken(orig) {
-		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token, loss); err != nil {
+		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token, &loss); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -262,20 +262,23 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 }
 
 // restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise. The replacement of a
-// member goes ahead of all of them, but stands still while a full restart is under way: nobody has a majority then.
+// member goes ahead of all of them. It also goes on next to a full restart, which would wait for ever for a pod that has lost its
+// volume. After its timeout it holds back none of them.
 func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet,
-	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote, loss replaceView) (scaleDone, upgradeDone, resumed bool, err error) {
+	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote, loss *replaceView) (scaleDone, upgradeDone, resumed bool, err error) {
 	var busy bool
-	switch {
-	case c.Status.NodeReplacement == nil:
-		r.announceReplacement(c, loss)
-	case !restartRuns(c):
-		if busy, err = r.replaceMember(ctx, c, sts, cl, loss); err != nil {
-			return false, false, false, err
-		}
+	if c.Status.NodeReplacement == nil {
+		r.announceReplacement(c, *loss)
+	} else if busy, err = r.replaceMember(ctx, c, sts, cl, loss); err != nil {
+		return false, false, false, err
 	}
 	if c.Status.FullRestart != nil {
+		ran := restartRuns(c)
 		done, err := r.reconcileFullRestart(ctx, c, sts, token)
+		if n := c.Status.NodeReplacement; n != nil && n.Step == v1alpha1.ReplaceWaitForMember && ran && !restartRuns(c) {
+			// The wait for the new member starts now.
+			n.StartedAt = r.metaNow()
+		}
 		return done, true, false, err
 	}
 	if busy {

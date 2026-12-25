@@ -402,6 +402,11 @@ func (r *ArcadeDBClusterReconciler) upgradeLeader(ctx context.Context, c *v1alph
 // restartPod deletes p so the StatefulSet recreates it on the update
 // revision, after re-checking that this is safe on this reconcile's observation.
 func (r *ArcadeDBClusterReconciler) restartPod(ctx context.Context, c *v1alpha1.ArcadeDBCluster, v *upgradeView, u *v1alpha1.UpgradeState, p *corev1.Pod) (bool, error) {
+	if n := c.Status.NodeReplacement; n != nil && n.Pod == p.Name {
+		// Another pod would start the resync again. One that cannot start is deleted by the replacement.
+		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement, fmt.Sprintf("waiting for %s: %s is not over", waitsForNodeReplacement, p.Name))
+		return false, nil
+	}
 	if why := restartBlocked(c, p.Name, disruptiveTwoMembers(c, v)); why != "" {
 		setUpgrading(c, metav1.ConditionTrue, reasonWaitingForQuorum, why)
 		return false, nil

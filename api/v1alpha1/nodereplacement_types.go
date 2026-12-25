@@ -72,6 +72,14 @@ type LostMember struct {
 	// +optional
 	DroppedAt metav1.Time `json:"droppedAt,omitzero"`
 
+	// droppedReason is the reason of the Degraded condition until the next attempt starts: PeerStillPresent, or NodeLost.
+	// +optional
+	DroppedReason string `json:"droppedReason,omitempty"`
+
+	// droppedMessage says why the last attempt was dropped.
+	// +optional
+	DroppedMessage string `json:"droppedMessage,omitempty"`
+
 	// othersUpdated says whether every other member runs the update revision. Unset while that was never known.
 	// +optional
 	OthersUpdated *bool `json:"othersUpdated,omitempty"`
