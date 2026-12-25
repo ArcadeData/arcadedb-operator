@@ -821,8 +821,9 @@ spec:
                     - WaitForMember
                     type: string
                   timedOut:
-                    description: timedOut is true when the replacement took longer
-                      than upgradePolicy.stepTimeout.
+                    description: |-
+                      timedOut is true once a step after the first deletion took longer than upgradePolicy.stepTimeout. The replacement
+                      goes on, and other changes do not wait for it any more.
                     type: boolean
                 required:
                 - node
@@ -1026,15 +1027,16 @@ spec:
                     type: boolean
                   pausedFor:
                     description: |-
-                      pausedFor are the members that the upgrade was paused for because a node replacement or a scale-down
-                      was to bring them back or remove them.
+                      pausedFor are the members that were not settled when the upgrade was paused. The pause ends by itself only when
+                      exactly one is listed, and that one is then replaced or scaled away. The list is cleared once a member of it
+                      has settled without that.
                     items:
                       type: string
                     type: array
                     x-kubernetes-list-type: set
                   resumes:
                     description: resumes is true from the end of that replacement
-                      or scale-down until the pause has ended by itself.
+                      or scale-down until the upgrade goes on.
                     type: boolean
                   startedAt:
                     description: startedAt is when the current step started; the step

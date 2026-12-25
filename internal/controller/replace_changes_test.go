@@ -351,6 +351,51 @@ var _ = Describe("Node replacement and scaling", func() {
 		Expect(replicas()).To(Equal(3))
 	})
 
+	It("chooses no other member in the reconcile that ends a removal which took too long, when a replacement is due", func() {
+		e.running(5, replacing, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.PVCRetention = v1alpha1.PVCDelete })
+		e.lose(0)
+		scaleTo(3)
+		graceOver()
+		unlist(4)
+		scaleDownAt(4, shrinks, 0)
+		// The pod still runs, so the volumes wait.
+		for range 13 {
+			e.reconcile()
+			e.now = e.now.Add(time.Minute)
+		}
+		Expect(e.lost()[0].HoldEnded).To(BeTrue())
+		Expect(e.get().Status.ScaleDown).To(HaveValue(HaveField("Removing", e.pod(4))))
+		e.kube()
+		e.reconcile()
+		Expect(e.get().Status.ScaleDown).To(HaveValue(HaveField("Removing", "")))
+		Expect(e.lost()[0].BlockedSince.IsZero()).To(BeTrue())
+		e.expectDegraded("NodeLost", "The replacement of "+e.pod(0)+" is due")
+		Expect(e.condition("Degraded").Message).NotTo(ContainSubstring("scale-down"))
+		e.until(removes, e.reconcile)
+		e.until("", e.tick)
+		e.settle()
+		Expect(replicas()).To(Equal(3))
+	})
+
+	DescribeTable("ends at the target size with two of five members lost", func(to int32, first, second int) {
+		e.running(5, replacing)
+		e.lose(first, second)
+		scaleTo(to)
+		graceOver()
+		e.while(func() bool { return replicas() != int(to) || e.get().Status.ScaleDown != nil || len(e.lost()) > 0 || e.step() != "" }, func() { e.pass(1) })
+		e.settle()
+		Expect(replicas()).To(Equal(int(to)))
+		Expect(e.pods()).To(HaveLen(int(to)))
+		Expect(e.get().Status.ScaleDown).To(BeNil())
+		Expect(e.lost()).To(BeEmpty())
+		Expect(e.step()).To(BeEmpty())
+		e.expectAvailable()
+		e.expectDegraded("AsExpected")
+	},
+		Entry("one that stays and the last", int32(4), 0, 4),
+		Entry("the last two, which both go", int32(3), 3, 4),
+	)
+
 	DescribeTable("leaves the lost member to the scale-down that removes it", func(recorded bool, grace func()) {
 		e.running(3, replacing)
 		e.lose(2)

@@ -553,10 +553,7 @@ func TestNodeReplacementGracePeriod(t *testing.T) {
 		t.Fatalf("1m must be accepted: %v", err)
 	}
 
-	err := k8sClient.Create(ctx, with(map[string]any{keyEnabled: true, "gracePeriod": "59s"}))
-	if err == nil || !errors.IsInvalid(err) {
-		t.Fatalf("expected an invalid error for 59s, got %v", err)
-	}
+	expectInvalid(t, k8sClient.Create(ctx, with(map[string]any{keyEnabled: true, "gracePeriod": "59s"})), "gracePeriod must be at least 1m")
 
 	u := with(map[string]any{keyEnabled: true})
 	if err := k8sClient.Create(ctx, u); err != nil {

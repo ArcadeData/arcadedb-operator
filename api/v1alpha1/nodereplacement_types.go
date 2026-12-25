@@ -124,7 +124,8 @@ type NodeReplacementState struct {
 	// +optional
 	PodUID types.UID `json:"podUID,omitempty"`
 
-	// timedOut is true when the replacement took longer than upgradePolicy.stepTimeout.
+	// timedOut is true once a step after the first deletion took longer than upgradePolicy.stepTimeout. The replacement
+	// goes on, and other changes do not wait for it any more.
 	// +optional
 	TimedOut bool `json:"timedOut,omitempty"`
 

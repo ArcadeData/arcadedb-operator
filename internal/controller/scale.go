@@ -98,11 +98,12 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 			setProgressing(c, metav1.ConditionTrue, reasonWaitingForRun, fmt.Sprintf("the removal of %s waits for %s to finish", sd.Removing, describeRun(run)))
 			return false, nil
 		}
-		if sd.Removing != "" {
+		if removed := sd.Removing; removed != "" {
 			finished, err := r.removeMember(ctx, c, sts, cl)
 			if err != nil || !finished {
 				return false, err
 			}
+			r.noteRemoved(c, loss, sts, removed)
 		}
 	}
 
@@ -154,6 +155,18 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		return false, nil
 	}
 	return r.settle(c, want), nil
+}
+
+// noteRemoved finds out again what the replacement of the next lost member waits for, once a member is scaled away: what was found
+// before is that it waits for that. Otherwise the next member could be chosen although the replacement is due.
+func (r *ArcadeDBClusterReconciler) noteRemoved(c *v1alpha1.ArcadeDBCluster, loss *replaceView, sts *appsv1.StatefulSet, removed string) {
+	if loss.sts == nil || len(c.Status.LostMembers) == 0 {
+		return
+	}
+	loss.sts, loss.pods.replicas = sts, replicasOf(sts)
+	// It was observed before it left, and does not count for a majority any more.
+	c.Status.Members = slices.DeleteFunc(c.Status.Members, func(m v1alpha1.MemberStatus) bool { return m.Pod == removed })
+	r.noteWait(c, loss)
 }
 
 // settle reports whether every member up to want is Ready, and ends a scale-up once it is.

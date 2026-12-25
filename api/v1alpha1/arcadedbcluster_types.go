@@ -443,12 +443,13 @@ type UpgradeState struct {
 	// frozen is true while the step clock stands still for a node replacement. startedAt is set anew when it ends.
 	// +optional
 	Frozen bool `json:"frozen,omitempty"`
-	// pausedFor are the members that the upgrade was paused for because a node replacement or a scale-down
-	// was to bring them back or remove them.
+	// pausedFor are the members that were not settled when the upgrade was paused. The pause ends by itself only when
+	// exactly one is listed, and that one is then replaced or scaled away. The list is cleared once a member of it
+	// has settled without that.
 	// +listType=set
 	// +optional
 	PausedFor []string `json:"pausedFor,omitempty"`
-	// resumes is true from the end of that replacement or scale-down until the pause has ended by itself.
+	// resumes is true from the end of that replacement or scale-down until the upgrade goes on.
 	// +optional
 	Resumes bool `json:"resumes,omitempty"`
 }
