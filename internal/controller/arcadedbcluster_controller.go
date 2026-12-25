@@ -248,7 +248,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	}
 	// One-shot annotations are consumed only once the status that used them is stored.
-	consumed := consumedAnnotations(orig, c, loss.scaleTakenBack, resumed, sec.dropAllowance)
+	consumed := consumedAnnotations(orig, c, loss.scaleKept, resumed, sec.dropAllowance)
 	if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -282,6 +282,9 @@ func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c
 		return done, true, false, err
 	}
 	if busy {
+		if u := c.Status.Upgrade; u != nil && r.frozen(c, u) {
+			reportFrozen(c, u)
+		}
 		return false, false, false, nil
 	}
 	if scaleDone, err = r.reconcileScale(ctx, c, sts, cl, loss); err != nil || loss.scaleTakenBack {
@@ -471,15 +474,15 @@ func createdReplicas(c *v1alpha1.ArcadeDBCluster, pods []corev1.Pod) int32 {
 }
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
-// the resume of a paused upgrade, the force of a scale-down that finished, and was not taken back to start again, and
+// the resume of a paused upgrade, the force of a scale-down that finished, and is not kept to start again, and
 // the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it. dropAllowance
 // is for that of a full restart.
-func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, takenBack, resumed, dropAllowance bool) []string {
+func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, kept, resumed, dropAllowance bool) []string {
 	var keys []string
 	if resumed {
 		keys = append(keys, AnnotationResumeUpgrade)
 	}
-	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil && !takenBack {
+	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil && !kept {
 		keys = append(keys, AnnotationForceScaleDown)
 	}
 	// One that a backup is taken for is still to come.

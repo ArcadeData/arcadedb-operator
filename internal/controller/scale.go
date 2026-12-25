@@ -87,6 +87,7 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		}
 		if loss.scaleTakenBack {
 			// The replacement waits for nothing now.
+			loss.scaleKept = true
 			r.noteWait(c, loss)
 			return false, nil
 		}
@@ -109,9 +110,13 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 
 	cur := replicasOf(sts)
 	want := c.Spec.Replicas
-	if c.Status.Upgrade != nil && want != cur {
-		// No scale-up and no new removal while an upgrade runs; a removal already
-		// in progress finished above, and an upgrade never starts during one.
+	if c.Status.Upgrade != nil && (want > cur || want < cur && !pausedOnLost(c, podName(c, cur-1))) {
+		// No scale-up and no new removal while an upgrade runs, but that of the lost member it is
+		// paused on. A removal already in progress finished above, and an upgrade never starts during one.
+		if c.Status.ScaleDown != nil {
+			// The next member goes after the upgrade. Kept until then, this would hold back every run.
+			c.Status.ScaleDown, loss.scaleKept = nil, true
+		}
 		setProgressing(c, metav1.ConditionTrue, reasonScaleDeferred, "scale deferred until upgrade completes")
 		return false, nil
 	}
@@ -196,12 +201,15 @@ func scaleDownAccepted(c *v1alpha1.ArcadeDBCluster, cur int32) bool {
 }
 
 // nextRemoval returns the member that a scale-down removes next, when that is not recorded yet and nothing but a run or a
-// replacement can keep it from starting, and "" otherwise. cur is the number of replicas of the StatefulSet.
+// replacement can keep it from starting, and "" otherwise. cur is the number of replicas of the StatefulSet. An upgrade keeps it
+// from starting, unless it is paused on just that member.
 func nextRemoval(c *v1alpha1.ArcadeDBCluster, cur int32) string {
-	if sd := c.Status.ScaleDown; sd != nil && sd.Removing != "" || c.Status.Upgrade != nil || c.Status.FullRestart != nil || !scaleDownAccepted(c, cur) {
+	next := podName(c, cur-1)
+	if sd := c.Status.ScaleDown; sd != nil && sd.Removing != "" || c.Status.Upgrade != nil && !pausedOnLost(c, next) ||
+		c.Status.FullRestart != nil || !scaleDownAccepted(c, cur) {
 		return ""
 	}
-	return podName(c, cur-1)
+	return next
 }
 
 // scaleWaits reports that the scale to want members waits for the replacement of the member lost. When Progressing is about that
@@ -340,13 +348,14 @@ func (r *ArcadeDBClusterReconciler) removeMember(ctx context.Context, c *v1alpha
 }
 
 // forgetLost removes what the status says about the loss of a member that was scaled away, and its replacement: no other member is
-// replaced while that is recorded.
+// replaced while that is recorded. An upgrade that waits for the member goes on.
 func (r *ArcadeDBClusterReconciler) forgetLost(c *v1alpha1.ArcadeDBCluster, pod string) {
 	if n := c.Status.NodeReplacement; n != nil && n.Pod == pod {
 		c.Status.NodeReplacement = nil
 		r.eventDropped(c, pod, "it was scaled away")
 	}
 	c.Status.LostMembers = slices.DeleteFunc(c.Status.LostMembers, func(m v1alpha1.LostMember) bool { return m.Pod == pod })
+	memberReplaced(c, pod, r.metaNow())
 }
 
 // transferLeader moves the leadership off the member being removed, asking

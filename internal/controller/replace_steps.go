@@ -405,6 +405,7 @@ func (r *ArcadeDBClusterReconciler) awaitMember(ctx context.Context, c *v1alpha1
 		return cmp.Or(r.restartStuck(ctx, c, sts, n), waits)
 	}
 	c.Status.NodeReplacement = nil
+	memberReplaced(c, n.Pod, r.metaNow())
 	actionsTotal.WithLabelValues("replace_member").Inc()
 	r.event(c, corev1.EventTypeNormal, "MemberReplaced", fmt.Sprintf("%s has a new volume and has caught up with the leader", n.Pod))
 	return ""

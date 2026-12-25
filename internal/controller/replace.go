@@ -66,6 +66,9 @@ type replaceView struct {
 	found map[string]memberLoss
 	// scaleTakenBack is that this reconcile took back a scale-down, which starts again after the replacement.
 	scaleTakenBack bool
+	// scaleKept is that a scale-down was cleared before it was over, for a replacement or an upgrade that goes first: it starts again
+	// later, and the annotation that forces it stays.
+	scaleKept bool
 }
 
 // memberLoss is what the claims of a member say.
@@ -314,8 +317,7 @@ func othersOf(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, pods *upgrad
 	}
 	for i := range pods.replicas {
 		name := podName(c, i)
-		if n := c.Status.NodeReplacement; n != nil && n.Pod == name ||
-			slices.ContainsFunc(c.Status.LostMembers, func(m v1alpha1.LostMember) bool { return m.Pod == name }) {
+		if lostOrReplaced(c, name) {
 			continue
 		}
 		p := pods.pods[name]
@@ -330,6 +332,10 @@ func othersOf(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, pods *upgrad
 		}
 	}
 	return others
+}
+
+func lostOrReplaced(c *v1alpha1.ArcadeDBCluster, pod string) bool {
+	return replacedPod(c) == pod || slices.ContainsFunc(c.Status.LostMembers, func(m v1alpha1.LostMember) bool { return m.Pod == pod })
 }
 
 // noteWait finds out what the replacement of the next lost member waits for, and keeps what the hold rests on in the entries: the
