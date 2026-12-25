@@ -90,3 +90,19 @@ tests:
     asserts:
       - hasDocuments:
           count: 2
+  # helm upgrade --reuse-values keeps the values of the older chart, which has no nodeReplacement.
+  - it: renders with the values of a chart that had no nodeReplacement
+    template: templates/rbac.yaml
+    set:
+      watchNamespace: team-a
+      nodeReplacement: null
+    asserts:
+      - hasDocuments:
+          count: 2
+  - it: passes no node keys with the values of a chart that had no nodeReplacement
+    template: templates/deployment.yaml
+    set:
+      nodeReplacement: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].args[?(@ =~ /node-keys/)]

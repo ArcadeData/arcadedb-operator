@@ -1,8 +1,9 @@
 # Namespace to watch. Empty (default) watches every namespace and installs a ClusterRole;
 # set it to watch only that namespace with a namespaced Role and RoleBinding.
 #
-# Trade-off: namespace mode renders no cluster-scoped object at all, so the metrics endpoint cannot
-# use the TokenReview/SubjectAccessReview filter (that needs a ClusterRole). In that mode metrics
+# Trade-off: namespace mode renders no cluster-scoped object at all, unless nodeReplacement.clusterRole
+# is true, so the metrics endpoint cannot use the TokenReview/SubjectAccessReview filter (that needs a
+# ClusterRole of its own). In that mode metrics
 # are served over plain HTTP, unauthenticated, on the metrics port; restrict access with a
 # NetworkPolicy. Cluster-wide mode keeps authenticated HTTPS metrics.
 watchNamespace: ""

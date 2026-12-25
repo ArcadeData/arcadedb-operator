@@ -154,13 +154,8 @@ tests:
             resources: [configmaps]
             verbs: [create, get]
       # The API server refuses a Role with rights that the installing user does not hold.
-      - notContains:
-          path: rules
-          any: true
-          content:
-            resources: [nodes]
-      - notContains:
-          path: rules
-          any: true
-          content:
-            resources: [persistentvolumes]
+      # With a filter, to find them also in a rule that names other resources too, which notContains does not.
+      - notExists:
+          path: rules[*].resources[?(@ == "nodes")]
+      - notExists:
+          path: rules[*].resources[?(@ == "persistentvolumes")]

@@ -25,7 +25,8 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "arcadedb-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
-{{- if .Values.nodeReplacement.clusterRole }}
+{{- /* helm upgrade --reuse-values keeps the values of an older chart, which has no nodeReplacement. */}}
+{{- if (.Values.nodeReplacement | default dict).clusterRole }}
 {{- /* Named after the namespace of the release too, as two teams may use the same release name. */}}
 {{- $nodes := printf "%s-%s-nodes" (include "arcadedb-operator.fullname" .) .Release.Namespace }}
 ---
