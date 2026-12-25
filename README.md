@@ -68,9 +68,16 @@ helm install arcadedb-operator ./charts/arcadedb-operator -n team-a --set watchN
 
 There is one exception: [node replacement](#node-replacement) reads nodes and PersistentVolumes, which are cluster-scoped, so
 the Role cannot grant that. The value `nodeReplacement.clusterRole: true` adds a ClusterRole for just these two and its
-binding, and installing it takes the right to create them. To set it on an install that exists, use `helm upgrade` with
-`--reset-then-reuse-values`, as [below](#which-volumes-count). Without that ClusterRole no member is replaced, and a cluster
-that has the feature on and a member without a node says `NodeLossUnknown`.
+binding, and installing it takes the right to create them. To set it on an install that exists:
+
+```sh
+helm upgrade arcadedb-operator ./charts/arcadedb-operator -n team-a --reset-then-reuse-values \
+  --set nodeReplacement.clusterRole=true
+```
+
+Without `--reset-then-reuse-values` (Helm 3.14 or later), `--set` puts every other value that you have set back to its default,
+such as `watchNamespace`. Without that ClusterRole no member is replaced, and a cluster that has the feature on and a member
+without a node says `NodeLossUnknown`.
 
 In this mode the metrics endpoint is plain, unauthenticated HTTP (the authenticated filter needs a ClusterRole):
 restrict it with a NetworkPolicy. See `values.yaml` for every option.

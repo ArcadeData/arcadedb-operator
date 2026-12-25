@@ -396,7 +396,9 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
 - **Two members on one node.** The spread over nodes is only preferred, so with as many nodes as members, the new member shares
   a node with another one. The loss of that node then costs the majority. The README says to keep a spare node, or to add one
   before the grace period ends.
-- **#34.** A StatefulSet that lost its token arguments would start the new member on another token. Fix #34 first.
+- **A StatefulSet that lost its token arguments** would start the new member on another token. Since #36, which fixed #34, the operator
+  puts back arguments that were changed by hand before it decides anything on the template, and does not create a deleted
+  StatefulSet without the token that its members run with. So the new member starts on the token of the others.
 
 ## Left to the builder
 
