@@ -359,27 +359,30 @@ func checkRecords(t *testing.T, ns string, pods []string, want map[string]int) {
 	for _, pod := range pods {
 		pf := startPortForward(t, ns, "pod/"+pod)
 		for db, records := range want {
-			err := retry(2*time.Minute, func() error {
-				var answer struct {
-					Result []struct {
-						N int `json:"n"`
-					} `json:"result"`
-				}
-				query := map[string]any{"language": "sql", commandKey: "SELECT count(*) AS n FROM " + recordType}
-				if err := request(pf.url(), "/api/v1/query/"+url.PathEscape(db), query, &answer); err != nil {
-					return err
-				}
-				if len(answer.Result) != 1 || answer.Result[0].N != records {
-					return fmt.Errorf("it has %+v records, want %d", answer.Result, records)
-				}
-				return nil
-			})
+			err := retry(2*time.Minute, func() error { return holdsRecords(pf.url(), db, records) })
 			if err != nil {
 				t.Errorf("database %q on %s: %v", db, pod, err)
 			}
 		}
 		pf.stop()
 	}
+}
+
+// holdsRecords asks the server at base once, and returns an error when the database has another number of records.
+func holdsRecords(base, db string, records int) error {
+	var answer struct {
+		Result []struct {
+			N int `json:"n"`
+		} `json:"result"`
+	}
+	query := map[string]any{"language": "sql", commandKey: "SELECT count(*) AS n FROM " + recordType}
+	if err := request(base, "/api/v1/query/"+url.PathEscape(db), query, &answer); err != nil {
+		return err
+	}
+	if len(answer.Result) != 1 || answer.Result[0].N != records {
+		return fmt.Errorf("it has %+v records, want %d", answer.Result, records)
+	}
+	return nil
 }
 
 // listDatabases asks one pod, which answers for itself.

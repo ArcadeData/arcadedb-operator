@@ -427,6 +427,8 @@ func (r *ArcadeDBClusterReconciler) stepWaits(ctx context.Context, c *v1alpha1.A
 	halted := c.Status.Upgrade != nil && paused(c)
 	roll := c.Status.SecurityRoll
 	switch {
+	case restartHeld(c):
+		return waitsForNodeReplacement, true, nil
 	case gate.closed():
 		return waitsForImage, true, nil
 	case c.Status.FullRestart != nil:

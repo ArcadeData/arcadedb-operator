@@ -91,6 +91,16 @@ func TestComputeKeepsTheStateOfTheBackupBeforeAnUpgrade(t *testing.T) {
 	g.Expect(st.LastCompletedImage).To(Equal("old"))
 }
 
+func TestComputeKeepsNodeReplacement(t *testing.T) {
+	g := NewWithT(t)
+	c := &v1alpha1.ArcadeDBCluster{}
+	c.Status.LostMembers = []v1alpha1.LostMember{{Pod: pod1, Node: "n", Since: metav1.NewTime(now)}}
+	c.Status.NodeReplacement = &v1alpha1.NodeReplacementState{Pod: pod1, Step: v1alpha1.ReplaceRemovePeer}
+	st := Compute(c, nil, now)
+	g.Expect(st.LostMembers).To(Equal(c.Status.LostMembers))
+	g.Expect(st.NodeReplacement).To(Equal(c.Status.NodeReplacement))
+}
+
 func TestCompute(t *testing.T) {
 	tests := []struct {
 		name       string

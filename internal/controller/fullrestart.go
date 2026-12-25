@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/security"
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial"
@@ -239,15 +240,18 @@ func (r *ArcadeDBClusterReconciler) fullRestart(ctx context.Context, c *v1alpha1
 // restartWaits returns what a full restart has to wait for, with the reason to report, and "" when it may start. While a Job
 // runs, the members must stay where they are.
 //
-// After an expiry neither the backup before an upgrade nor a scale-down gets anywhere, as nobody can reach the members: the
-// restart goes ahead of both, on the image that the pods have, and they follow. After a failure the backup may still run, and
-// to go past it is up to the user. A scale-down stands still while a full restart is recorded, also a failed one, and follows
-// the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
+// After an expiry neither the replacement of a member, the backup before an upgrade nor a scale-down gets anywhere, as nobody can
+// reach the members: the restart goes ahead of them, and they follow. It changes nothing but the settings of TLS and token in the
+// pod template if a replacement held that when it started, or as long as the backup does. After a failure the backup may still
+// run, and to go past it is up to the user. A scale-down stands still while a full restart is recorded, also a failed one, and
+// follows the next one. A cluster that only a full restart repairs does not wait for a roll or an image either.
 func restartWaits(c *v1alpha1.ArcadeDBCluster, s *securityState, gate upgradeGate, in security.Input) (reason, waits string) {
 	switch {
 	case s.live != nil && tokenUnusable(s.tokenNote) && tokenArgsLost(c, s.live):
 		return reasonAsExpected, "a token: the token arguments that the members run on are neither in ha.extraArgs nor in the pod template. " +
 			"Put them back into ha.extraArgs, or make the token of the spec usable, see " + v1alpha1.ConditionProgressing
+	case restartHeld(c) && !in.Expired:
+		return reasonAsExpected, waitsForNodeReplacement
 	case gate.closed() && !in.Expired:
 		return reasonAsExpected, waitsForImage
 	case in.Expired || c.Status.FullRestart != nil:
@@ -286,7 +290,11 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 	}
 	c.Status.FullRestart = &v1alpha1.FullRestartState{
 		Kind: step.Kind, PreviousTLS: prevTLS, PreviousToken: prevToken, Step: v1alpha1.FullRestartStopping, StartedAt: r.metaNow(),
+		// Recorded, as the template that this restart writes ends the hold: the other members do not run it yet.
+		SettingsOnly: replacement.HoldsTemplate(&c.Status),
 	}
+	// Only then: without the replacement nothing holds the template.
+	dropped, why := r.dropForRestart(ctx, c)
 	c.Status.SecurityRoll, c.Status.Upgrade = nil, nil
 	setUpgrading(c, metav1.ConditionTrue, reasonFullRestart, "a full restart for "+changeName(step.Kind)+" has started")
 	if c.Spec.TLS != nil || c.Status.TLS != nil {
@@ -297,10 +305,28 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 	}
 	r.event(c, corev1.EventTypeNormal, "FullRestartStarted", "Started a full restart for "+changeName(step.Kind)+
 		": every member stops, and the databases are unavailable until they are back")
+	if dropped != "" {
+		r.eventDropped(c, dropped, why)
+	}
 	if to != nil && to == s.source {
 		r.warnAboutServiceName(c, to)
 	}
 	return nil
+}
+
+// dropForRestart takes the replacement of a member out of the status when nothing was deleted for it yet: nobody has a majority
+// during the restart, and it starts again afterwards. When that cannot be read the record stays, and replaceMember drops it once it
+// can. It returns the pod, "" when nothing was dropped, and why; the caller stores the status.
+func (r *ArcadeDBClusterReconciler) dropForRestart(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (pod, why string) {
+	n := c.Status.NodeReplacement
+	if n == nil {
+		return "", ""
+	}
+	if passed, err := r.pastDeletion(ctx, c, n); err != nil || passed {
+		return "", ""
+	}
+	why = aheadOfReplacement + r.describeGroup(ctx, c, nil, n)
+	return r.forgetReplacement(c, reasonNodeLost, why, false), why
 }
 
 // reconcileFullRestart takes the members through a full restart, in place of the scale and the upgrade. The revision is

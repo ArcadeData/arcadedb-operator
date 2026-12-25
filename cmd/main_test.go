@@ -18,11 +18,16 @@ package main
 
 import (
 	"flag"
+	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -116,5 +121,36 @@ func TestManagerHasNoWebhookServer(t *testing.T) {
 	}
 	if !opts.LeaderElection || opts.HealthProbeBindAddress != ":8081" {
 		t.Fatalf("options not carried: %+v", opts)
+	}
+}
+
+func TestTheClusterReconcilerGetsTheNodeKeys(t *testing.T) {
+	// Nothing listens there, and nothing is asked before the manager starts.
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"},
+		managerOptions(metricsserver.Options{BindAddress: "0"}, "0", false, cache.Options{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"topology.topolvm.io/node"}
+	if got := clusterReconciler(mgr, keys).NodeKeys; !slices.Equal(got, keys) {
+		t.Fatalf("want %v, got %v", keys, got)
+	}
+}
+
+// A key that names a zone must end the operator, not be dropped: it runs this test binary as the operator.
+func TestAZoneAsNodeKeyIsRefused(t *testing.T) {
+	const run = "RUN_MAIN"
+	if os.Getenv(run) != "" {
+		os.Args = []string{os.Args[0], "--node-keys=topology.kubernetes.io/zone"}
+		main()
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAZoneAsNodeKeyIsRefused$")
+	// Without a cluster to reach, so that a main that accepts the key ends too.
+	cmd.Env = append(os.Environ(), run+"=1", "OPERATOR_IMAGE=repo/operator:1", "KUBECONFIG=/nonexistent")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "Invalid configuration") ||
+		!strings.Contains(string(out), "topology.kubernetes.io/zone") {
+		t.Fatalf("want an invalid configuration that names the key, got %v:\n%s", err, out)
 	}
 }

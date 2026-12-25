@@ -46,6 +46,7 @@ const (
 	keyExtraDNSNames = "extraDnsNames"
 	keyClusterToken  = "clusterToken"
 	keyExtraArgs     = "extraArgs"
+	keyEnabled       = "enabled"
 	testVersion      = "26.12.1"
 	testImage        = "reg.example.com/arcadedb:x"
 )
@@ -539,5 +540,30 @@ func TestRejectsLongItems(t *testing.T) {
 	expectInvalid(t, createWith(map[string]any{keyTLS: map[string]any{keyIssuerRef: map[string]any{nameKey: testIssuer}, keyExtraDNSNames: []any{strings.Repeat("a", 254)}}}), keyExtraDNSNames)
 	if err := createWith(map[string]any{"ha": map[string]any{keyExtraArgs: []any{strings.Repeat("a", 4096)}}}); err != nil {
 		t.Fatalf("4096 characters must be accepted: %v", err)
+	}
+}
+
+func TestNodeReplacementGracePeriod(t *testing.T) {
+	ctx := context.Background()
+	with := func(nr map[string]any) *unstructured.Unstructured {
+		return newCluster(func(spec map[string]any) { spec["nodeReplacement"] = nr })
+	}
+
+	if err := k8sClient.Create(ctx, with(map[string]any{keyEnabled: true, "gracePeriod": "1m"})); err != nil {
+		t.Fatalf("1m must be accepted: %v", err)
+	}
+
+	expectInvalid(t, k8sClient.Create(ctx, with(map[string]any{keyEnabled: true, "gracePeriod": "59s"})), "gracePeriod must be at least 1m")
+
+	u := with(map[string]any{keyEnabled: true})
+	if err := k8sClient.Create(ctx, u); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got := &ArcadeDBCluster{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(u), got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if d := got.Spec.NodeReplacement.GracePeriod.Duration.String(); d != "10m0s" {
+		t.Errorf("default grace period is %s, want 10m0s", d)
 	}
 }

@@ -30,7 +30,8 @@ const namespaceLabel = "namespace"
 var (
 	actionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "arcadedb_operator_actions_total",
-		Help: "Actions the operator took on a cluster, by action.",
+		Help: "Actions the operator took on a cluster, by action. replace_member counts the members that were replaced after " +
+			"the loss of their node, next to the remove_peer, delete_pvc and delete_pod that this took.",
 	}, []string{"action"})
 
 	reconcileErrorsTotal = prometheus.NewCounter(prometheus.CounterOpts{

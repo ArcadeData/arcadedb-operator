@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -256,15 +257,21 @@ func (w *WriteLoad) Acked() int {
 	return len(w.acked)
 }
 
+// AckedNumbers returns the numbers that were acknowledged so far.
+func (w *WriteLoad) AckedNumbers() []int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.acked)
+}
+
 // Stop ends the load and returns the acknowledged numbers.
 func (w *WriteLoad) Stop() []int64 {
 	w.cancel()
 	<-w.done
 	w.pf.stop()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.t.Logf("write load: %d acknowledged, %d failed (last error: %v)", len(w.acked), w.failures, w.lastErr)
-	return append([]int64(nil), w.acked...)
+	acked := w.AckedNumbers()
+	w.t.Logf("write load: %d acknowledged, %d failed (last error: %v)", len(acked), w.failures, w.lastErr)
+	return acked
 }
 
 // VerifyAcked checks, on every pod, that every acknowledged number is
@@ -274,34 +281,7 @@ func VerifyAcked(t *testing.T, ns string, pods []string, password string, acked 
 	for _, pod := range pods {
 		pf := startPortForward(t, ns, "pod/"+pod)
 		srv := newArcadeServer(t, pf.url(), password)
-		var missing []int64
-		err := retry(2*time.Minute, func() error {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			env, err := srv.DB(loadDatabase).Query(ctx, arcadedb.SQL, "SELECT n FROM "+loadType, nil, arcadedb.WithLimit(-1))
-			if err != nil {
-				return err
-			}
-			if env.Truncated {
-				return errors.New("result truncated")
-			}
-			seen := make(map[int64]bool, len(env.Result))
-			for _, row := range env.Result {
-				if f, ok := row["n"].(float64); ok {
-					seen[int64(f)] = true
-				}
-			}
-			missing = missing[:0]
-			for _, n := range acked {
-				if !seen[n] {
-					missing = append(missing, n)
-				}
-			}
-			if len(missing) > 0 {
-				return fmt.Errorf("%d of %d acknowledged records missing, first %v", len(missing), len(acked), head(missing, 10))
-			}
-			return nil
-		})
+		err := retry(2*time.Minute, func() error { return holdsAcked(srv, acked) })
 		_ = srv.Close()
 		pf.stop()
 		if err != nil {
@@ -310,6 +290,35 @@ func VerifyAcked(t *testing.T, ns string, pods []string, password string, acked 
 		}
 		t.Logf("pod %s: all %d acknowledged records readable", pod, len(acked))
 	}
+}
+
+// holdsAcked asks the server once, and returns an error when an acknowledged number is missing.
+func holdsAcked(srv *arcadedb.Server, acked []int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	env, err := srv.DB(loadDatabase).Query(ctx, arcadedb.SQL, "SELECT n FROM "+loadType, nil, arcadedb.WithLimit(-1))
+	if err != nil {
+		return err
+	}
+	if env.Truncated {
+		return errors.New("result truncated")
+	}
+	seen := make(map[int64]bool, len(env.Result))
+	for _, row := range env.Result {
+		if f, ok := row["n"].(float64); ok {
+			seen[int64(f)] = true
+		}
+	}
+	var missing []int64
+	for _, n := range acked {
+		if !seen[n] {
+			missing = append(missing, n)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%d of %d acknowledged records missing, first %v", len(missing), len(acked), head(missing, 10))
+	}
+	return nil
 }
 
 func head(s []int64, n int) []int64 { return s[:min(n, len(s))] }

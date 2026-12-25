@@ -142,6 +142,35 @@ func (l *lookupFailer) reset() {
 	l.mu.Unlock()
 }
 
+// deposedLeader answers as a server does whose Raft restarts in place, from the given Status call of a reconcile on: it does
+// not lead, and lists the peers it was started with. It refuses to remove a peer when refuses is set.
+type deposedLeader struct {
+	*arcade.Fake
+	endpoint string
+	declared []arcade.Peer
+	from     int
+	refuses  bool
+	calls    int
+}
+
+func (d *deposedLeader) Status(ctx context.Context, endpoint string) (*arcade.Member, error) {
+	m, err := d.Fake.Status(ctx, endpoint)
+	if err != nil || endpoint != d.endpoint {
+		return m, err
+	}
+	if d.calls++; d.calls >= d.from {
+		m.IsLeader, m.LeaderID, m.Peers = false, "", d.declared
+	}
+	return m, nil
+}
+
+func (d *deposedLeader) RemovePeer(ctx context.Context, endpoint, peerID string) error {
+	if err := d.Fake.RemovePeer(ctx, endpoint, peerID); err != nil || !d.refuses {
+		return err
+	}
+	return fmt.Errorf("%s is not the leader", endpoint)
+}
+
 var _ = Describe("ArcadeDBCluster scaling", func() {
 	var (
 		name      string
@@ -613,9 +642,10 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil }
 		fake.Lock()
 		for _, m := range fake.Members {
-			m.Peers = []arcade.Peer{{ID: "raft-0", Address: pod(0) + ".headless:2434"}, {ID: "b"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}
+			m.Peers = []arcade.Peer{{ID: "raft-0", Address: pod(0) + ".headless:2434"}, {ID: "b", Address: pod(1) + ".headless:2434"}, {ID: "raft-2", HTTPAddress: pod(2) + ".headless.default.svc:2480"}}
 		}
 		fake.Unlock()
+		reconcileOnce() // records that the removal is about to be asked for
 		reconcileOnce()
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":raft-2"}))
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
@@ -638,6 +668,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 	It("removes a peer the leader still lists even when the StatefulSet is already below it", func() {
 		shrunkBeforeRemove()
 		simulate()
+		reconcileOnce() // records that the removal is about to be asked for
 		reconcileOnce()
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
 		Expect(get().Status.ScaleDown).To(BeNil())
@@ -695,7 +726,8 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"transfer:" + pod(4) + "->" + pod(0), "transfer:" + pod(4) + "->" + pod(0)}))
 		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("WaitingForLeader"))
 
-		reconcileOnce() // pod-0 leads: the step advances
+		reconcileOnce() // pod-0 leads: the step advances, and records that the removal is about to be asked for
+		reconcileOnce()
 		Expect(fake.CallsSnapshot()).To(Equal([]string{
 			"transfer:" + pod(4) + "->" + pod(0), "transfer:" + pod(4) + "->" + pod(0), "remove:" + pod(0) + ":" + pod(4),
 		}))
@@ -735,6 +767,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		fake.Unlock()
 		setReplicas(2)
 		reconcileOnce()
+		reconcileOnce() // records that the removal is about to be asked for
 		reconcileOnce()
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
@@ -808,6 +841,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		reconcileOnce() // records pod-4 as the one being removed
 		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(4)))
 
+		reconcileOnce() // records that the removal is about to be asked for
 		conflicts = 1
 		reconcileOnce() // removes pod-4 and shrinks, but the status write conflicts
 		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(4)))
@@ -867,6 +901,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		simulate()
 		setReplicas(2)
 		reconcileOnce() // records pod-2
+		reconcileOnce() // records that the removal is about to be asked for
 		reconcileOnce() // removes, confirms, shrinks
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
@@ -916,6 +951,7 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		reconcileOnce() // records pod-4
 		Expect(get().Status.ScaleDown.Removing).To(Equal(pod(4)))
 		setReplicas(5)
+		reconcileOnce() // records that the removal is about to be asked for
 		reconcileOnce()
 		Expect(get().Status.ScaleDown).To(BeNil())
 		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(4)}))
@@ -923,5 +959,206 @@ var _ = Describe("ArcadeDBCluster scaling", func() {
 		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)), "scale-up takes over")
 		Expect(get().Status.ScaleDown).To(BeNil())
 		Expect(condition(v1alpha1.ConditionProgressing).Reason).To(Equal("ScalingUp"))
+	})
+
+	It("stores startedAt before it asks for the removal", func() {
+		startCluster(3, 0, nil)
+		simulate()
+		drop := fake.OnCall
+		stored := false
+		fake.OnCall = func(call string) {
+			if strings.HasPrefix(call, "remove:") {
+				stored = !get().Status.ScaleDown.StartedAt.IsZero()
+			}
+			drop(call)
+		}
+		setReplicas(2)
+		reconcileOnce() // records pod-2
+		reconcileOnce() // records that its removal is about to be asked for
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		sd := get().Status.ScaleDown
+		Expect(sd.Step).To(Equal(stepRemovePeer))
+		Expect(sd.StartedAt.Time).To(BeTemporally("==", now))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(2)}))
+		Expect(stored).To(BeTrue(), "startedAt is in the API server when the leader is asked")
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+	})
+
+	It("asks again after a lost status write, and removes the peer once", func() {
+		startCluster(3, 0, nil)
+		asked := 0
+		fake.OnCall = func(call string) {
+			log.add(call)
+			if asked++; asked == 1 {
+				return // the first request is lost
+			}
+			// pod-2 still runs and reports its peer id, as it does until the StatefulSet shrinks.
+			fake.Lock()
+			defer fake.Unlock()
+			for _, m := range fake.Members {
+				m.Peers = slices.DeleteFunc(m.Peers, func(p arcade.Peer) bool { return p.ID == pod(2) })
+			}
+		}
+		setReplicas(2)
+		reconcileOnce() // records pod-2
+
+		By("the write of startedAt is lost: nothing was asked for")
+		conflicts = 1
+		reconcileOnce()
+		Expect(conflicts).To(BeZero())
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(get().Status.ScaleDown.StartedAt.IsZero()).To(BeTrue())
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(get().Status.ScaleDown.StartedAt.IsZero()).To(BeFalse())
+
+		By("the request and the write after it are lost: asked again")
+		conflicts = 1
+		reconcileOnce()
+		Expect(conflicts).To(BeZero())
+		Expect(removes(fake.CallsSnapshot())).To(Equal(1))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+
+		By("the peer is removed and the write after it is lost: not asked again")
+		conflicts = 1
+		reconcileOnce()
+		Expect(conflicts).To(BeZero())
+		Expect(removes(fake.CallsSnapshot())).To(Equal(2))
+		Expect(get().Status.ScaleDown.Step).To(Equal(stepRemovePeer))
+		reconcileOnce()
+		Expect(removes(fake.CallsSnapshot())).To(Equal(2))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+		Expect(get().Status.ScaleDown).To(BeNil())
+	})
+
+	It("does not count a Ready member that the leader does not list", func() {
+		startCluster(5, 0, nil)
+		simulate()
+		all := []arcade.Peer{{ID: pod(0)}, {ID: pod(1)}, {ID: pod(2)}, {ID: pod(3)}, {ID: pod(4)}}
+		leaderLists := func(peers ...arcade.Peer) {
+			fake.Lock()
+			defer fake.Unlock()
+			fake.Members[pod(0)].Peers = peers
+		}
+		// pod-2 is missing, and pod-3 is only in the initial peer list.
+		leaderLists(all[0], all[1], arcade.Peer{ID: pod(3), Removed: true}, all[4])
+		setReplicas(4)
+		for range 4 {
+			reconcileOnce()
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+		prog := condition(v1alpha1.ConditionProgressing)
+		Expect(prog.Reason).To(Equal("WaitingForQuorum"))
+		Expect(prog.Message).To(Equal(fmt.Sprintf("waiting for 3 Ready members besides %s before removing it, 2 are", pod(4))))
+
+		By("it goes on once the leader lists enough of them")
+		leaderLists(all...)
+		drive(5, 20)
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":" + pod(4)}))
+	})
+
+	It("does not ask for a removal while the leader's peers cannot be read", func() {
+		startCluster(3, 0, nil)
+		lf := failLeaderLookup(0)
+		setReplicas(2)
+		for range 4 {
+			lf.reset()
+			reconcileOnce()
+		}
+		Expect(fake.CallsSnapshot()).To(BeEmpty())
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)))
+		Expect(get().Status.ScaleDown.StartedAt.IsZero()).To(BeTrue())
+		Expect(condition(v1alpha1.ConditionProgressing).Message).To(ContainSubstring("the peers of leader " + pod(0) + " cannot be read"))
+	})
+
+	It("ends the removal when the leader lists the peer only as `Removed`", func() {
+		startCluster(3, 0, nil)
+		fake.OnCall = func(call string) {
+			log.add(call)
+			// pod-2 is in the initial peer list, so the server goes on listing it.
+			fake.Lock()
+			defer fake.Unlock()
+			for _, m := range fake.Members {
+				for i := range m.Peers {
+					if m.Peers[i].ID == pod(2) {
+						m.Peers[i].Removed = true
+					}
+				}
+			}
+		}
+		setReplicas(2)
+		for range 4 {
+			reconcileOnce()
+		}
+		now = now.Add(11 * time.Minute)
+		reconcileOnce()
+		deg := condition(v1alpha1.ConditionDegraded)
+		Expect(deg.Status).To(Equal(metav1.ConditionFalse), "%s: %s", deg.Reason, deg.Message)
+		Expect(removes(fake.CallsSnapshot())).To(Equal(1))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
+		Expect(get().Status.ScaleDown).To(BeNil())
+		Expect(strings.Join(events(), "|")).To(ContainSubstring(fmt.Sprintf("Normal RemovePeer Removed peer %s (%s) from the Raft group", pod(2), pod(2))))
+	})
+	// The Status calls to the leader in a reconcile: the observation, the count of the listed members, and one lookup before
+	// and one after the request.
+	DescribeTable("does not take the list of a server that leads no more for that of the leader",
+		func(from int, refuses bool, asked int) {
+			startCluster(5, 0, nil)
+			d := &deposedLeader{Fake: fake, endpoint: pod(0), from: from, refuses: refuses,
+				declared: []arcade.Peer{{ID: pod(0)}, {ID: pod(1)}, {ID: pod(2)}}}
+			setReplicas(4)
+			reconcileOnce() // records pod-4
+			if asked > 0 {
+				reconcileOnce() // records that the removal is about to be asked for
+			}
+			r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return d, nil }
+			for range 2 {
+				d.calls = 0
+				reconcileOnce()
+				Expect(*getSts().Spec.Replicas).To(Equal(int32(5)))
+				sd := get().Status.ScaleDown
+				Expect(sd).NotTo(BeNil())
+				Expect(sd.Removing).To(Equal(pod(4)))
+				Expect(sd.Step).To(Equal(stepRemovePeer))
+				Expect(sd.StartedAt.IsZero()).To(Equal(asked == 0))
+			}
+			Expect(removes(fake.CallsSnapshot())).To(Equal(asked))
+			Expect(condition(v1alpha1.ConditionProgressing).Message).To(ContainSubstring(pod(0) + " does not lead any more"))
+
+			By("it leads again and lists all five")
+			r.Arcade = func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return fake, nil }
+			drive(5, 20)
+			Expect(removes(fake.CallsSnapshot())).To(Equal(asked + 1))
+			Expect(*getSts().Spec.Replicas).To(Equal(int32(4)))
+		},
+		Entry("when the members are counted", 2, true, 0),
+		Entry("before the request", 3, true, 0),
+		Entry("after the request", 4, false, 2),
+	)
+
+	It("goes on until the leader lists no peer of the member under any id", func() {
+		const reported = "raft-own"
+		startCluster(3, 0, nil)
+		simulate()
+		fake.Lock()
+		fake.Members[pod(2)].PeerID = reported
+		for _, m := range fake.Members {
+			m.Peers = []arcade.Peer{{ID: pod(0)}, {ID: pod(1)}, {ID: "x", Address: pod(2) + ".headless:2434"}, {ID: reported}}
+		}
+		fake.Unlock()
+		setReplicas(2)
+		reconcileOnce() // records pod-2
+		reconcileOnce() // records that the removal is about to be asked for
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":x"}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(3)), "the reported id is still in the group")
+
+		reconcileOnce()
+		Expect(fake.CallsSnapshot()).To(Equal([]string{"remove:" + pod(0) + ":x", "remove:" + pod(0) + ":" + reported}))
+		Expect(*getSts().Spec.Replicas).To(Equal(int32(2)))
 	})
 })

@@ -42,6 +42,7 @@ import (
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
 	"github.com/ArcadeData/arcadedb-operator/internal/resources"
 	"github.com/ArcadeData/arcadedb-operator/internal/security"
 	"github.com/ArcadeData/arcadedb-operator/internal/status"
@@ -80,6 +81,8 @@ type ArcadeDBClusterReconciler struct {
 	Endpoint func(c *v1alpha1.ArcadeDBCluster, ordinal int32, https bool) string
 	// Now is the clock; tests fix it.
 	Now func() time.Time
+	// NodeKeys are the node labels besides kubernetes.io/hostname that name one node, from --node-keys.
+	NodeKeys []string
 
 	// waitingSince is when this process first looked at a backup that had not started; firstWait sets it.
 	waitingSince time.Time
@@ -90,8 +93,12 @@ type ArcadeDBClusterReconciler struct {
 // - arcadedbclusters: watched and read; patch removes one-shot annotations. Never created, updated or deleted.
 // - arcadedbclusters/finalizers update: SetControllerReference sets blockOwnerDeletion on the owned
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
-// - pods: read uncached (get, list) and deleted for an upgrade; never watched.
-// - persistentvolumeclaims: only deleted, after a scale-down with pvcRetention Delete.
+// - pods: read uncached (get, list) and deleted, for an upgrade, a full restart and a member that is replaced; never watched.
+// - persistentvolumeclaims: read, to find the volume of a member that has no node, and deleted: after a scale-down with
+//   pvcRetention Delete, and when the volume was lost with its node.
+// - persistentvolumes: read, to tell whether that volume was on a node that is gone. Never deleted.
+// - nodes: listed, their metadata only, while a member has no node.
+//   Volumes and nodes are cluster-scoped, so the chart grants these two apart from the other rules.
 // - arcadedbbackups: read, created, watched, and deleted before its start when not wanted any more, for the backup before an upgrade.
 // - secrets: read uncached by name; the copies of certificates that the pods mount are created, and deleted once no pod
 //   refers to them. Never listed or watched, which would show every Secret of the namespace.
@@ -104,7 +111,9 @@ type ArcadeDBClusterReconciler struct {
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;delete
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=list
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;delete
@@ -162,6 +171,18 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
+	// Before the template can be written: the loss of a member holds it.
+	read := c.ResourceVersion
+	loss, wrote, err := r.detectLoss(ctx, c)
+	switch {
+	case apierrors.IsConflict(err), err == nil && wrote:
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	case err != nil:
+		return ctrl.Result{}, err
+	case c.ResourceVersion != read:
+		orig = c.Status.DeepCopy()
+	}
+
 	sts, gate, sec, orig, err := r.applySpec(ctx, c, orig)
 	switch {
 	case apierrors.IsConflict(err):
@@ -193,14 +214,8 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 
 	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
 	c.Status = status.Compute(c, obs, r.now())
-	switch {
-	case problem != nil:
-		setDegraded(c, problem.reason, problem.message)
-	case anyUnauthorized(obs):
-		setDegraded(c, reasonUnauthorized, "a member rejected the root password from Secret "+c.Spec.CredentialsSecret)
-	default:
-		clearDegraded(c)
-	}
+	reportAccess(c, problem, obs)
+	r.judgeWait(c, &loss)
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
 	// stored: the schedules are no reason to stop looking after the members.
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
@@ -209,7 +224,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	var scaleDone, upgradeDone, resumed bool
 	// The stored status may still let a run start next to a recorded change: the one that ends that goes first.
 	if !waitsForLostToken(orig) {
-		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token); err != nil {
+		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token, &loss); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -219,6 +234,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		reportHeldImage(c)
 	}
 	r.reportExpiry(c, sec.expiry)
+	r.reportLoss(c, loss)
 	// Like the backups: no reason to lose the status.
 	retiredErr := r.deleteRetired(ctx, c, sts, orig.RetiredSecrets)
 
@@ -232,14 +248,9 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	}
 	// One-shot annotations are consumed only once the status that used them is stored.
-	consumed := consumedAnnotations(orig, c, resumed)
-	if sec.dropAllowance {
-		consumed = append(consumed, security.AnnotationAllowFullRestart)
-	}
-	if len(consumed) > 0 {
-		if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
-			return ctrl.Result{}, err
-		}
+	consumed := consumedAnnotations(orig, c, loss.scaleKept, resumed, sec.dropAllowance)
+	if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
+		return ctrl.Result{}, err
 	}
 	if err := errors.Join(backupsErr, gate.err, retiredErr); err != nil {
 		return ctrl.Result{}, err
@@ -250,14 +261,34 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{RequeueAfter: after}, nil
 }
 
-// restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise.
+// restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise. The replacement of a
+// member goes ahead of all of them. It also goes on next to a full restart, which would wait for ever for a pod that has lost its
+// volume. After its timeout it holds back none of them.
 func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet,
-	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote) (scaleDone, upgradeDone, resumed bool, err error) {
+	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote, loss *replaceView) (scaleDone, upgradeDone, resumed bool, err error) {
+	var busy bool
+	if c.Status.NodeReplacement == nil {
+		r.announceReplacement(c, *loss)
+	} else if busy, err = r.replaceMember(ctx, c, sts, cl, loss); err != nil {
+		return false, false, false, err
+	}
 	if c.Status.FullRestart != nil {
+		ran := restartRuns(c)
 		done, err := r.reconcileFullRestart(ctx, c, sts, token)
+		if n := c.Status.NodeReplacement; n != nil && n.Step == v1alpha1.ReplaceWaitForMember && ran && !restartRuns(c) {
+			// The wait for the new member starts now.
+			n.StartedAt = r.metaNow()
+		}
 		return done, true, false, err
 	}
-	if scaleDone, err = r.reconcileScale(ctx, c, sts, cl); err != nil {
+	if busy {
+		if u := c.Status.Upgrade; u != nil && r.frozen(c, u) {
+			reportFrozen(c, u)
+		}
+		return false, false, false, nil
+	}
+	if scaleDone, err = r.reconcileScale(ctx, c, sts, cl, loss); err != nil || loss.scaleTakenBack {
+		// After a scale-down that was taken back, the replacement is next, and no upgrade that waited for that scale-down.
 		return false, false, false, err
 	}
 	upgradeDone, resumed, err = r.upgradeBehindGate(ctx, c, sts, cl, gate)
@@ -285,7 +316,8 @@ func (r *ArcadeDBClusterReconciler) nextLook(c *v1alpha1.ArcadeDBCluster, proble
 	switch {
 	case problem != nil:
 		after = requeueCredential
-	case !done, !available(c), tls != nil && sourceProblem(tls.Reason):
+	case !done, !available(c), len(c.Status.LostMembers) > 0, c.Status.NodeReplacement != nil, tls != nil && sourceProblem(tls.Reason):
+		// Nodes are not watched either, so a lost member is looked at as often.
 		after = requeueNotReady
 	}
 	if !lookAgain.IsZero() {
@@ -317,8 +349,10 @@ func (r *ArcadeDBClusterReconciler) storeStatus(ctx context.Context, c *v1alpha1
 	return false, nil
 }
 
-// applySpec decides on the image and on TLS, and brings the owned objects in line. stored is the status as it is stored
-// after that: the writes in between store all of it, so what is still to be written is counted from them.
+// applySpec decides on the image and on TLS, and brings the owned objects in line. A lost member holds the pod template: a full
+// restart that started all the same, after an expired certificate, has recorded that it changes only the settings. stored is
+// the status as it is stored after that: the writes in between store all of it, so what is still to be written is counted from
+// them.
 func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.ArcadeDBCluster, orig *v1alpha1.ArcadeDBClusterStatus) (
 	sts *appsv1.StatefulSet, gate upgradeGate, sec securityOutcome, stored *v1alpha1.ArcadeDBClusterStatus, err error,
 ) {
@@ -349,8 +383,20 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 	switch {
 	case sec.keepTemplate:
 		keep = templateImage(live)
-	case sec.writeTemplate && gate.closed():
-		keep, sec.settingsOnly = "", true
+	case sec.writeTemplate:
+		if gate.closed() || c.Status.FullRestart.SettingsOnly {
+			keep, sec.settingsOnly = "", true
+		}
+	case gate.closed() || !replacement.HoldsTemplate(&c.Status):
+	case live == nil:
+		// Only the image can be kept. During and after a full restart the members may run a newer one than the last completed.
+		if c.Status.FullRestart == nil {
+			keep = c.Status.LastCompletedImage
+		}
+	case rollUnwritten(c):
+		sec.settingsOnly = true
+	default:
+		keep = templateImage(live)
 	}
 	sts, err = r.applyOwned(ctx, c, live, sec, keep)
 	if err == nil && sec.writeTemplate && sts.Generation != live.Generation {
@@ -428,14 +474,15 @@ func createdReplicas(c *v1alpha1.ArcadeDBCluster, pods []corev1.Pod) int32 {
 }
 
 // consumedAnnotations returns the one-shot annotations this reconcile used up:
-// the resume of a paused upgrade, the force of a scale-down that finished, and
-// the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it.
-func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, resumed bool) []string {
+// the resume of a paused upgrade, the force of a scale-down that finished, and is not kept to start again, and
+// the disruptive upgrade allowance of an upgrade that completed, unless that was a renewal, which does not need it. dropAllowance
+// is for that of a full restart.
+func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.ArcadeDBCluster, kept, resumed, dropAllowance bool) []string {
 	var keys []string
 	if resumed {
 		keys = append(keys, AnnotationResumeUpgrade)
 	}
-	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil {
+	if _, ok := c.Annotations[AnnotationForceScaleDown]; ok && orig.ScaleDown != nil && c.Status.ScaleDown == nil && !kept {
 		keys = append(keys, AnnotationForceScaleDown)
 	}
 	// One that a backup is taken for is still to come.
@@ -443,7 +490,22 @@ func consumedAnnotations(orig *v1alpha1.ArcadeDBClusterStatus, c *v1alpha1.Arcad
 		!exemptRoll(orig.SecurityRoll, orig.Upgrade.TargetRevision) {
 		keys = append(keys, AnnotationAllowDisruptiveUpgrade)
 	}
+	if dropAllowance {
+		keys = append(keys, security.AnnotationAllowFullRestart)
+	}
 	return keys
+}
+
+// reportAccess sets Degraded from what keeps the operator from asking the members, and clears it without that.
+func reportAccess(c *v1alpha1.ArcadeDBCluster, problem *accessProblem, obs []status.Observation) {
+	switch {
+	case problem != nil:
+		setDegraded(c, problem.reason, problem.message)
+	case anyUnauthorized(obs):
+		setDegraded(c, reasonUnauthorized, "a member rejected the root password from Secret "+c.Spec.CredentialsSecret)
+	default:
+		clearDegraded(c)
+	}
 }
 
 // reportDegraded keeps the transition time of a Degraded condition cleared and
@@ -454,9 +516,10 @@ func (r *ArcadeDBClusterReconciler) reportDegraded(c *v1alpha1.ArcadeDBCluster, 
 		// Cleared and set again within this reconcile is no transition.
 		cond.LastTransitionTime = prevDegraded.LastTransitionTime
 	}
-	if cond != nil && cond.Status == metav1.ConditionTrue &&
+	// The Event of a lost member comes with its entry: once, whatever else the condition says in between.
+	if cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason != reasonNodeLost &&
 		(prevDegraded == nil || prevDegraded.Status != metav1.ConditionTrue || prevDegraded.Reason != cond.Reason) {
-		r.event(c, corev1.EventTypeWarning, cond.Reason, cond.Message)
+		r.event(c, corev1.EventTypeWarning, cond.Reason, bounded(cond.Message, maxEventMessage))
 	}
 }
 
@@ -690,8 +753,8 @@ func (r *ArcadeDBClusterReconciler) applyOwned(ctx context.Context, c *v1alpha1.
 		} else {
 			// Somebody else changed it so much that only the image can be kept. The restart must not get stuck on that.
 			setTemplateImage(desired, templateImage(live))
-			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: the full restart replaces it with that of "+
-				"the spec, and only the image waits for the backup before the upgrade")
+			r.event(c, corev1.EventTypeWarning, "PodTemplateReplaced", "The pod template was changed by somebody else: to change the settings of TLS or the token, "+
+				"it is replaced with that of the spec, and only the image waits")
 		}
 	}
 	sts, err := r.applyStatefulSet(ctx, c, live, desired, keepImage, sec.writeTemplate)

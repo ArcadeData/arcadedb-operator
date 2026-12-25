@@ -25,6 +25,35 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "arcadedb-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- /* helm upgrade --reuse-values keeps the values of an older chart, which has no nodeReplacement. */}}
+{{- if (.Values.nodeReplacement | default dict).clusterRole }}
+{{- /* Named after the namespace of the release too, as two teams may use the same release name. */}}
+{{- $nodes := printf "%s-%s-nodes" (include "arcadedb-operator.fullname" .) .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $nodes }}
+  labels:
+    {{- include "arcadedb-operator.labels" . | nindent 4 }}
+rules:
+{{- include "arcadedb-operator.nodeRules" . | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $nodes }}
+  labels:
+    {{- include "arcadedb-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $nodes }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "arcadedb-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- else }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -34,6 +63,7 @@ metadata:
     {{- include "arcadedb-operator.labels" . | nindent 4 }}
 rules:
 {{- include "arcadedb-operator.rules" . | nindent 2 }}
+{{- include "arcadedb-operator.nodeRules" . | nindent 2 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

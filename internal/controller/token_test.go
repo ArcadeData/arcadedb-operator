@@ -1946,6 +1946,37 @@ var _ = Describe("Cluster token", func() {
 		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenRestored"))
 	})
 
+	It("does not count a pod that a scale-down left behind when somebody raises the replicas of the StatefulSet", func() {
+		leaveBehind(withArg(argB))
+		sts := e.sts()
+		two := int32(2)
+		sts.Spec.Replicas = &two
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		e.reconcile()
+		Expect(tokenArgs(e.sts().Spec.Template.Spec)).To(Equal([]string{argB}))
+		Expect(e.events()).NotTo(ContainSubstring("ClusterTokenRestored"))
+	})
+
+	It("scales up over a pod that is still being deleted with the token in use", func() {
+		e.create(2, withArg(argA))
+		e.settle()
+		e.expectAvailable()
+		holdDeletion(1)
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) {
+			c.Spec.Replicas = 1
+			c.Annotations["arcadedb.com/force-scale-down"] = annotationOn
+		})
+		e.settle()
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(1)))
+
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 2 })
+		for range 3 {
+			e.tick()
+		}
+		Expect(*e.sts().Spec.Replicas).To(Equal(int32(2)))
+		Expect(e.pods()[e.pod(1)].DeletionTimestamp).NotTo(BeNil())
+	})
+
 	It("puts the argument back also when the replicas of the StatefulSet were edited with it", func() {
 		running(withArg(argA))
 		whole := *e.sts().Spec.Template.DeepCopy()

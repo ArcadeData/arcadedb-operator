@@ -67,6 +67,8 @@ func Compute(c *v1alpha1.ArcadeDBCluster, obs []Observation, now time.Time) v1al
 		Upgrade:            c.Status.Upgrade,
 		PreUpgrade:         c.Status.PreUpgrade,
 		LastCompletedImage: c.Status.LastCompletedImage,
+		LostMembers:        c.Status.LostMembers,
+		NodeReplacement:    c.Status.NodeReplacement,
 		ActiveRun:          c.Status.ActiveRun,
 		TLS:                c.Status.TLS,
 		ClusterToken:       c.Status.ClusterToken,

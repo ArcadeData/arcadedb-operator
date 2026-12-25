@@ -45,7 +45,7 @@ tests:
           content:
             apiGroups: [""]
             resources: [persistentvolumeclaims]
-            verbs: [delete]
+            verbs: [delete, get]
       - contains:
           path: rules
           content:
@@ -71,7 +71,20 @@ tests:
             apiGroups: [""]
             resources: [configmaps]
             verbs: [create, get]
-  - it: gives the Role the same rules
+      # Node replacement reads these, which only a ClusterRole can grant.
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [nodes]
+            verbs: [list]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [persistentvolumes]
+            verbs: [get]
+  - it: gives the Role the same rules, without the cluster-scoped ones
     set:
       watchNamespace: team-a
     documentIndex: 0
@@ -114,7 +127,7 @@ tests:
           content:
             apiGroups: [""]
             resources: [persistentvolumeclaims]
-            verbs: [delete]
+            verbs: [delete, get]
       - contains:
           path: rules
           content:
@@ -140,3 +153,9 @@ tests:
             apiGroups: [""]
             resources: [configmaps]
             verbs: [create, get]
+      # The API server refuses a Role with rights that the installing user does not hold.
+      # With a filter, to find them also in a rule that names other resources too, which notContains does not.
+      - notExists:
+          path: rules[*].resources[?(@ == "nodes")]
+      - notExists:
+          path: rules[*].resources[?(@ == "persistentvolumes")]

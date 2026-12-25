@@ -68,13 +68,15 @@ status:
       node: worker-2                 # the value that the volume asks for
       since: "2026-12-24T10:00:00Z"
       blockedSince: null             # since when a replacement cannot start, see "The template of the new member"
+      holdEnded: false               # that has lasted longer than stepTimeout: what waits goes on
       droppedAt: null                # when the last attempt was dropped, until the next one starts
+      droppedReason: null            # with droppedMessage: what Degraded says until then
+      othersUpdated: true            # every other member runs the update revision; unset while that was never known
   nodeReplacement:                   # the replacement under way
     pod: db-1
     node: worker-2
     step: RemovePeer                 # RemovePeer, DeleteVolumes, DeletePod, WaitForMember
     startedAt: "2026-12-24T10:10:00Z"  # of the step
-    nodeKey: kubernetes.io/hostname  # with node: finds the node without the claim
     claims:                          # what may be deleted, by uid
       - {name: data-db-1, uid: ..., volume: pvc-...}
     podUID: ...                      # empty when there was no pod
@@ -103,7 +105,12 @@ Some CSI drivers use a node key of their own, for example TopoLVM. The operator 
 (chart: `nodeReplacement.nodeKeys`, a list, default empty) **(call)**. With an unknown key nothing is ever deleted.
 Keys that end in `/zone` or `/region` are refused at startup, which covers the well-known ones and those of the CSI drivers
 of the clouds: a zone without nodes would make its volumes look lost. A configured key that has the same value on two nodes
-does not name a node either: it is ignored, and `Degraded` says so with `NodeLossUnknown`.
+does not name a node either: it is ignored, and `Degraded` says so with `NodeLossUnknown`, but only when the answer is not
+certain without it. An ignored key still speaks against a loss: a node with the value asked for leaves it unknown. A node whose name is a
+value asked for keeps the volume, and a key that no node has proves nothing, so configure a key only when its driver soon
+labels a Node object that was made anew, or uses node names as values.
+One risk is accepted: with a driver whose values are not node names, and its label missing on some nodes only, a volume can
+look lost although its node exists.
 
 A `backups-<pod>` claim is judged the same way and is deleted with the data only when it is lost too. When only that one
 is lost, nothing is replaced **(call)**: both use the same storage class, so this takes a hand-made claim.
@@ -149,18 +156,27 @@ If several members are lost, the lowest ordinal goes first and the next one wait
 With `OnDelete`, a pod that is created again gets the newest template. So that a replacement is not the first member on a new
 image or on new settings, the **whole** pod template stays as it is from the moment a member is lost until the replacement is
 over, and a roll or a full restart for TLS or the token waits (`stepWaits`, `restartWaits`). The exception is a full restart
-after an expired certificate. This applies only while no upgrade is recorded and every other member runs the update revision.
+after an expired certificate, which writes only the settings of TLS and token: a held image or other change comes after the
+restart and the replacement. That is recorded when the restart starts (`fullRestart.settingsOnly`) and not judged again, as the
+new template itself ends the hold: the other members do not run it yet.
+The hold applies only while no upgrade is recorded and every other member runs the update revision.
 
 Without the second condition, the template is new already although no upgrade is recorded, as the upgrade waits for a backup
 or a scale-down. To hold it would not help, and would keep back a fix of a broken image. The new member then starts on the
 new template, as during an upgrade.
+
+Two more things are written during the hold. A roll for TLS that is recorded and not in the template yet gets its settings, as
+the status names them as those in use already. A StatefulSet that somebody deleted is created again with `lastCompletedImage`,
+except while `status.fullRestart` is set, as the members may run a newer image then.
 
 The hold must not keep back the change that would repair the cluster, so it ends in these cases:
 
 - **The replacement was dropped** (`droppedAt`): until the next attempt starts, whatever waited goes first.
 - **The replacement cannot start** by any condition above, other than the grace period or a backup or restore that runs, for
   longer than `stepTimeout`, counted from `blockedSince`. A readiness probe that fails once, one failed read of the nodes or an
-  election does not end it, because a template that is written cannot be taken back.
+  election does not end it, because a template that is written cannot be taken back. For the same reason the end is not computed
+  from the clock: a reconcile that has observed the members and still finds the block records it as `holdEnded`, and the next one
+  writes the template. So an old `blockedSince` after a time without an operator ends nothing.
   Waiting for the replacement of another member does not count either: the hold stays while any recorded replacement has not
   timed out.
 - **A full restart has failed** and the other members do not run the update revision: at once, as only a restart gets on.
@@ -175,8 +191,9 @@ other members are not touched.
 
 ## Steps
 
-**The point of no return is the first deletion of a claim that the API server accepted.** It is not passed while the step is
-`RemovePeer`, or while every recorded claim still exists with its uid and is not being deleted. Before it,
+**The point of no return is the deletion of the claim `data-<pod>`, once the API server accepted it.** That claim is deleted first.
+The point is not passed while the step is `RemovePeer`, or while this claim still exists with its uid and is not being deleted. The
+claim `backups-<pod>` does not count: a user who deletes it by hand does not open the way to the data. Before the point,
 the operator checks again, uncached, that the member is still lost, and the majority. Right before the first deletion it also
 checks that the leader does not list the peer, and goes back to `RemovePeer` if it does: the node may have returned and gone
 again while the operator was down, and the server adds a member that starts. After that point only the recorded uids count,
@@ -203,11 +220,20 @@ because the claims that prove the loss are gone; the entry in `lostMembers` goes
 
 **No progress before the point of no return.** `DeleteVolumes` is dropped after `stepTimeout` like `RemovePeer`, when no
 deletion was accepted: the majority was lost, or the API server refuses. `Degraded` says why, the grace period starts again,
-and what waits goes first, such as a change that repairs another member.
+and what waits goes first, such as a change that repairs another member. The clock before the point does not run while something
+cannot be read or judged: that says nothing about the step. When it can be read again, at most half of `stepTimeout` is given
+back, so that a read that fails now and then does not start the time again. While a read fails for ever, the replacement waits
+and holds the rest back, until somebody repairs it or turns the feature off.
 
 **The node comes back.** Before the point of no return the replacement is dropped, with the Event `NodeReplacementCancelled`.
 If the peer was removed already, the member starts on its old volume and the server adds it to the group again, as it does for
-any member that was dropped while it was down. After that point the replacement goes on.
+any member that was dropped while it was down. After that point the replacement goes on. A node that came back and went again
+gets a new grace period, also when a replacement is recorded.
+
+**The grace period is not over any more** with a replacement recorded: it started anew, as above, or `gracePeriod` was made longer.
+Before the point of no return the replacement is dropped at once, as a record would hold back everything else until then.
+`Degraded` says `NodeLost`, with that cause and the end of the period. This is the only drop that does not start the grace period
+again: `since` stays, and the next attempt starts when the period ends.
 
 **The feature is turned off midway.** The same: dropped before that point, finished after it. When the peer was removed
 already, the message says that the member is out of the group.
@@ -220,8 +246,9 @@ other members have the data and are a majority without the new one.
 **A step after that point takes longer than `stepTimeout`** **(call: no setting of its own)**. `timedOut` is set and
 `Degraded` says `NodeReplacementTimedOut`. A big database may simply need longer, so nothing is undone, and the replacement
 finishes whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and
-follow their own checks. No other member is replaced. When the member is scaled away, before or after the timeout, the record
-goes with it. A full restart stops the new member like the others: the user asked for that, or the certificate expired.
+follow their own checks. For these the new member does not count for the majority of the others while it lags, although it may be
+Ready, and it is not asked to lead: so an upgrade of three members waits for it. No other member is replaced. When the member is
+scaled away, before or after the timeout, the record goes with it. A full restart stops the new member like the others: the user asked for that, or the certificate expired.
 
 **An upgrade after the timeout** never deletes the pod of the new member while the record exists, also not after a resume,
 unless that pod cannot start. Otherwise `selectNext` would pick it as an outdated follower and start its resync again. The
@@ -229,7 +256,7 @@ upgrade restarts the other members as far as its checks allow, and waits for thi
 over it pauses, here also with `pauseOnFailure: false`, because it cannot leave out a member that it has not upgraded: the
 timeout of a step and `staysPaused` both know this case, so that it does not end with the next reconcile, nor after a run. A
 paused upgrade lets backups run. So that the user can also give the member up, a scale-down that removes it does not wait for
-an upgrade that paused on it.
+an upgrade that paused on exactly this member, also while it is lost and no replacement is recorded.
 
 **The step clock of an upgrade** does not run at `SelectPod` and `TransferLeader` while a member is lost and none of the
 cases that end the hold applies, nor during a replacement that has not timed out. It starts again when the replacement is over: `upgrade.startedAt` is
@@ -293,7 +320,8 @@ them into a template of their own:
 
 - `internal/replacement`: pure functions for "is this volume lost" (claim, volume, nodes, keys) and "may it start, and what
   is next" (status and observations). Tested without an API server.
-- `internal/controller/replace.go`: the I/O and the steps. The steps run in step 4 of the reconcile, before scale and upgrade.
+- `internal/controller/replace.go`: detection, start, conditions. `replace_steps.go`: the steps, which run in step 4 of the
+  reconcile, before scale and upgrade. `upgrade_replace.go`: the upgrade next to a replacement. `peer.go`: the removal of a peer.
 - The detection and the decision to start run before `gateUpgrade` and `reconcileSecurity`, and `lostMembers` is stored before the
   template can be written. Otherwise a new image that is already in the spec when the loss is first seen, for example after the
   operator was down, would be in the template before the hold applies.
@@ -310,6 +338,20 @@ the steps above. Three clusters: 26.12.1, 27.1.1-SNAPSHOT, and 26.12.1 with the 
 - The StatefulSet controller created the new claim at once, before the old pod was deleted.
 - With the peer removed and the claim kept, a node that came back brought the member back on its old volume, and it joined
   again by itself (26.12.1, and a mixed cluster).
+
+**Tried with the operator** on 2026-12-25, on kind with 26.12.1, a grace period of 1m and writes running (the e2e test, about 40 MB):
+
+- 47 seconds from the deletion of the Node to the new pod that stays Pending, 18 more until the operator had seen the loss. It ran on the
+  dead node itself, so it had to start elsewhere and wait for its lease.
+- After the grace period, `RemovePeer` to `DeletePod` took 2 seconds. The new member had caught up 14 seconds after its pod was
+  made, with every write acknowledged before the node stopped. No other member restarted.
+- The provisioner of kind removed the volume object and left the data on the disk of the node.
+- `Degraded` is False again from the first deletion on, while `Progressing` says `ReplacingMember`.
+- **A claim that a finalizer keeps:** the replacement waits at `DeleteVolumes`. The StatefulSet controller makes no pod while the claim
+  is being deleted, and waits longer after each try. The operator's deletion of the old pod should make it look again at
+  once (not seen here). When somebody had deleted that pod by hand before, it took 2 more minutes until the pod and its claim were made.
+- **The new pod deleted by hand while Pending**, with its claim: both are made again at once. With only its claim deleted, the claim is
+  made when something about the pod changes, here when a node could take it.
 
 Not tried: a big database, TLS, and a storage class other than the one of kind.
 
@@ -353,7 +395,9 @@ Not tried: a big database, TLS, and a storage class other than the one of kind.
 - **Two members on one node.** The spread over nodes is only preferred, so with as many nodes as members, the new member shares
   a node with another one. The loss of that node then costs the majority. The README says to keep a spare node, or to add one
   before the grace period ends.
-- **#34.** A StatefulSet that lost its token arguments would start the new member on another token. Fix #34 first.
+- **A StatefulSet that lost its token arguments** would start the new member on another token. Since #36, which fixed #34, the operator
+  puts back arguments that were changed by hand before it decides anything on the template, and does not create a deleted
+  StatefulSet without the token that its members run with. So the new member starts on the token of the others.
 
 ## Left to the builder
 
