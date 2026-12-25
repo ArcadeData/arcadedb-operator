@@ -21,12 +21,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -42,7 +44,13 @@ import (
 	"github.com/ArcadeData/arcadedb-operator/internal/tlsmaterial/tlstest"
 )
 
-const nodeKind = "Node"
+const (
+	nodeKind  = "Node"
+	claimKind = "PersistentVolumeClaim"
+
+	// wrote starts a note of a step that was stored, in done.
+	wrote = "status "
+)
 
 // replaceEnv is a tlsEnv whose members have volumes on nodes: every pod has a claim, bound to a volume of the node that
 // has the ordinal of the pod.
@@ -52,17 +60,35 @@ type replaceEnv struct {
 	inZone bool
 	// silent are the members that do not answer, although their pod runs.
 	silent map[int]bool
+	// volumeOn is the node of the volumes of a claim template, when it is not that of the member.
+	volumeOn map[string]int
 	// unreadable is the kind whose reads fail, such as "Node".
 	unreadable string
 	// reads are the kinds of the nodes, volumes and claims that the operator read.
 	reads []string
+	// done is what the operator did for a replacement, in order: the removals of a peer, the deletions, and the step in each
+	// write of the status that changes it.
+	done []string
+	// loseWrites lets the write of the status after each removal and deletion fail once, and acted is that one did.
+	loseWrites, acted bool
+	// before runs before a deletion or a write of the status reaches the API server.
+	before func(what string)
+	// refused is a deletion that the API server does not allow.
+	refused string
 }
 
 func newReplaceEnv() *replaceEnv {
 	GinkgoHelper()
-	e := &replaceEnv{tlsEnv: newTLSEnv(), silent: map[int]bool{}}
-	e.play = e.kube
+	e := &replaceEnv{tlsEnv: newTLSEnv(), silent: map[int]bool{}, volumeOn: map[string]int{}}
+	e.play, e.built = e.kube, e.watchReads
 	e.watchReads()
+	remove := e.fake.OnCall
+	e.fake.OnCall = func(call string) {
+		if strings.HasPrefix(call, "remove:") {
+			e.act(strings.ReplaceAll(call, e.name, "X"))
+		}
+		remove(call)
+	}
 	DeferCleanup(func() {
 		for name := range e.nodes() {
 			Expect(k8sClient.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})).To(Succeed())
@@ -71,13 +97,29 @@ func newReplaceEnv() *replaceEnv {
 	return e
 }
 
-func (e *replaceEnv) restartOperator() {
-	GinkgoHelper()
-	e.tlsEnv.restartOperator()
-	e.watchReads()
+func (e *replaceEnv) act(what string) {
+	e.done = append(e.done, what)
+	e.acted = true
 }
 
-// watchReads notes what both clients of the operator read of nodes, volumes and claims, and lets the unreadable fail.
+// noteStep notes the step that was stored, "" without a replacement, when it is another one than before.
+func (e *replaceEnv) noteStep(c *v1alpha1.ArcadeDBCluster) {
+	step, last := wrote, wrote
+	if n := c.Status.NodeReplacement; n != nil {
+		step += n.Step
+	}
+	for _, d := range e.done {
+		if strings.HasPrefix(d, wrote) {
+			last = d
+		}
+	}
+	if step != last {
+		e.done = append(e.done, step)
+	}
+}
+
+// watchReads notes what both clients of the operator read of nodes, volumes and claims, and lets the unreadable fail. It also
+// notes what the operator does for a replacement.
 func (e *replaceEnv) watchReads() {
 	GinkgoHelper()
 	note := func(obj runtime.Object) error {
@@ -86,7 +128,7 @@ func (e *replaceEnv) watchReads() {
 			return err
 		}
 		kind := strings.TrimSuffix(gvk.Kind, "List")
-		if !slices.Contains([]string{nodeKind, "PersistentVolume", "PersistentVolumeClaim"}, kind) {
+		if !slices.Contains([]string{nodeKind, "PersistentVolume", claimKind}, kind) {
 			return nil
 		}
 		if _, ok := obj.(*metav1.PartialObjectMetadataList); kind == nodeKind && !ok {
@@ -111,6 +153,40 @@ func (e *replaceEnv) watchReads() {
 					return err
 				}
 				return cl.List(ctx, list, opts...)
+			},
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				gvk, err := k8sClient.GroupVersionKindFor(obj)
+				if err != nil {
+					return err
+				}
+				what := "delete " + gvk.Kind + " " + strings.ReplaceAll(obj.GetName(), e.name, "X")
+				if e.before != nil {
+					e.before(what)
+				}
+				if what == e.refused {
+					return apierrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), obj.GetName(), errors.New("not now"))
+				}
+				if err := cl.Delete(ctx, obj, opts...); err != nil {
+					return err
+				}
+				e.act(what)
+				return nil
+			},
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if e.before != nil {
+					e.before("status")
+				}
+				if e.loseWrites && e.acted {
+					e.acted = false
+					return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("arcadedbclusters").GroupResource(), obj.GetName(), errors.New("lost"))
+				}
+				if err := cl.SubResource(sub).Update(ctx, obj, opts...); err != nil {
+					return err
+				}
+				if c, ok := obj.(*v1alpha1.ArcadeDBCluster); ok {
+					e.noteStep(c)
+				}
+				return nil
 			},
 		})
 	}
@@ -163,6 +239,9 @@ func (e *replaceEnv) bindClaim(template corev1.PersistentVolumeClaim, i int) {
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: template.Name + "-" + e.pod(i), Namespace: testNamespace}, Spec: template.Spec}
 	Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 	on, nodes := e.node(i), e.nodes()
+	if n, ok := e.volumeOn[template.Name]; ok {
+		on = e.node(n)
+	}
 	if !nodes[on] {
 		for name := range nodes {
 			on = name
@@ -237,7 +316,7 @@ func (e *replaceEnv) kube() {
 		}
 		ready[i] = p.Spec.NodeName != ""
 	}
-	e.joinGroup(sts)
+	e.joinGroup(sts, func(i int) bool { return ready[i] })
 	e.answer(ready)
 }
 
@@ -263,6 +342,12 @@ func (e *replaceEnv) answer(ready map[int]bool) {
 	}
 }
 
+// patient has a grace period that no spec about the time before a replacement gets to the end of.
+func patient(c *v1alpha1.ArcadeDBCluster) {
+	replacing(c)
+	c.Spec.NodeReplacement.GracePeriod.Duration = 9999 * time.Hour
+}
+
 func replacing(c *v1alpha1.ArcadeDBCluster) {
 	c.Spec.NodeReplacement = &v1alpha1.NodeReplacementSpec{Enabled: true, GracePeriod: metav1.Duration{Duration: 10 * time.Minute}}
 }
@@ -285,6 +370,58 @@ func (e *replaceEnv) lose(members ...int) {
 	}
 	e.kube()
 	e.settle()
+}
+
+// begin loses member 0, and stops once the start of its replacement is stored.
+func (e *replaceEnv) begin() {
+	GinkgoHelper()
+	e.lose(0)
+	e.now = e.now.Add(10 * time.Minute)
+	e.until("RemovePeer", e.reconcile)
+}
+
+// step is that of the replacement, "" without one.
+func (e *replaceEnv) step() string {
+	GinkgoHelper()
+	if n := e.get().Status.NodeReplacement; n != nil {
+		return n.Step
+	}
+	return ""
+}
+
+func (e *replaceEnv) until(step string, do func()) {
+	GinkgoHelper()
+	e.while(func() bool { return e.step() != step }, do)
+}
+
+func withArchives(c *v1alpha1.ArcadeDBCluster) {
+	c.Spec.Storage.BackupsSize = new(resource.MustParse("1Gi"))
+}
+
+func (e *replaceEnv) backup(name, phase string) *v1alpha1.ArcadeDBBackup {
+	GinkgoHelper()
+	b := &v1alpha1.ArcadeDBBackup{ObjectMeta: metav1.ObjectMeta{Name: e.name + "-" + name, Namespace: testNamespace},
+		Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
+	Expect(k8sClient.Create(ctx, b)).To(Succeed())
+	b.Status.Phase = phase
+	Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
+	return b
+}
+
+func (e *replaceEnv) runs() *RunReconciler {
+	return &RunReconciler{Client: k8sClient, APIReader: k8sClient, Recorder: e.rec, Endpoint: testEndpoint,
+		Arcade: func(_, _ string, _ []byte) (arcade.BackupClient, error) { return e.fake, nil }, Now: func() time.Time { return e.now }, WorkerImage: testWorker}
+}
+
+// lookAtBackup is a reconcile of the backup.
+func (e *replaceEnv) lookAtBackup(name string) *v1alpha1.ArcadeDBBackup {
+	GinkgoHelper()
+	key := types.NamespacedName{Namespace: testNamespace, Name: name}
+	_, err := (&ArcadeDBBackupReconciler{*e.runs()}).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	Expect(err).NotTo(HaveOccurred())
+	b := &v1alpha1.ArcadeDBBackup{}
+	Expect(k8sClient.Get(ctx, key, b)).To(Succeed())
+	return b
 }
 
 func (e *replaceEnv) lost() []v1alpha1.LostMember {
@@ -345,8 +482,11 @@ var _ = Describe("Node replacement", func() {
 			e.pass(6)
 			Expect(e.lost()[0].Since.Time).To(BeTemporally("==", start))
 			e.expectDegraded("NodeLost", at(start.Add(10*time.Minute)))
+			Expect(e.step()).To(BeEmpty())
 			e.pass(1)
-			e.expectDegraded("NodeLost", "is due")
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.tick()
+			e.expectDegraded("NodeLost", "is being replaced")
 			Expect(strings.Count(e.events(), "NodeLost")).To(Equal(1), e.events())
 			Expect(e.deletes()).To(BeEmpty())
 			Expect(e.claim(0)).NotTo(BeNil())
@@ -466,7 +606,7 @@ var _ = Describe("Node replacement", func() {
 			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.NodeReplacement.GracePeriod.Duration = 2 * time.Minute })
 			e.tick()
 			Expect(e.lost()[0].Since.Time).To(BeTemporally("==", start))
-			e.expectDegraded("NodeLost", "is due")
+			Expect(e.step()).To(Equal("RemovePeer"))
 		})
 
 		DescribeTable("says that it does not know, and changes nothing, while it cannot read", func(kind string) {
@@ -493,11 +633,11 @@ var _ = Describe("Node replacement", func() {
 		},
 			Entry("nodes", nodeKind),
 			Entry("volumes", "PersistentVolume"),
-			Entry("claims", "PersistentVolumeClaim"),
+			Entry("claims", claimKind),
 		)
 
 		It("replaces the lowest ordinal of two first, and holds the template for it", func() {
-			e.running(5, replacing)
+			e.running(5, patient)
 			template := e.template()
 			e.lose(3, 1)
 			Expect(e.lost()).To(HaveLen(2))
@@ -507,7 +647,7 @@ var _ = Describe("Node replacement", func() {
 			}
 			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = otherImage })
 			e.pass(12)
-			e.expectDegraded("NodeLost", "The replacement of "+e.pod(1)+" is due", e.pod(3))
+			e.expectDegraded("NodeLost", e.pod(1)+" is replaced after the grace period", e.pod(3))
 			Expect(e.template()).To(Equal(template))
 		})
 
@@ -563,7 +703,7 @@ var _ = Describe("Node replacement", func() {
 		}
 
 		DescribeTable("keeps the pod template until a replacement could not start for too long", func(what string) {
-			e.running(3, replacing, e.withTLS)
+			e.running(3, patient, e.withTLS)
 			template := e.template()
 			e.lose(1)
 			change[what]()
@@ -639,12 +779,7 @@ var _ = Describe("Node replacement", func() {
 		It("writes a fixed image at once when the others do not run the template", func() {
 			e.running(3, replacing)
 			// The image changed while a backup ran: the template has it, and no upgrade has started.
-			c := e.get()
-			b := &v1alpha1.ArcadeDBBackup{ObjectMeta: metav1.ObjectMeta{Name: e.name + "-run", Namespace: testNamespace},
-				Spec: v1alpha1.ArcadeDBBackupSpec{ClusterRef: e.name}}
-			Expect(k8sClient.Create(ctx, b)).To(Succeed())
-			b.Status.Phase = v1alpha1.PhaseRunning
-			Expect(k8sClient.Status().Update(ctx, b)).To(Succeed())
+			c, b := e.get(), e.backup("run", v1alpha1.PhaseRunning)
 			c.Status.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
 			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Image = "arcadedata/arcadedb:broken" })
@@ -816,7 +951,7 @@ var _ = Describe("Node replacement", func() {
 		})
 
 		It("lets the full restart after an expired certificate change the settings only", func() {
-			e.running(3, replacing, e.withTLS)
+			e.running(3, patient, e.withTLS)
 			e.lose(1)
 			e.edit(image)
 			change["resources"]()
@@ -861,6 +996,19 @@ var _ = Describe("Node replacement", func() {
 			Expect(f.Step).To(Equal(v1alpha1.FullRestartStarting))
 			Expect(f.Revision).To(Equal(revision))
 			Expect(e.lost()).To(HaveLen(1))
+
+			By("a replacement, which ends the restart and then the hold")
+			e.edit(replacing)
+			e.until("RemovePeer", e.tick)
+			e.until("", func() {
+				held("while the member is replaced")
+				e.tick()
+			})
+			e.settle()
+			Expect(e.get().Status.FullRestart).To(BeNil())
+			Expect(e.lost()).To(BeEmpty())
+			Expect(templateImage(e.sts())).To(Equal(otherImage))
+			Expect(e.get().Status.LastCompletedImage).To(Equal(otherImage))
 		})
 
 		It("writes the whole template for a full restart that was started before the member was lost", func() {
@@ -890,23 +1038,13 @@ var _ = Describe("Node replacement", func() {
 		})
 
 		It("lets the backup before an upgrade wait, without an end to its time", func() {
-			e.running(3, replacing)
+			e.running(3, patient)
 			e.lose(1)
 			e.edit(withGate)
 			e.settle()
 			p := e.get().Status.PreUpgrade
 			Expect(p).NotTo(BeNil())
-			br := &ArcadeDBBackupReconciler{RunReconciler{Client: k8sClient, APIReader: k8sClient, Recorder: e.rec, Endpoint: testEndpoint,
-				Arcade: func(_, _ string, _ []byte) (arcade.BackupClient, error) { return e.fake, nil }, Now: func() time.Time { return e.now }, WorkerImage: testWorker}}
-			key := types.NamespacedName{Namespace: testNamespace, Name: p.BackupName}
-			look := func() *v1alpha1.ArcadeDBBackup {
-				GinkgoHelper()
-				_, err := br.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-				Expect(err).NotTo(HaveOccurred())
-				b := &v1alpha1.ArcadeDBBackup{}
-				Expect(k8sClient.Get(ctx, key, b)).To(Succeed())
-				return b
-			}
+			look := func() *v1alpha1.ArcadeDBBackup { return e.lookAtBackup(p.BackupName) }
 			for range 5 {
 				e.pass(5)
 				b := look()
@@ -922,6 +1060,576 @@ var _ = Describe("Node replacement", func() {
 			e.settle()
 			b := look()
 			Expect(b.Status.Conditions[0].Reason).NotTo(Equal("WaitingForNodeReplacement"))
+		})
+	})
+
+	Context("steps", func() {
+		removed, volumes, gone, started := "remove:X-1:X-0", "delete PersistentVolumeClaim data-X-0", "delete Pod X-0", "status RemovePeer"
+		deleting := wrote + "DeleteVolumes"
+		archives := "delete PersistentVolumeClaim backups-X-0"
+		// others are the pods of the members that are not replaced, which nobody may touch.
+		others := func() map[string]types.UID {
+			uids := map[string]types.UID{}
+			for name, p := range e.pods() {
+				if name != e.pod(0) {
+					uids[name] = p.UID
+				}
+			}
+			return uids
+		}
+
+		It("takes them in order, and leaves the other members and the pod template alone", func() {
+			e.running(3, replacing)
+			before, template, old := others(), e.template(), e.claim(0)
+			counted := func() (counts []float64) {
+				for _, action := range []string{"replace_member", "remove_peer", "delete_pvc", "delete_pod"} {
+					counts = append(counts, testutil.ToFloat64(actionsTotal.WithLabelValues(action)))
+				}
+				return counts
+			}
+			counters := counted()
+			e.begin()
+			Expect(e.done).To(Equal([]string{started}))
+			n := e.get().Status.NodeReplacement
+			Expect(n.Pod).To(Equal(e.pod(0)))
+			Expect(n.Node).To(Equal(e.node(0)))
+			Expect(n.NodeKey).To(Equal(corev1.LabelHostname))
+			Expect(n.Claims).To(Equal([]v1alpha1.LostClaim{{Name: "data-" + e.pod(0), UID: old.UID, Volume: old.Spec.VolumeName}}))
+			Expect(n.PodUID).To(Equal(e.pods()[e.pod(0)].UID))
+			Expect(n.OthersUpdated).To(HaveValue(BeTrue()))
+
+			e.until("WaitForMember", func() {
+				e.reconcile()
+				Expect(e.condition("Progressing").Reason).To(Equal("ReplacingMember"))
+				Expect(e.condition("Progressing").Message).To(And(ContainSubstring(e.pod(0)), ContainSubstring(e.step())))
+			})
+			e.until("", e.tick)
+			Expect(e.done).To(Equal([]string{started, removed, deleting, volumes, "status DeletePod", gone, "status WaitForMember", wrote}))
+			for i, now := range counted() {
+				Expect(now-counters[i]).To(Equal(1.0), "%d", i)
+			}
+			Expect(others()).To(Equal(before))
+			Expect(e.template()).To(Equal(template))
+			Expect(e.claim(0).UID).NotTo(Equal(old.UID))
+			Expect(podIsReady(e.pods()[e.pod(0)])).To(BeTrue())
+			Expect(e.lost()).To(BeEmpty())
+			for _, reason := range []string{"NodeLost", "NodeReplacementStarted", "RemovePeer", "DeletePVC", "DeletePod", "MemberReplaced"} {
+				Expect(strings.Count(e.events(), " "+reason+" ")).To(Equal(1), reason+": "+e.events())
+			}
+			Expect(e.events()).To(MatchRegexp("DeletePVC [^|]*" + old.Spec.VolumeName))
+			pv := &corev1.PersistentVolume{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: old.Spec.VolumeName}, pv)).To(Succeed())
+			Expect(pv.DeletionTimestamp.IsZero()).To(BeTrue())
+			e.settle()
+			Expect(e.condition("Progressing").Reason).To(Equal("AsExpected"))
+			e.expectDegraded("AsExpected")
+		})
+
+		DescribeTable("repeats a step that may have been taken", func(prepare func(), kubeInBetween bool) {
+			e.running(3, replacing, withArchives)
+			before, template, old := others(), e.template(), e.claim(0)
+			e.lose(0)
+			e.now = e.now.Add(10 * time.Minute)
+			prepare()
+			step := e.reconcile
+			if kubeInBetween {
+				step = e.tick
+			}
+			e.until("RemovePeer", step)
+			e.until("WaitForMember", step)
+			e.until("", e.tick)
+			e.stopAfterWrite, e.loseWrites = false, false
+			e.settle()
+			count := func(what string) int {
+				return len(slices.DeleteFunc(slices.Clone(e.done), func(d string) bool { return d != what }))
+			}
+			Expect(count(volumes)).To(Equal(1), "%v", e.done)
+			Expect(count(archives)).To(Equal(1), "%v", e.done)
+			if kubeInBetween {
+				// The old pod may have got the new volume, and a node with it.
+				Expect(count(gone)).To(BeNumerically("<=", 1), "%v", e.done)
+			} else {
+				Expect(count(gone)).To(Equal(1), "%v", e.done)
+			}
+			Expect(others()).To(Equal(before))
+			Expect(e.template()).To(Equal(template))
+			Expect(e.claim(0).UID).NotTo(Equal(old.UID))
+			Expect(podIsReady(e.pods()[e.pod(0)])).To(BeTrue())
+			Expect(e.lost()).To(BeEmpty())
+			e.expectDegraded("AsExpected")
+		},
+			Entry("after a stop at every write", func() { e.stopAfterWrite = true }, false),
+			Entry("after a stop at every write, with Kubernetes at work in between", func() { e.stopAfterWrite = true }, true),
+			Entry("after a lost write of the status", func() { e.loseWrites = true }, false),
+			Entry("after a lost write of the status, with Kubernetes at work in between", func() { e.loseWrites = true }, true),
+		)
+
+		It("deletes the second claim after a stop between the two, whatever became of the node", func() {
+			e.running(3, replacing, withArchives)
+			e.begin()
+			e.until("DeleteVolumes", e.reconcile)
+			e.stopAfterWrite = true
+			e.reconcile()
+			e.stopAfterWrite = false
+			Expect(e.claim(0)).To(BeNil())
+			Expect(e.done[len(e.done)-1]).To(Equal(volumes))
+			e.returnNode(0)
+			e.reconcile()
+			Expect(e.done[len(e.done)-2:]).To(Equal([]string{archives, "status DeletePod"}))
+		})
+
+		It("deletes only the claim whose node is gone", func() {
+			e.volumeOn["backups"] = 1
+			e.running(3, replacing, withArchives)
+			e.begin()
+			e.until("", e.tick)
+			Expect(e.done).To(ContainElement(volumes))
+			Expect(e.done).NotTo(ContainElement(archives))
+		})
+
+		It("leaves a claim with another uid alone", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.until("DeleteVolumes", e.reconcile)
+			var other types.UID
+			e.before = func(what string) {
+				if what == volumes && other == "" {
+					Expect(k8sClient.Delete(ctx, e.claim(0))).To(Succeed())
+					e.kube()
+					other = e.claim(0).UID
+				}
+			}
+			e.until("", e.tick)
+			Expect(other).NotTo(BeEmpty())
+			Expect(e.claim(0).UID).To(Equal(other))
+			Expect(e.done).NotTo(ContainElement(volumes))
+		})
+
+		It("leaves a pod with another uid alone", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.until("DeletePod", e.reconcile)
+			Expect(k8sClient.Delete(ctx, e.pods()[e.pod(0)], client.GracePeriodSeconds(0))).To(Succeed())
+			uid := e.createPod(e.sts(), 0).UID
+			e.until("WaitForMember", e.reconcile)
+			Expect(e.pods()[e.pod(0)].UID).To(Equal(uid))
+			e.until("", e.tick)
+			Expect(e.done).NotTo(ContainElement(gone))
+		})
+
+		It("leaves the pod alone when it gets a node between the read and the delete", func() {
+			e.running(3, replacing)
+			e.begin()
+			uid := e.pods()[e.pod(0)].UID
+			e.until("DeletePod", e.reconcile)
+			tried := 0
+			e.before = func(what string) {
+				if what == gone {
+					tried++
+					e.kube()
+					Expect(e.pods()[e.pod(0)].Spec.NodeName).NotTo(BeEmpty())
+				}
+			}
+			e.until("", e.tick)
+			Expect(tried).To(Equal(1))
+			Expect(e.pods()[e.pod(0)].UID).To(Equal(uid))
+			Expect(e.done).NotTo(ContainElement(gone))
+		})
+
+		It("removes the peer again when it is back in the group before the first deletion", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.until("DeleteVolumes", e.reconcile)
+			e.fake.Lock()
+			e.fake.Members[e.pod(0)] = &arcade.Member{PeerID: e.pod(0), LeaderID: e.pod(1)}
+			e.listPeers()
+			e.fake.Unlock()
+			e.reconcile()
+			Expect(e.step()).To(Equal("RemovePeer"))
+			Expect(e.claim(0)).NotTo(BeNil())
+			e.until("", e.tick)
+			Expect(e.done[:6]).To(Equal([]string{started, removed, deleting, started, removed, deleting}))
+		})
+
+		It("asks for no removal of a member that never joined", func() {
+			e.running(3, replacing)
+			e.lose(0)
+			e.fake.Lock()
+			delete(e.fake.Members, e.pod(0))
+			e.listPeers()
+			e.fake.Unlock()
+			e.now = e.now.Add(10 * time.Minute)
+			e.until("RemovePeer", e.reconcile)
+			e.until("", e.tick)
+			Expect(e.done[:3]).To(Equal([]string{started, deleting, volumes}))
+		})
+
+		// Each of these keeps a step from being taken. The function that comes back takes it away again.
+		obstacles := map[string]func() func(){
+			"the majority is lost": func() func() {
+				e.silent[2] = true
+				e.kube()
+				return func() { e.silent[2] = false; e.kube() }
+			},
+			"the leader does not list a Ready member": func() func() {
+				e.fake.Lock()
+				defer e.fake.Unlock()
+				m := e.fake.Members[e.pod(1)]
+				m.Peers = slices.DeleteFunc(slices.Clone(m.Peers), func(p arcade.Peer) bool { return p.ID == e.pod(2) })
+				return e.kube
+			},
+			"the list of the leader proves nothing": func() func() {
+				e.fake.Lock()
+				defer e.fake.Unlock()
+				e.fake.Members[e.pod(1)].Peers = nil
+				return e.kube
+			},
+			"the node is back": func() func() {
+				e.returnNode(0)
+				return func() {
+					e.loseNode(0)
+					by := e.now
+					for e.now.Before(by.Add(9 * time.Minute)) {
+						e.now = e.now.Add(time.Minute)
+						e.reconcile()
+					}
+					Expect(e.claim(0)).NotTo(BeNil(), "the grace period counts anew")
+					e.now = e.now.Add(2 * time.Minute)
+				}
+			},
+			"the pod has a node": func() func() {
+				p := e.pods()[e.pod(0)]
+				Expect(k8sClient.SubResource("binding").Create(ctx, p, &corev1.Binding{Target: corev1.ObjectReference{Kind: nodeKind, Name: e.node(1)}})).To(Succeed())
+				return nil
+			},
+			"the nodes cannot be read": func() func() {
+				e.unreadable = nodeKind
+				return func() { e.unreadable = "" }
+			},
+			"the claims cannot be read": func() func() {
+				e.unreadable = claimKind
+				return func() { e.unreadable = "" }
+			},
+			"it is turned off": func() func() {
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.NodeReplacement.Enabled = false })
+				return func() {
+					e.edit(replacing)
+					e.reconcile()
+					Expect(e.claim(0)).NotTo(BeNil(), "the grace period counts anew")
+					e.now = e.now.Add(11 * time.Minute)
+				}
+			},
+			"a run holds the cluster": func() func() {
+				b := e.backup("run", v1alpha1.PhaseRunning)
+				c := e.get()
+				c.Status.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
+				Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+				return func() { Expect(k8sClient.Delete(ctx, b)).To(Succeed()) }
+			},
+			"a full restart is under way": func() func() {
+				c := e.get()
+				c.Status.FullRestart = &v1alpha1.FullRestartState{Kind: kindTemplate, Step: v1alpha1.FullRestartStarting,
+					Revision: e.sts().Status.UpdateRevision, StartedAt: metav1.NewTime(e.now)}
+				Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+				return func() {
+					c := e.get()
+					c.Status.FullRestart = nil
+					Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+				}
+			},
+		}
+		blocked := append(make([]any, 0, 1+2*len(obstacles)), func(step, what string) {
+			e.running(3, replacing, withArchives)
+			e.begin()
+			e.until(step, e.reconcile)
+			clear := obstacles[what]()
+			taken := slices.Clone(e.done)
+			for range 3 {
+				e.reconcile()
+			}
+			Expect(e.done).To(Equal(taken))
+			Expect(e.claim(0)).To(HaveValue(HaveField("DeletionTimestamp", BeNil())))
+			Expect(e.pods()).To(HaveKey(e.pod(0)))
+			Expect(e.step()).To(Equal(step))
+			if clear != nil {
+				clear()
+				e.until("", e.tick)
+				Expect(e.done).To(ContainElements(removed, volumes, archives))
+			}
+		})
+		for _, step := range []string{"RemovePeer", "DeleteVolumes"} {
+			for _, what := range slices.Sorted(maps.Keys(obstacles)) {
+				blocked = append(blocked, Entry("at "+step+", while "+what, step, what))
+			}
+		}
+		DescribeTable("does not go on", blocked...)
+
+		It("does nothing in the reconcile that creates a missing StatefulSet", func() {
+			e.running(3, replacing)
+			e.begin()
+			Expect(k8sClient.Delete(ctx, e.sts())).To(Succeed())
+			e.reconcile()
+			Expect(e.sts()).NotTo(BeNil())
+			Expect(e.done).To(Equal([]string{started}))
+		})
+
+		It("forgets the second claim when its node is back before the first deletion, and stores that first", func() {
+			e.volumeOn["backups"] = 3
+			e.returnNode(3)
+			e.running(3, replacing, withArchives)
+			e.loseNode(3)
+			e.begin()
+			Expect(e.get().Status.NodeReplacement.Claims).To(HaveLen(2))
+			e.until("DeleteVolumes", e.reconcile)
+			e.returnNode(3)
+			e.reconcile()
+			Expect(e.claim(0)).NotTo(BeNil())
+			Expect(e.get().Status.NodeReplacement.Claims).To(HaveLen(1))
+			e.until("", e.tick)
+			Expect(e.done).NotTo(ContainElement(archives))
+		})
+
+		It("does not take a deletion of the second claim by somebody else for its own", func() {
+			e.running(3, replacing, withArchives)
+			e.begin()
+			e.until("DeleteVolumes", e.reconcile)
+			key := metav1.ObjectMeta{Name: "backups-" + e.pod(0), Namespace: testNamespace}
+			Expect(k8sClient.Delete(ctx, &corev1.PersistentVolumeClaim{ObjectMeta: key})).To(Succeed())
+			e.returnNode(0)
+			for range 3 {
+				e.reconcile()
+			}
+			Expect(e.claim(0)).To(HaveValue(HaveField("DeletionTimestamp", BeNil())))
+		})
+
+		It("deletes nothing else while the deletion of the first claim is refused", func() {
+			e.running(3, replacing, withArchives)
+			e.begin()
+			e.refused = volumes
+			e.until("DeleteVolumes", e.reconcile)
+			taken := slices.Clone(e.done)
+			for range 3 {
+				e.reconcile()
+			}
+			Expect(e.done).To(Equal(taken))
+			Expect(e.condition("Progressing").Message).To(ContainSubstring("not now"))
+			e.refused = ""
+			e.until("", e.tick)
+			Expect(e.done).To(ContainElements(volumes, archives))
+		})
+
+		It("waits for a claim that a finalizer keeps, with the pod", func() {
+			e.running(3, replacing)
+			e.begin()
+			pvc := e.claim(0)
+			pvc.Finalizers = []string{"example.com/keep"}
+			Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+			e.until("DeleteVolumes", e.reconcile)
+			for range 3 {
+				e.reconcile()
+			}
+			Expect(e.step()).To(Equal("DeleteVolumes"))
+			Expect(e.condition("Progressing").Message).To(ContainSubstring("data-" + e.pod(0)))
+			Expect(e.pods()).To(HaveKey(e.pod(0)))
+			pvc = e.claim(0)
+			pvc.Finalizers = nil
+			Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+			e.until("", e.tick)
+			Expect(strings.Count(e.events(), " DeletePVC ")).To(Equal(1), e.events())
+		})
+
+		// member changes what the new member and the leader say.
+		member := func(change func(m, leader *arcade.Member)) {
+			e.fake.Lock()
+			defer e.fake.Unlock()
+			change(e.fake.Members[e.pod(0)], e.fake.Members[e.pod(1)])
+		}
+		DescribeTable("ends only when the new member", func(without, with func(m, leader *arcade.Member)) {
+			e.running(3, replacing, func(c *v1alpha1.ArcadeDBCluster) { c.Spec.UpgradePolicy.MaxLag = 5 })
+			e.begin()
+			e.until("WaitForMember", e.reconcile)
+			e.kube()
+			ready := func(status corev1.ConditionStatus) {
+				p := e.pods()[e.pod(0)]
+				p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+				Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+			}
+			if without == nil {
+				ready(corev1.ConditionFalse)
+			} else {
+				member(without)
+			}
+			for range 3 {
+				e.reconcile()
+			}
+			Expect(e.step()).To(Equal("WaitForMember"))
+			Expect(e.events()).NotTo(ContainSubstring("MemberReplaced"))
+			if with == nil {
+				ready(corev1.ConditionTrue)
+			} else {
+				member(with)
+			}
+			e.until("", e.reconcile)
+			Expect(e.events()).To(ContainSubstring("MemberReplaced"))
+		},
+			Entry("is Ready", nil, nil),
+			Entry("is listed by the leader",
+				func(_, l *arcade.Member) { l.Peers = []arcade.Peer{{ID: l.PeerID}} },
+				func(m, l *arcade.Member) { l.Peers = []arcade.Peer{{ID: l.PeerID}, {ID: m.PeerID}} }),
+			Entry("follows that leader",
+				func(m, _ *arcade.Member) { m.LeaderID = "" },
+				func(m, l *arcade.Member) { m.LeaderID = l.PeerID }),
+			Entry("has caught up",
+				func(m, _ *arcade.Member) { m.LeaderCommitIndex = 6 },
+				func(m, _ *arcade.Member) { m.AppliedIndex = 1 }),
+		)
+
+		waiting := func(reason string) func(p *corev1.Pod) {
+			return func(p *corev1.Pod) {
+				p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: p.Spec.Containers[0].Name,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}}
+			}
+		}
+		DescribeTable("lets a fixed template reach a new pod that cannot start", func(state func(p *corev1.Pod), old, deleted bool) {
+			e.running(3, replacing)
+			e.begin()
+			e.until("WaitForMember", e.reconcile)
+			before := others()
+			p := e.createPod(e.sts(), 0)
+			if old {
+				p.Labels["controller-revision-hash"] = "rev-of-before"
+				Expect(k8sClient.Update(ctx, p)).To(Succeed())
+			}
+			state(p)
+			Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+			taken := len(e.done)
+			for range 2 {
+				e.reconcile()
+			}
+			if deleted {
+				Expect(e.done[taken:]).To(Equal([]string{gone}))
+			} else {
+				Expect(e.done[taken:]).To(BeEmpty())
+				Expect(e.pods()[e.pod(0)].UID).To(Equal(p.UID))
+			}
+			Expect(e.step()).To(Equal("WaitForMember"))
+			Expect(others()).To(Equal(before))
+		},
+			Entry("ImagePullBackOff", waiting("ImagePullBackOff"), true, true),
+			Entry("CrashLoopBackOff", waiting("CrashLoopBackOff"), true, true),
+			Entry("Unschedulable", func(p *corev1.Pod) {
+				p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}
+			}, true, true),
+			Entry("but not one that runs", func(p *corev1.Pod) {
+				p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: p.Spec.Containers[0].Name, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+			}, true, false),
+			Entry("nor one that has that template", waiting("ImagePullBackOff"), false, false),
+		)
+
+		It("replaces the second of two lost members once the first is over", func() {
+			e.running(5, replacing)
+			e.lose(1, 0)
+			e.now = e.now.Add(10 * time.Minute)
+			e.until("RemovePeer", e.reconcile)
+			Expect(e.get().Status.NodeReplacement.Pod).To(Equal(e.pod(0)))
+			e.until("WaitForMember", e.reconcile)
+			for range 3 {
+				// Not caught up yet: its pod is not there.
+				e.reconcile()
+			}
+			Expect(e.get().Status.NodeReplacement.Pod).To(Equal(e.pod(0)))
+			e.until("", e.tick)
+			e.until("RemovePeer", e.tick)
+			Expect(e.get().Status.NodeReplacement.Pod).To(Equal(e.pod(1)))
+			e.until("", e.tick)
+			e.settle()
+			at := func(what string) int { return slices.Index(e.done, what) }
+			Expect(at(wrote)).To(BeNumerically("<", at("delete PersistentVolumeClaim data-X-1")), "%v", e.done)
+			Expect(at(wrote)).To(BeNumerically("<", slices.IndexFunc(e.done, func(d string) bool { return strings.HasPrefix(d, "remove:") && strings.HasSuffix(d, "X-1") })))
+			Expect(e.lost()).To(BeEmpty())
+			e.expectDegraded("AsExpected")
+		})
+
+		It("starts at the same time as a run only once", func() {
+			e.running(3, replacing)
+			e.lose(0)
+			b := e.backup("run", v1alpha1.PhasePending)
+			ref := v1alpha1.RunRef{Kind: kindBackup, Name: b.Name, UID: b.UID}
+			runs := e.runs()
+
+			By("the run is first")
+			e.now = e.now.Add(10 * time.Minute)
+			e.before = func(what string) {
+				if what == "status" {
+					e.before = nil
+					Expect(runs.claimRun(ctx, e.get(), ref)).To(BeTrue())
+				}
+			}
+			e.reconcile()
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.get().Status.ActiveRun).To(HaveValue(Equal(ref)))
+			Expect(runs.releaseRun(ctx, e.get(), ref)).To(Succeed())
+
+			By("the replacement is first")
+			stale := e.get()
+			e.until("RemovePeer", e.reconcile)
+			_, err := runs.claimRun(ctx, stale, ref)
+			Expect(apierrors.IsConflict(err)).To(BeTrue(), "%v", err)
+			Expect(e.get().Status.ActiveRun).To(BeNil())
+		})
+
+		It("waits for a run that is under way, and goes ahead of one that is pending", func() {
+			e.running(3, replacing, func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.Backup = &v1alpha1.BackupDefaults{Destination: v1alpha1.S3Destination{Bucket: "b", CredentialsSecretRef: "keys"}}
+			})
+			first := e.backup("first", v1alpha1.PhaseRunning)
+			ref := v1alpha1.RunRef{Kind: kindBackup, Name: first.Name, UID: first.UID}
+			c := e.get()
+			c.Status.ActiveRun = &ref
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			second := e.backup("second", v1alpha1.PhasePending)
+			look := func() string {
+				GinkgoHelper()
+				b := e.lookAtBackup(second.Name)
+				Expect(b.Status.Phase).To(Equal(v1alpha1.PhasePending))
+				return b.Status.Conditions[0].Reason
+			}
+			e.lose(0)
+			e.pass(12)
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.done).To(BeEmpty())
+			e.expectDegraded("NodeLost", first.Name)
+			Expect(look()).To(Equal("WaitingForRun"))
+
+			By("the end of the first")
+			Expect(e.runs().releaseRun(ctx, e.get(), ref)).To(Succeed())
+			first.Status.Phase = v1alpha1.PhaseSucceeded
+			Expect(k8sClient.Status().Update(ctx, first)).To(Succeed())
+			Expect(look()).To(Equal("WaitingForNodeReplacement"))
+			e.until("RemovePeer", e.reconcile)
+			for _, step := range []string{"DeleteVolumes", "DeletePod", "WaitForMember"} {
+				Expect(look()).To(Equal("WaitingForNodeReplacement"))
+				e.until(step, e.reconcile)
+			}
+			Expect(look()).To(Equal("WaitingForNodeReplacement"))
+			e.until("", e.tick)
+			e.settle()
+			reason, msg := runBlocked(e.get(), v1alpha1.RunRef{Kind: kindBackup, Name: second.Name, UID: second.UID})
+			Expect(reason).To(BeEmpty(), msg)
+		})
+
+		It("lets pending runs go on when the member that waited for a run is not lost any more", func() {
+			e.running(3, replacing)
+			first := e.backup("first", v1alpha1.PhaseRunning)
+			c := e.get()
+			c.Status.ActiveRun = &v1alpha1.RunRef{Kind: kindBackup, Name: first.Name, UID: first.UID}
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			e.lose(0)
+			e.pass(12)
+			Expect(e.condition("Progressing").Reason).To(Equal("ReplacingMember"))
+			e.returnNode(0)
+			e.settle()
+			Expect(e.condition("Progressing").Reason).To(Equal("AsExpected"))
 		})
 	})
 

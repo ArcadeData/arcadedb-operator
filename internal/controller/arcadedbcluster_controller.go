@@ -93,7 +93,7 @@ type ArcadeDBClusterReconciler struct {
 // - arcadedbclusters: watched and read; patch removes one-shot annotations. Never created, updated or deleted.
 // - arcadedbclusters/finalizers update: SetControllerReference sets blockOwnerDeletion on the owned
 //   objects, which the OwnerReferencesPermissionEnforcement admission plugin checks against this verb.
-// - pods: read uncached (get, list) and deleted for an upgrade; never watched.
+// - pods: read uncached (get, list) and deleted, for an upgrade, a full restart and a member that is replaced; never watched.
 // - persistentvolumeclaims: read, to find the volume of a member that has no node, and deleted: after a scale-down with
 //   pvcRetention Delete, and when the volume was lost with its node.
 // - persistentvolumes: read, to tell whether that volume was on a node that is gone. Never deleted.
@@ -224,7 +224,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	var scaleDone, upgradeDone, resumed bool
 	// The stored status may still let a run start next to a recorded change: the one that ends that goes first.
 	if !waitsForLostToken(orig) {
-		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token); err != nil {
+		if scaleDone, upgradeDone, resumed, err = r.restartScaleOrUpgrade(ctx, c, sts, cl, gate, sec.token, loss); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -261,12 +261,25 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{RequeueAfter: after}, nil
 }
 
-// restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise.
+// restartScaleOrUpgrade runs the full restart while one is recorded, and the scale and the upgrade otherwise. The replacement of a
+// member goes ahead of all of them, but stands still while a full restart is under way: nobody has a majority then.
 func (r *ArcadeDBClusterReconciler) restartScaleOrUpgrade(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet,
-	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote) (scaleDone, upgradeDone, resumed bool, err error) {
+	cl arcade.ArcadeClient, gate upgradeGate, token *restartNote, loss replaceView) (scaleDone, upgradeDone, resumed bool, err error) {
+	var busy bool
+	switch {
+	case c.Status.NodeReplacement == nil:
+		r.announceReplacement(c, loss)
+	case !restartRuns(c):
+		if busy, err = r.replaceMember(ctx, c, sts, cl, loss); err != nil {
+			return false, false, false, err
+		}
+	}
 	if c.Status.FullRestart != nil {
 		done, err := r.reconcileFullRestart(ctx, c, sts, token)
 		return done, true, false, err
+	}
+	if busy {
+		return false, false, false, nil
 	}
 	if scaleDone, err = r.reconcileScale(ctx, c, sts, cl); err != nil {
 		return false, false, false, err
@@ -296,7 +309,7 @@ func (r *ArcadeDBClusterReconciler) nextLook(c *v1alpha1.ArcadeDBCluster, proble
 	switch {
 	case problem != nil:
 		after = requeueCredential
-	case !done, !available(c), len(c.Status.LostMembers) > 0, tls != nil && sourceProblem(tls.Reason):
+	case !done, !available(c), len(c.Status.LostMembers) > 0, c.Status.NodeReplacement != nil, tls != nil && sourceProblem(tls.Reason):
 		// Nodes are not watched either, so a lost member is looked at as often.
 		after = requeueNotReady
 	}

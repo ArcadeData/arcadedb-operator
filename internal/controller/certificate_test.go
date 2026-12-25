@@ -99,6 +99,8 @@ type tlsEnv struct {
 	log []string
 	// play is what the rest of Kubernetes does after a reconcile: kube, unless an env that is built on this one has its own.
 	play func()
+	// built is what such an env adds to the clients of every new operator.
+	built func()
 }
 
 func newTLSEnv() *tlsEnv {
@@ -222,6 +224,9 @@ func (e *tlsEnv) restartOperator() {
 		Client: cached, APIReader: uncached, Scheme: k8sClient.Scheme(), Recorder: e.rec,
 		Arcade:   func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return e.fake, nil },
 		Endpoint: testEndpoint, Now: func() time.Time { return e.now },
+	}
+	if e.built != nil {
+		e.built()
 	}
 }
 
@@ -446,7 +451,7 @@ func (e *tlsEnv) kube() {
 			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
 		}
 	}
-	e.joinGroup(sts)
+	e.joinGroup(sts, func(int) bool { return true })
 }
 
 // observeTemplate gives the StatefulSet the revision of its pod template, as its controller does. It is nil when there is none.
@@ -478,7 +483,9 @@ func (e *tlsEnv) createPod(sts *appsv1.StatefulSet, i int) *corev1.Pod {
 		Spec:       *sts.Spec.Template.Spec.DeepCopy(),
 	}
 	p.Labels["controller-revision-hash"] = sts.Status.UpdateRevision
-	p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "data"})
+	for _, template := range sts.Spec.VolumeClaimTemplates {
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: template.Name})
+	}
 	Expect(k8sClient.Create(ctx, p)).To(Succeed())
 	return p
 }
@@ -489,8 +496,8 @@ func (e *tlsEnv) setReady(p *corev1.Pod) {
 	Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
 }
 
-// joinGroup makes a member of the Raft group for every pod of the StatefulSet.
-func (e *tlsEnv) joinGroup(sts *appsv1.StatefulSet) {
+// joinGroup makes a member of the Raft group for every pod of the StatefulSet that runs, by its ordinal.
+func (e *tlsEnv) joinGroup(sts *appsv1.StatefulSet, runs func(i int) bool) {
 	e.fake.Lock()
 	defer e.fake.Unlock()
 	defer e.listPeers()
@@ -504,7 +511,7 @@ func (e *tlsEnv) joinGroup(sts *appsv1.StatefulSet) {
 		leader = e.pod(0)
 	}
 	for i := range int(*sts.Spec.Replicas) {
-		if e.fake.Members[e.pod(i)] == nil {
+		if e.fake.Members[e.pod(i)] == nil && runs(i) {
 			e.fake.Members[e.pod(i)] = &arcade.Member{PeerID: e.pod(i), LeaderID: leader, IsLeader: e.pod(i) == leader, Capabilities: []string{"capability"}}
 		}
 	}

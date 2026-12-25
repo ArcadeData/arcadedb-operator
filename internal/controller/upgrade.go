@@ -603,7 +603,12 @@ func (v *upgradeView) allReady() bool {
 // member is Ready, within maxLag of the leader and reports its capabilities.
 func (v *upgradeView) settled(c *v1alpha1.ArcadeDBCluster, name string) bool {
 	p := v.live(name)
-	if p == nil || v.revision(p) != v.target || !podIsReady(p) {
+	return p != nil && v.revision(p) == v.target && v.caughtUp(c, name)
+}
+
+// caughtUp is settled without the revision.
+func (v *upgradeView) caughtUp(c *v1alpha1.ArcadeDBCluster, name string) bool {
+	if p := v.live(name); p == nil || !podIsReady(p) {
 		return false
 	}
 	m := memberOf(c, name)
