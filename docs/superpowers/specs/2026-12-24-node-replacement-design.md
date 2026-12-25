@@ -231,6 +231,11 @@ If the peer was removed already, the member starts on its old volume and the ser
 any member that was dropped while it was down. After that point the replacement goes on. A node that came back and went again
 gets a new grace period, also when a replacement is recorded.
 
+**The grace period is not over any more** with a replacement recorded: it started anew, as above, or `gracePeriod` was made longer.
+Before the point of no return the replacement is dropped at once, as a record would hold back everything else until then.
+`Degraded` says `NodeLost`, with that cause and the end of the period. This is the only drop that does not start the grace period
+again: `since` stays, and the next attempt starts when the period ends.
+
 **The feature is turned off midway.** The same: dropped before that point, finished after it. When the peer was removed
 already, the message says that the member is out of the group.
 

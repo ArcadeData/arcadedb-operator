@@ -326,7 +326,7 @@ func (r *ArcadeDBClusterReconciler) dropForRestart(ctx context.Context, c *v1alp
 		return "", ""
 	}
 	why = aheadOfReplacement + r.describeGroup(ctx, c, nil, n)
-	return r.forgetReplacement(c, reasonNodeLost, why), why
+	return r.forgetReplacement(c, reasonNodeLost, why, false), why
 }
 
 // reconcileFullRestart takes the members through a full restart, in place of the scale and the upgrade. The revision is

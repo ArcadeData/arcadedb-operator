@@ -1724,17 +1724,96 @@ var _ = Describe("Node replacement", func() {
 			}, true),
 		)
 
-		It("waits for a grace period that is made longer, and deletes nothing before its end", func() {
+		// Both keep the record, and the grace period of the member is not over any more.
+		longer := func() {
+			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.NodeReplacement.GracePeriod.Duration = 40 * time.Minute })
+		}
+		goneAgain := func() {
+			first := e.lost()[0].Since
+			// The operator stops each time that it has stored what it saw.
+			e.stopAfterWrite = true
+			e.returnNode(0)
+			e.now = e.now.Add(time.Minute)
+			e.while(func() bool { return len(e.lost()) > 0 }, e.reconcile)
+			e.loseNode(0)
+			e.now = e.now.Add(time.Minute)
+			e.while(func() bool { return len(e.lost()) == 0 }, e.reconcile)
+			e.stopAfterWrite = false
+			Expect(e.lost()[0].Since).NotTo(Equal(first))
+			Expect(e.step()).NotTo(BeEmpty())
+			e.now = e.now.Add(time.Minute)
+		}
+		DescribeTable("is dropped at once when its grace period is not over any more, and starts again at the end of that", func(step string, change func()) {
 			e.running(3, replacing)
+			uid := e.claim(0).UID
 			e.begin()
-			e.until(atVolumes, e.reconcile)
-			e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.NodeReplacement.GracePeriod.Duration = 15 * time.Minute })
-			e.pass(4)
-			Expect(e.step()).To(Equal(atVolumes))
-			Expect(e.done).NotTo(ContainElement(volumes))
+			e.until(step, e.reconcile)
+			waiting := e.backup("waiting", v1alpha1.PhasePending)
+			ref := v1alpha1.RunRef{Kind: kindBackup, Name: waiting.Name, UID: waiting.UID}
+			claims := func() bool {
+				GinkgoHelper()
+				claimed, err := e.runs().claimRun(ctx, e.get(), ref)
+				Expect(err).NotTo(HaveOccurred())
+				return claimed
+			}
+			Expect(claims()).To(BeFalse())
+			taken := slices.Clone(e.done)
+			change()
+			// The harness also keeps an Event that an operator gave after it was stopped.
+			before, since := len(e.events()), e.lost()[0].Since.Time
+			ends := since.Add(e.get().Spec.NodeReplacement.GracePeriod.Duration)
+			e.reconcile()
+
+			By("the drop, which deletes nothing and leaves the grace period as it is")
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.done).To(Equal(append(taken, wrote)))
+			Expect(e.lost()).To(HaveLen(1))
+			Expect(e.lost()[0].Since.Time).To(BeTemporally("==", since))
+			Expect(e.lost()[0].DroppedAt.Time).To(BeTemporally("==", e.now))
+			Expect(e.lost()[0].DroppedReason).To(Equal("NodeLost"))
+			e.expectDegraded("NodeLost", "the grace period started anew, or is longer now, and ends at "+at(ends),
+				e.pod(0)+" is replaced after the grace period, at "+at(ends))
+			out := ContainSubstring("is out of the Raft group")
+			if step == "RemovePeer" {
+				out = Not(out)
+			}
+			Expect(e.lost()[0].DroppedMessage).To(out)
+
+			By("a backup that waited")
+			Expect(claims()).To(BeTrue())
 			e.pass(2)
-			Expect(e.done).To(ContainElement(volumes))
-		})
+			Expect(e.get().Status.ActiveRun).To(HaveValue(Equal(ref)))
+			Expect(e.runs().releaseRun(ctx, e.get(), ref)).To(Succeed())
+			waiting.Status.Phase = v1alpha1.PhaseSucceeded
+			Expect(k8sClient.Status().Update(ctx, waiting)).To(Succeed())
+
+			By("nothing before the end of the grace period")
+			taken = slices.Clone(e.done)
+			for e.now = ends.Add(-3 * time.Minute); e.now.Before(ends); e.now = e.now.Add(time.Minute) {
+				e.tick()
+				Expect(e.lost()[0].Since.Time).To(BeTemporally("==", since))
+			}
+			e.now = ends.Add(-time.Second)
+			e.tick()
+			Expect(e.done).To(Equal(taken))
+			Expect(e.claim(0).UID).To(Equal(uid))
+
+			By("the next attempt, which is not dropped")
+			e.now = ends
+			e.until("RemovePeer", e.reconcile)
+			Expect(e.lost()[0].DroppedAt.IsZero()).To(BeTrue())
+			e.until("", e.tick)
+			Expect(e.claim(0).UID).NotTo(Equal(uid))
+			events := e.events()[before:]
+			Expect(strings.Count(events, " NodeReplacementCancelled ")).To(Equal(1), events)
+			Expect(strings.Count(events, " NodeReplacementStarted ")).To(Equal(1), events)
+			Expect(events).To(And(ContainSubstring("MemberReplaced"), Not(ContainSubstring("PeerStillPresent"))))
+		},
+			Entry("made longer at RemovePeer", "RemovePeer", longer),
+			Entry("made longer at DeleteVolumes", atVolumes, longer),
+			Entry("the node back and gone again at RemovePeer", "RemovePeer", goneAgain),
+			Entry("the node back and gone again at DeleteVolumes", atVolumes, goneAgain),
+		)
 
 		It("is dropped when somebody deletes the claim while the peer is removed", func() {
 			e.running(3, replacing)

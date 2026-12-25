@@ -41,6 +41,8 @@ type stepWait struct {
 	msg string
 	// gone says why the member is not to be replaced any more. Before the point of no return the replacement is dropped for it.
 	gone string
+	// graceRuns goes with gone when the grace period of the member is not over: the drop does not start it again.
+	graceRuns bool
 	// clockStops is for a wait that says nothing about the step: something cannot be read, or a run or a full restart goes first.
 	clockStops bool
 }
@@ -130,7 +132,7 @@ func (r *ArcadeDBClusterReconciler) judgeStep(ctx context.Context, c *v1alpha1.A
 	taken := r.now().Sub(n.StartedAt.Time)
 	switch {
 	case wait.gone != "":
-		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, wait.gone)
+		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, wait.gone, wait.graceRuns)
 	case wait.msg == "" || n.TimedOut:
 	case passed:
 		// Also while something cannot be read: nothing is dropped or deleted for it, and the others need not wait.
@@ -143,34 +145,38 @@ func (r *ArcadeDBClusterReconciler) judgeStep(ctx context.Context, c *v1alpha1.A
 			n.StartedAt = metav1.NewTime(r.now().Add(-limit / 2))
 		}
 	case taken > limit && n.Step == v1alpha1.ReplaceRemovePeer:
-		r.dropUnlessPassed(ctx, c, cl, n, reasonPeerStillPresent, fmt.Sprintf("it did not leave the Raft group within %s: %s", limit, wait.msg))
+		r.dropUnlessPassed(ctx, c, cl, n, reasonPeerStillPresent, fmt.Sprintf("it did not leave the Raft group within %s: %s", limit, wait.msg), false)
 	case taken > limit:
-		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, fmt.Sprintf("its volumes were not deleted within %s: %s", limit, wait.msg))
+		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, fmt.Sprintf("its volumes were not deleted within %s: %s", limit, wait.msg), false)
 	}
 }
 
 // dropUnlessPassed drops the replacement, unless the claim of the data is deleted or that cannot be read. It reads again, as a
 // deletion may be accepted although its answer was lost.
 func (r *ArcadeDBClusterReconciler) dropUnlessPassed(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient, n *v1alpha1.NodeReplacementState,
-	reason, msg string) {
+	reason, msg string, graceRuns bool) {
 	if passed, err := r.pastDeletion(ctx, c, n); err == nil && !passed {
-		r.dropReplacement(c, reason, msg+r.describeGroup(ctx, c, cl, n))
+		r.dropReplacement(c, reason, msg+r.describeGroup(ctx, c, cl, n), graceRuns)
 	}
 }
 
-// dropReplacement gives the replacement up before the point of no return. The grace period starts again, and what waits goes
-// first until the next attempt. reason is that of Degraded while the member stays lost.
-func (r *ArcadeDBClusterReconciler) dropReplacement(c *v1alpha1.ArcadeDBCluster, reason, msg string) {
-	r.eventDropped(c, r.forgetReplacement(c, reason, msg), msg)
+// dropReplacement gives the replacement up before the point of no return. The grace period starts again, unless graceRuns: then the
+// next attempt waits for the end of the one that runs. What waits goes first until that attempt. reason is that of Degraded while the
+// member stays lost.
+func (r *ArcadeDBClusterReconciler) dropReplacement(c *v1alpha1.ArcadeDBCluster, reason, msg string, graceRuns bool) {
+	r.eventDropped(c, r.forgetReplacement(c, reason, msg, graceRuns), msg)
 }
 
 // forgetReplacement is dropReplacement without the Event, for a caller that stores the status itself. It returns the pod.
-func (r *ArcadeDBClusterReconciler) forgetReplacement(c *v1alpha1.ArcadeDBCluster, reason, msg string) (pod string) {
+func (r *ArcadeDBClusterReconciler) forgetReplacement(c *v1alpha1.ArcadeDBCluster, reason, msg string, graceRuns bool) (pod string) {
 	pod = c.Status.NodeReplacement.Pod
 	c.Status.NodeReplacement = nil
 	for i := range c.Status.LostMembers {
 		if m := &c.Status.LostMembers[i]; m.Pod == pod {
-			m.Since, m.DroppedAt, m.DroppedReason, m.DroppedMessage = r.metaNow(), r.metaNow(), reason, bounded(msg, maxEventMessage)
+			m.DroppedAt, m.DroppedReason, m.DroppedMessage = r.metaNow(), reason, bounded(msg, maxEventMessage)
+			if !graceRuns {
+				m.Since = r.metaNow()
+			}
 		}
 	}
 	// In the same write, as the runs go by this condition.
@@ -236,8 +242,9 @@ func (r *ArcadeDBClusterReconciler) removeLostPeer(ctx context.Context, c *v1alp
 }
 
 // stillLost judges the member again, from the API server: before the point of no return nothing goes on when its pod has a node,
-// its claim is another one, or its node is back. A node that was back and is gone again has a grace period of its own. claims are
-// those that may be deleted now.
+// its claim is another one, or its node is back. A node that was back and is gone again has a grace period of its own. While
+// that runs, or one that was made longer, the replacement does not keep its place: it would hold back everything else. claims are those
+// that may be deleted now.
 func (r *ArcadeDBClusterReconciler) stillLost(ctx context.Context, c *v1alpha1.ArcadeDBCluster, n *v1alpha1.NodeReplacementState) (
 	claims []v1alpha1.LostClaim, wait stepWait,
 ) {
@@ -267,7 +274,7 @@ func (r *ArcadeDBClusterReconciler) stillLost(ctx context.Context, c *v1alpha1.A
 		return nil, stepWait{gone: "the volume that was lost is not lost any more"}
 	}
 	if ends := replacement.GraceEnds(c, &c.Status.LostMembers[at]); r.now().Before(ends) {
-		return nil, stepWait{msg: "waiting for the end of the grace period, which started anew or is longer now, at " + describeTime(ends)}
+		return nil, stepWait{gone: "the grace period started anew, or is longer now, and ends at " + describeTime(ends), graceRuns: true}
 	}
 	return loss.claims, stepWait{}
 }

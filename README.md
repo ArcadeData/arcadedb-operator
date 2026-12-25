@@ -281,7 +281,9 @@ Before the first claim is deleted, a replacement can be dropped, with the Event 
 - the node came back, or you turned `nodeReplacement` off. The member starts on its old volume once its node is there;
 - the member did not leave the Raft group, or its claims could not be deleted, within the step timeout. The grace period starts
   again, and then the next attempt;
-- a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too.
+- a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too;
+- the grace period is not over any more: you made `gracePeriod` longer, or the node came back and went again, which starts a new one.
+  The next attempt starts when that period ends.
 
 After that deletion the replacement is finished in any case, unless you scale the member away, which gives the same Event.
 
@@ -328,7 +330,7 @@ Each step has `upgradePolicy.stepTimeout`. `Degraded` then has one of these reas
 
 | Reason | Meaning | How long |
 |---|---|---|
-| `NodeLost` | A member is lost. The message says when it is replaced, or why not. Also after the claims could not be deleted in time: nothing was deleted, and the grace period started again. | Until the first claim is deleted, or the node is back. |
+| `NodeLost` | A member is lost. The message says when it is replaced, or why not. Also after an attempt was dropped, for example because the claims could not be deleted in time: nothing was deleted, and the message says why. | Until the first claim is deleted, or the node is back. |
 | `PeerStillPresent` | The member did not leave the Raft group in time. Nothing was deleted, and the grace period started again. | Until the next attempt starts (`lostMembers[].droppedReason`). |
 | `NodeLossUnknown` | It cannot be known whether the volume is lost: nodes or volumes cannot be read, or a node key does not name one node. Nothing is deleted. | Until it is known. |
 | `NodeReplacementTimedOut` | The claims are deleted, and the new member is not back yet. A big database may just need longer. Otherwise the message says what is in the way, such as a claim that a finalizer keeps. | Until the replacement is over. |
