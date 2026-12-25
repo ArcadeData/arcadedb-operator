@@ -1107,7 +1107,6 @@ var _ = Describe("Node replacement", func() {
 			n := e.get().Status.NodeReplacement
 			Expect(n.Pod).To(Equal(e.pod(0)))
 			Expect(n.Node).To(Equal(e.node(0)))
-			Expect(n.NodeKey).To(Equal(corev1.LabelHostname))
 			Expect(n.Claims).To(Equal([]v1alpha1.LostClaim{{Name: "data-" + e.pod(0), UID: old.UID, Volume: old.Spec.VolumeName}}))
 			Expect(n.PodUID).To(Equal(e.pods()[e.pod(0)].UID))
 			Expect(n.OthersUpdated).To(HaveValue(BeTrue()))
@@ -1774,7 +1773,7 @@ var _ = Describe("Node replacement", func() {
 			e.expectDegraded("NodeLost", "the grace period started anew, or is longer now, and ends at "+at(ends),
 				e.pod(0)+" is replaced after the grace period, at "+at(ends))
 			out := ContainSubstring("is out of the Raft group")
-			if step == "RemovePeer" {
+			if step != atVolumes {
 				out = Not(out)
 			}
 			Expect(e.lost()[0].DroppedMessage).To(out)

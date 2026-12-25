@@ -64,7 +64,7 @@ func TestJudge(t *testing.T) {
 	with := func(more ...metav1.PartialObjectMetadata) []metav1.PartialObjectMetadata {
 		return append(append([]metav1.PartialObjectMetadata{}, nodes...), more...)
 	}
-	gone := Loss{Lost: true, Node: goneNode, NodeKey: hostname}
+	gone := Loss{Lost: true, Node: goneNode}
 	shared := func(key string) Loss {
 		return Loss{Unknown: "two nodes have the same value of the node key " + key}
 	}
@@ -87,9 +87,9 @@ func TestJudge(t *testing.T) {
 	}{
 		{name: "hostname without a node", terms: onGone, want: gone},
 		{name: "name field without a node", terms: []corev1.NodeSelectorTerm{field(in("metadata.name", goneNode))},
-			want: Loss{Lost: true, Node: goneNode, NodeKey: "metadata.name"}},
+			want: gone},
 		{name: "configured key without a node", terms: []corev1.NodeSelectorTerm{term(in(topolvm, goneNode))},
-			keys: []string{topolvm}, want: Loss{Lost: true, Node: goneNode, NodeKey: topolvm}},
+			keys: []string{topolvm}, want: gone},
 		{name: "two terms, both nodes gone",
 			terms: []corev1.NodeSelectorTerm{term(in(hostname, goneNode)), term(in(hostname, "worker-4"))}, want: gone},
 		{name: "zone and hostname, hostname gone",

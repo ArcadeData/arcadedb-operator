@@ -793,10 +793,6 @@ spec:
                     description: node is the node that is gone, as the volume of the
                       member asks for it.
                     type: string
-                  nodeKey:
-                    description: 'nodeKey is the node label, or metadata.name, that
-                      node is the value of: it finds the node without the claim.'
-                    type: string
                   othersUpdated:
                     description: othersUpdated is that of the lostMembers entry, which
                       goes once the first claim is deleted.
@@ -827,7 +823,6 @@ spec:
                     type: boolean
                 required:
                 - node
-                - nodeKey
                 - pod
                 - step
                 type: object

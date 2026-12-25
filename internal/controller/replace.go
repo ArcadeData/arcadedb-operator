@@ -146,7 +146,7 @@ func (r *ArcadeDBClusterReconciler) startReplacement(c *v1alpha1.ArcadeDBCluster
 		return false
 	}
 	n := &v1alpha1.NodeReplacementState{
-		Pod: next.Pod, Node: loss.Node, NodeKey: loss.NodeKey, Step: v1alpha1.ReplaceRemovePeer, StartedAt: r.metaNow(),
+		Pod: next.Pod, Node: loss.Node, Step: v1alpha1.ReplaceRemovePeer, StartedAt: r.metaNow(),
 		Claims: loss.claims, OthersUpdated: next.OthersUpdated,
 	}
 	if p := v.pods.pods[next.Pod]; p != nil {

@@ -77,7 +77,6 @@ status:
     node: worker-2
     step: RemovePeer                 # RemovePeer, DeleteVolumes, DeletePod, WaitForMember
     startedAt: "2026-12-24T10:10:00Z"  # of the step
-    nodeKey: kubernetes.io/hostname  # with node: finds the node without the claim
     claims:                          # what may be deleted, by uid
       - {name: data-db-1, uid: ..., volume: pvc-...}
     podUID: ...                      # empty when there was no pod

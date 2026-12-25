@@ -105,9 +105,6 @@ type NodeReplacementState struct {
 	// node is the node that is gone, as the volume of the member asks for it.
 	Node string `json:"node"`
 
-	// nodeKey is the node label, or metadata.name, that node is the value of: it finds the node without the claim.
-	NodeKey string `json:"nodeKey"`
-
 	// step is RemovePeer, DeleteVolumes, DeletePod or WaitForMember.
 	// +kubebuilder:validation:Enum=RemovePeer;DeleteVolumes;DeletePod;WaitForMember
 	Step string `json:"step"`

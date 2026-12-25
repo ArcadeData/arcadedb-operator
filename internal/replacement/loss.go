@@ -49,8 +49,8 @@ func ParseNodeKeys(flag string) ([]string, error) {
 
 // Loss is what is known about the volume of a member.
 type Loss struct {
-	Lost          bool
-	Node, NodeKey string // the first value the volume asks for, and its key; NodeKey "metadata.name" for a field
+	Lost bool
+	Node string // the first value the volume asks for
 	// Unknown says why it cannot be known, for a node key that two nodes share or that no node has. It is empty when
 	// the answer is certain, also when such a key was left out on the way to it.
 	Unknown string
@@ -82,7 +82,7 @@ func Judge(claim *corev1.PersistentVolumeClaim, volume *corev1.PersistentVolume,
 			// The volume can be used: on a node that exists, or without one particular node.
 			return Loss{}
 		case !loss.Lost:
-			loss = Loss{Lost: true, Node: gone.Values[0], NodeKey: gone.Key}
+			loss = Loss{Lost: true, Node: gone.Values[0]}
 		}
 	}
 	if unknown != "" {
