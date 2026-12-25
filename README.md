@@ -507,12 +507,13 @@ cannot work together:
 
 A full restart needs the annotation `arcadedb.com/allow-full-restart: "true"` (a one-member cluster needs none: every change is
 one restart). Until it is set, `TLSReady` (for the token, `Progressing`) has the reason `RestartRequired` and says what will
-be unavailable. While `Progressing` is about the [replacement of a member](#node-replacement), its message says so instead. The operator removes the annotation once the restart has started, and removes one that is set while no
-change waits for it. Do not keep it in Git. The restart waits for a running backup or restore (`Upgrading` has the reason
+be unavailable. While `Progressing` is about the [replacement of a member](#node-replacement), its message says so instead.
+The operator removes the annotation once the restart has started, and removes one that is set while no change waits for it.
+Do not keep it in Git. The restart waits for a running backup or restore (`Upgrading` has the reason
 `FullRestartWaitingForRun`) and holds back new ones (a waiting backup or restore says `WaitingForFullRestart`). It also waits
-for an upgrade, with its backup, and for a scale-down: `TLSReady` says so. For the token of a cluster without TLS the reason is
-`FullRestartWaiting`, on `Progressing` or, during a scale-down, on `Upgrading`. Its progress is in `status.fullRestart`, so a
-restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
+for an upgrade, with its backup, and for a scale-down: `TLSReady` says so. For the token of a cluster without TLS the reason
+is `FullRestartWaiting`, on `Progressing` or, during a scale-down, on `Upgrading`. Its progress is in `status.fullRestart`,
+so a restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
 
 It starts only from an `Available` cluster, with two exceptions: the certificate in use has expired, or the last full restart
 failed. A restart has failed when the members are not back within `upgradePolicy.stepTimeout`, or when the StatefulSet

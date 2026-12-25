@@ -375,7 +375,8 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 
 // noteDue records in lostMembers whether the replacement of the next one is due: it can start, or waits only for a run that is under
 // way. The queued runs go by it. This is the only place that sets or clears it, for every entry, and it runs whenever the wait is
-// found out, also early in the reconcile, so that no old value stays when the rest of it fails.
+// found out, also early in the reconcile, so that no old value stays when the rest of it fails. Only while the StatefulSet is missing and
+// cannot be created, an old value stays.
 func (r *ArcadeDBClusterReconciler) noteDue(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
 	next := replacement.Next(&c.Status)
 	due := c.Status.NodeReplacement == nil && next != nil && !r.now().Before(replacement.GraceEnds(c, next)) &&
