@@ -292,7 +292,8 @@ Before the first claim is deleted, a replacement can be dropped, with the Event 
 - the grace period is not over any more: you made `gracePeriod` longer, or the node came back and went again, which starts a new one.
   The next attempt starts when that period ends.
 
-After that deletion the replacement is finished in any case, unless you scale the member away, which gives the same Event.
+After that deletion the replacement is finished in any case, unless you scale the member away, which gives the same Event. Such a
+scale-down acts only after [`NodeReplacementTimedOut`](#when-it-takes-too-long): until then every scale waits for the replacement.
 
 > **Never delete the claim of a lost member by hand.** While the member is still in the Raft group, a new claim starts an empty
 > server under its old identity, which has lost the record of what it voted for and acknowledged. Acknowledged writes can be lost.
@@ -309,7 +310,7 @@ new settings:
 |---|---|
 | `image`, `version`, `resources` and every other change of the pod template, rolling restarts, full restarts, the backup before an upgrade | From the moment the member is lost. |
 | An upgrade that has started | Stands still, and its step timeout with it. A pod that is restarting comes back first. A new member then starts on the new image. |
-| Scaling | From the end of the grace period. A scale-down that removes the lost member itself goes first. |
+| Scaling | From the end of the grace period. A scale-down that removes the lost member itself goes first, but only before its replacement has started. |
 | Backups and restores | From the end of the grace period. |
 
 A full restart after a certificate has expired does not wait, but changes only the settings of TLS and the token. The other
@@ -506,12 +507,13 @@ cannot work together:
 
 A full restart needs the annotation `arcadedb.com/allow-full-restart: "true"` (a one-member cluster needs none: every change is
 one restart). Until it is set, `TLSReady` (for the token, `Progressing`) has the reason `RestartRequired` and says what will
-be unavailable. The operator removes the annotation once the restart has started, and removes one that is set while no
-change waits for it. Do not keep it in Git. The restart waits for a running backup or restore (`Upgrading` has the reason
+be unavailable. While `Progressing` is about the [replacement of a member](#node-replacement), its message says so instead.
+The operator removes the annotation once the restart has started, and removes one that is set while no change waits for it.
+Do not keep it in Git. The restart waits for a running backup or restore (`Upgrading` has the reason
 `FullRestartWaitingForRun`) and holds back new ones (a waiting backup or restore says `WaitingForFullRestart`). It also waits
-for an upgrade, with its backup, and for a scale-down: `TLSReady` says so. For the token of a cluster without TLS the reason is
-`FullRestartWaiting`, on `Progressing` or, during a scale-down, on `Upgrading`. Its progress is in `status.fullRestart`, so a
-restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
+for an upgrade, with its backup, and for a scale-down: `TLSReady` says so. For the token of a cluster without TLS the reason
+is `FullRestartWaiting`, on `Progressing` or, during a scale-down, on `Upgrading`. Its progress is in `status.fullRestart`,
+so a restarted operator goes on with it. Events: `FullRestartStarted`, `FullRestartPods`, `FullRestartComplete`.
 
 It starts only from an `Available` cluster, with two exceptions: the certificate in use has expired, or the last full restart
 failed. A restart has failed when the members are not back within `upgradePolicy.stepTimeout`, or when the StatefulSet
@@ -1131,7 +1133,7 @@ peer id, leader id, version, capabilities, applied index, lag, ready), `observed
 
 | Field | Meaning |
 |---|---|
-| `lostMembers` | The members whose volume was on a node that is gone: since when, and why an attempt to replace one was dropped. Only with [`nodeReplacement`](#node-replacement). |
+| `lostMembers` | The members whose volume was on a node that is gone: since when, whether the replacement is `due` (it then goes ahead of queued backups and restores), and why an attempt to replace one was dropped. Only with [`nodeReplacement`](#node-replacement). |
 | `nodeReplacement` | The [replacement](#node-replacement) under way: member, step (`RemovePeer`, `DeleteVolumes`, `DeletePod`, `WaitForMember`), the claims it deletes, and whether it timed out. Absent when there is none. |
 | `activeRun` | The backup or restore that has the cluster now: its kind, name and uid. Absent when there is none. |
 | `preUpgrade` | The [backup before an upgrade](#backup-before-an-upgrade): the name of the backup, the image the pods keep, the image they get, the phase (`Backup`, `Paused`, `Ready`, `Started`), and why it is paused. Absent when no upgrade uses one. |
@@ -1156,7 +1158,7 @@ Conditions:
 |---|---|---|
 | `Available` | A leader is known and a majority is Ready. `Unknown` when no member could be observed. | `LeaderElected`, `NoLeader`, `MajorityUnreachable`, `NoMembers`, `CannotObserve` |
 | `QuorumLost` | The opposite of `Available` (detection only: the operator does not recover a lost quorum). | same as `Available` |
-| `Progressing` | A scale or the replacement of a member is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `ReplacingMember` (also one that is due and waits for a run), `WaitingForNodeReplacement` (a scale that waits), `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
+| `Progressing` | A scale or the replacement of a member is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `ReplacingMember` (also one that is due and waits for a run; what a change of the token waits for is then added to the message), `WaitingForNodeReplacement` (a scale that waits), `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
 | `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown` (also a paused upgrade, while the member it waited for is scaled away), `WaitingForRun`, `WaitingForBackup`, `WaitingForNodeReplacement` (it stands still, has not started, or has only the new member left to wait for), `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
 | `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of [node replacement](#when-it-takes-too-long): `NodeLost`, `NodeLossUnknown`, `NodeReplacementTimedOut`, `PeerStillPresent`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `ClusterTokenMissing` (the StatefulSet was deleted and is not created without its token), `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |

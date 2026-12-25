@@ -694,6 +694,11 @@ spec:
                       description: 'droppedReason is the reason of the Degraded condition
                         until the next attempt starts: PeerStillPresent, or NodeLost.'
                       type: string
+                    due:
+                      description: |-
+                        due is true while the replacement can start, or waits only for a backup or restore that runs. It then goes ahead of the
+                        runs that are queued behind that one.
+                      type: boolean
                     holdEnded:
                       description: |-
                         holdEnded is true once the replacement could not start for longer than upgradePolicy.stepTimeout, so changes that

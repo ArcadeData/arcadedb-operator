@@ -75,6 +75,7 @@ func (r *ArcadeDBClusterReconciler) replaceMember(ctx context.Context, c *v1alph
 	if c.Status.NodeReplacement == nil {
 		// What the next lost member waits for was found out with the record.
 		r.noteWait(c, v)
+		r.announceReplacement(c, v)
 		return true, nil
 	}
 	v.waits = cmp.Or(wait.msg, wait.gone)
@@ -179,7 +180,6 @@ func (r *ArcadeDBClusterReconciler) forgetReplacement(c *v1alpha1.ArcadeDBCluste
 			}
 		}
 	}
-	// In the same write, as the runs go by this condition.
 	setProgressing(c, metav1.ConditionFalse, reasonAsExpected, bounded("the replacement of "+pod+" was dropped: "+msg, maxConditionMessage))
 	return pod
 }

@@ -117,7 +117,9 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 			// The next member goes after the upgrade. Kept until then, this would hold back every run.
 			c.Status.ScaleDown, loss.scaleKept = nil, true
 		}
-		setProgressing(c, metav1.ConditionTrue, reasonScaleDeferred, "scale deferred until upgrade completes")
+		if !replacementGoesFirst(c) {
+			setProgressing(c, metav1.ConditionTrue, reasonScaleDeferred, "scale deferred until upgrade completes")
+		}
 		return false, nil
 	}
 	switch {
@@ -127,7 +129,9 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 	case c.Status.ScaleDown != nil:
 		// The target was raised to or above the members left: the scale-down is over.
 		c.Status.ScaleDown = nil
-		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down finished")
+		if !replacementGoesFirst(c) {
+			setProgressing(c, metav1.ConditionFalse, reasonAsExpected, "scale-down finished")
+		}
 	}
 	if want > cur {
 		if lost := r.scaleWaitsFor(c, loss, ""); lost != "" {
@@ -172,6 +176,9 @@ func (r *ArcadeDBClusterReconciler) noteRemoved(c *v1alpha1.ArcadeDBCluster, los
 	// It was observed before it left, and does not count for a majority any more.
 	c.Status.Members = slices.DeleteFunc(c.Status.Members, func(m v1alpha1.MemberStatus) bool { return m.Pod == removed })
 	r.noteWait(c, loss)
+	if c.Status.NodeReplacement == nil {
+		r.announceReplacement(c, loss)
+	}
 }
 
 // settle reports whether every member up to want is Ready, and ends a scale-up once it is.
@@ -213,7 +220,7 @@ func nextRemoval(c *v1alpha1.ArcadeDBCluster, cur int32) string {
 }
 
 // scaleWaits reports that the scale to want members waits for the replacement of the member lost. When Progressing is about that
-// replacement already, it stays: the runs go by it.
+// replacement already, it stays.
 func scaleWaits(c *v1alpha1.ArcadeDBCluster, want int32, lost string) {
 	if !replacementGoesFirst(c) {
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForNodeReplacement,

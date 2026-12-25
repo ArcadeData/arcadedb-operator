@@ -68,6 +68,7 @@ status:
       node: worker-2                 # the value that the volume asks for
       since: "2026-12-24T10:00:00Z"
       blockedSince: null             # since when a replacement cannot start, see "The template of the new member"
+      due: false                     # it can start, or waits only for a run: queued runs wait for it
       holdEnded: false               # that has lasted longer than stepTimeout: what waits goes on
       droppedAt: null                # when the last attempt was dropped, until the next one starts
       droppedReason: null            # with droppedMessage: what Degraded says until then
@@ -86,6 +87,10 @@ status:
 `lostMembers` is what the grace period counts from, so it survives a restart of the operator. An entry goes as soon as the
 member is not lost any more, and one that comes back later starts at zero. With `enabled: false` the list is cleared, so that
 turning the feature on again never finds a grace period that is over already.
+
+`due` is what puts a replacement that waits for a run ahead of the runs that are queued. It is set and cleared in one place, whenever
+it is found out what the replacement waits for, and cleared when the replacement is recorded. No condition decides this: the
+token and the scale write `Progressing` too.
 
 ## Detection
 
@@ -248,7 +253,7 @@ other members have the data and are a majority without the new one.
 finishes whenever the member catches up. Meanwhile backups, upgrades, scaling and full restarts are not held up any more and
 follow their own checks. For these the new member does not count for the majority of the others while it lags, although it may be
 Ready, and it is not asked to lead: so an upgrade of three members waits for it. No other member is replaced. When the member is
-scaled away, before or after the timeout, the record goes with it. A full restart stops the new member like the others: the user asked for that, or the certificate expired.
+scaled away, the record goes with it. That is possible only after the timeout: before it, no scale goes on next to a recorded replacement. A full restart stops the new member like the others: the user asked for that, or the certificate expired.
 
 **An upgrade after the timeout** never deletes the pod of the new member while the record exists, also not after a resume,
 unless that pod cannot start. Otherwise `selectNext` would pick it as an outdated follower and start its resync again. The
@@ -280,7 +285,7 @@ has not timed out.
 
 | Where | What |
 |---|---|
-| `Progressing` | `ReplacingMember` with the step. |
+| `Progressing` | `ReplacingMember` with the step, or while the replacement is due. Until the timeout no scale and no token takes that reason away. What a change of the token waits for is added to the message, and its Event comes once. |
 | `Degraded` | `NodeLost`: a member is lost, with when it will be replaced or why it will not (no majority, what it waits for). `NodeLossUnknown`: nodes or volumes cannot be read, for example without the permission. `NodeReplacementTimedOut`, `PeerStillPresent`. |
 | Events | `NodeLost`, `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with the name of the volume left behind), `DeletePod`, `MemberReplaced`, `NodeReplacementCancelled`. |
 | Metrics | The existing action counter, with `replace_member`, `remove_peer`, `delete_pvc`, `delete_pod`. |
