@@ -85,6 +85,9 @@ func TestReplaceMemberOfADeadNode(t *testing.T) {
 	})
 	// Asked only once: a replacement that ends before the member has the data would leave the cluster without a spare.
 	pf := startPortForward(t, ns, "pod/"+pod)
+	if err := holdsRecords(pf.url(), big, records); err != nil {
+		t.Errorf("%s does not have database %q at the end of its replacement: %v", pod, big, err)
+	}
 	srv := newArcadeServer(t, pf.url(), rootPassword)
 	if err := holdsAcked(srv, acked); err != nil {
 		t.Errorf("%s does not have the writes of before at the end of its replacement: %v", pod, err)
@@ -126,18 +129,19 @@ func TestReplaceMemberOfADeadNode(t *testing.T) {
 // before. The kubelet makes the Node object anew, and whether that has the label of its zone is up to kind.
 func bringBack(t *testing.T, node, zone string) {
 	t.Helper()
+	// A Node that was not deleted may still say Ready from before the stop: only a report of the kubelet since counts.
+	before, _, err := nodeReport(node)
+	if client.IgnoreNotFound(err) != nil {
+		t.Errorf("read node %s before its start: %v", node, err)
+	}
 	docker(t, "start", node)
-	err := retry(3*time.Minute, func() error {
-		n := &corev1.Node{}
-		if err := k8s.Get(context.Background(), client.ObjectKey{Name: node}, n); err != nil {
-			return err
+	// A kubelet that never stopped reports every 5 minutes.
+	err = retry(6*time.Minute, func() error {
+		now, ready, err := nodeReport(node)
+		if err == nil && (!ready || now == before) {
+			err = fmt.Errorf("it is not Ready since its start: ready=%v, last report %s", ready, now)
 		}
-		for _, cond := range n.Status.Conditions {
-			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
-				return nil
-			}
-		}
-		return fmt.Errorf("it is not Ready: %+v", n.Status.Conditions)
+		return err
 	})
 	if err != nil {
 		t.Errorf("node %s did not come back: %v", node, err)
@@ -145,6 +149,21 @@ func bringBack(t *testing.T, node, zone string) {
 	}
 	mustKubectl(t, "label", "--overwrite", "node", node, corev1.LabelTopologyZone+"="+zone)
 	mustKubectl(t, "wait", "deployment", "--all", "--all-namespaces", "--for=condition=Available", "--timeout=5m")
+}
+
+// nodeReport identifies the last report of the kubelet about the node, and says whether the node is Ready by it.
+func nodeReport(node string) (report string, ready bool, err error) {
+	n := &corev1.Node{}
+	if err := k8s.Get(context.Background(), client.ObjectKey{Name: node}, n); err != nil {
+		return "", false, err
+	}
+	for _, cond := range n.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return fmt.Sprintf("%s of %s", cond.LastHeartbeatTime.UTC().Format(time.RFC3339), n.UID),
+				cond.Status == corev1.ConditionTrue, nil
+		}
+	}
+	return "", false, nil
 }
 
 // docker runs a command on the container of a kind node, which has the name of the node.

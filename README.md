@@ -67,9 +67,10 @@ helm install arcadedb-operator ./charts/arcadedb-operator -n team-a --set watchN
 ```
 
 There is one exception: [node replacement](#node-replacement) reads nodes and PersistentVolumes, which are cluster-scoped, so
-the Role cannot grant that. `--set nodeReplacement.clusterRole=true` adds a ClusterRole for just these two and its binding, and
-installing it takes the right to create them. Without it no member is replaced, and a cluster that has the feature on and a
-member without a node says `NodeLossUnknown`.
+the Role cannot grant that. The value `nodeReplacement.clusterRole: true` adds a ClusterRole for just these two and its
+binding, and installing it takes the right to create them. To set it on an install that exists, use `helm upgrade` with
+`--reset-then-reuse-values`, as [below](#which-volumes-count). Without that ClusterRole no member is replaced, and a cluster
+that has the feature on and a member without a node says `NodeLossUnknown`.
 
 In this mode the metrics endpoint is plain, unauthenticated HTTP (the authenticated filter needs a ClusterRole):
 restrict it with a NetworkPolicy. See `values.yaml` for every option.
@@ -249,7 +250,12 @@ Before you turn it on:
   spare, the new member shares a node with another one, and the loss of that node costs the majority.
 - **Use a storage class with `reclaimPolicy: Retain`** if you want to keep the disk of a dead node. The operator deletes the
   claims and never a PersistentVolume, so with `Delete` its fate is up to the provisioner. A volume that is kept stays
-  `Released` until you remove it.
+  `Released` until you remove it. The storage class of a cluster cannot change, so for one that exists, set the policy on its
+  PersistentVolumes. The volumes that are made later, by a scale-up or a replacement, have that of the class again:
+
+  ```sh
+  kubectl patch pv <volume> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+  ```
 - **Archives on the volume are lost with it**: those in `backups-<pod>`, or in the backup directory of the data volume.
 
 ### What happens
@@ -257,9 +263,11 @@ Before you turn it on:
 1. Kubernetes removes the pod of the deleted Node, which takes about a minute, and the StatefulSet makes one that stays
    Pending. The operator sees that the volume asks for a node that does not exist: `Degraded` is True with the reason
    `NodeLost`, and the grace period starts.
-2. After the grace period the operator starts, if the cluster is `Available` and the other Ready members are a majority of all.
-   It waits for a running backup or restore. It takes the member out of the Raft group through the leader, deletes the claims, and
-   then the pod.
+2. After the grace period the operator starts, if the cluster is `Available` and the other Ready members are a majority of
+   all. It waits for what is under way: a backup or restore, a scale-down that has asked for the removal of its member, a pod
+   that an upgrade is restarting, and a full restart. After a full restart that failed, it waits until all other members run
+   the new pod template. `Degraded` says what it waits for. Then it takes the member out of the Raft group through the
+   leader, deletes the claims, and then the pod.
 3. The StatefulSet makes the claims and the pod again. The replacement is over when the new member is Ready, listed by the
    leader, and has caught up with it. `Progressing` has the reason `ReplacingMember` until then. `Degraded` ends earlier, with
    the deletion of the first claim, so watch both.
@@ -268,12 +276,20 @@ No other member restarts. Members are replaced one at a time, the lowest ordinal
 cluster of three survives no other failure. **Drain no node in that time**: a PodDisruptionBudget sees only that the new member
 is Ready, not that it is still catching up, and lets another one go.
 
-When the node comes back before the first claim is deleted, or you turn `nodeReplacement` off, the replacement is dropped with
-the Event `NodeReplacementCancelled`, and the member starts on its old volume once its node is there. After that deletion it is
-finished in any case. The Event also comes when you scale the member away.
+Before the first claim is deleted, a replacement can be dropped, with the Event `NodeReplacementCancelled` that says why:
 
-Delete no pod and no claim by hand. The operator copes with it during a replacement, but Kubernetes may then take some minutes to
-make them again.
+- the node came back, or you turned `nodeReplacement` off. The member starts on its old volume once its node is there;
+- the member did not leave the Raft group, or its claims could not be deleted, within the step timeout. The grace period starts
+  again, and then the next attempt;
+- a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too.
+
+After that deletion the replacement is finished in any case, unless you scale the member away, which gives the same Event.
+
+> **Never delete the claim of a lost member by hand.** While the member is still in the Raft group, a new claim starts an empty
+> server under its old identity, which has lost the record of what it voted for and acknowledged. Acknowledged writes can be lost.
+> This is so with `nodeReplacement` off, during the grace period, and after an attempt was dropped. The operator does not step in
+> then: without the claim nothing says that the member was lost. Turn `nodeReplacement` on and leave it to the
+> operator, which first removes the member from the group.
 
 ### What waits
 
@@ -339,11 +355,15 @@ Some CSI drivers name the node with a label of their own, such as `topology.topo
 `nodeReplacement.nodeKeys` (the flag `--node-keys` of the operator):
 
 ```sh
-helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator \
+helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator --reset-then-reuse-values \
   --set 'nodeReplacement.nodeKeys={topology.topolvm.io/node}'
 ```
 
-- The label must have another value on every node. One that two nodes share is ignored. A label that ends in `/zone` or
+Without `--reset-then-reuse-values` (Helm 3.14 or later), `--set` puts every other value that you have set back to its default,
+such as `watchNamespace` and `image.tag`.
+
+- The label must have another value on every node. When two nodes have the same one, the label proves nothing: unless
+  something else decides it, the member is reported as `NodeLossUnknown` and not replaced. A label that ends in `/zone` or
   `/region` is refused, and the operator does not start: a zone without a node for a while would make its volumes look lost.
 - Add it only if the driver soon labels a Node that was made anew, or uses node names as values. With a driver that does
   neither, and whose label is missing on some nodes, a volume can look lost although its node is there.
@@ -351,7 +371,9 @@ helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator \
 ### Limits of node replacement
 
 - A node that comes back **under its old name with an empty disk** is not handled: its Node exists, so nothing says that the
-  volume is lost. Turn the machine off, delete its Node, and let it join again under a new name.
+  volume is lost. The member may start there empty under its old identity, while it is still in the Raft group, and
+  acknowledged writes can be lost. So do not let such a machine join under the old name: turn it off, delete its Node, and
+  let it join again under a new name.
 - It does not move a member away from a node that works, and does not help a cluster that has lost its majority.
 - The metric `arcadedb_operator_actions_total` counts a replacement as `replace_member` when it is over, next to its
   `remove_peer`, `delete_pvc` and `delete_pod`. `remove_peer` can miss a removal that the leader confirms late.
@@ -1131,8 +1153,9 @@ Conditions:
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
 
-Events of node replacement: `NodeLost` (a Warning, once per loss), `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with the name
-of the volume that is left behind), `DeletePod`, `MemberReplaced`, `NodeReplacementCancelled`.
+Events of node replacement: `NodeLost` (a Warning, once per loss), `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with
+the name of the volume that is left behind), `DeletePod`, `MemberReplaced`, `NodeReplacementCancelled` (dropped before
+anything was deleted, or the member was scaled away; the message says why).
 
 Events of TLS and the token: `ClusterTokenRestored`, `SecurityRollStarted`, `FullRestartStarted`, `FullRestartPods` (the pods deleted to start
 them on the new template), `FullRestartComplete`, `ServiceNameNotCovered` (the certificate lacks the name of a Service: a
@@ -1167,7 +1190,8 @@ The limits of backups are in [their own list](#known-limits-of-backup-and-restor
 - **Volumes on delete**: with the default `pvcRetention: Retain`, deleting the cluster keeps every volume. Delete the
   `data-<name>-<n>` (and `backups-<name>-<n>`) claims by hand, or set `pvcRetention: Delete` first.
 - **A dead node** leaves its member Pending when the storage is bound to it, unless [`nodeReplacement`](#node-replacement) is on.
-  You can also turn that on once the node is dead.
+  Turn it on, also once the node is dead. Do not delete the claim by hand: the member would start empty while it is still in the
+  Raft group, and acknowledged writes can be lost.
 - No point-in-time recovery, quorum-loss recovery, rollback (phase 3), no OLM (phase 4).
 
 ## Build and test
