@@ -5,9 +5,10 @@ A Kubernetes operator for [ArcadeDB](https://arcadedb.com). It runs Raft-replica
 upgrades, backups, restores, surviving voluntary disruption - by watching the Raft state of the members, so none of it
 depends on a person following a runbook.
 
-Status: phase 2 (backup and restore). The designs and their boundaries are in
-[the phase 1 design](docs/superpowers/specs/2026-12-18-operator-mvp-design.md) and
-[the phase 2 design](docs/superpowers/specs/2026-12-19-backup-restore-design.md).
+Status: phase 2 (backup and restore), and node replacement of phase 3. The designs and their boundaries are in
+[the phase 1 design](docs/superpowers/specs/2026-12-18-operator-mvp-design.md),
+[the phase 2 design](docs/superpowers/specs/2026-12-19-backup-restore-design.md) and
+[the node replacement design](docs/superpowers/specs/2026-12-24-node-replacement-design.md).
 
 ## What it does
 
@@ -30,6 +31,8 @@ For each `ArcadeDBCluster` the operator:
   members are a majority;
 - **backs up** every database to S3 or an S3-compatible store, on demand, on a schedule and before an upgrade, and
   **restores** from there, also into a new cluster (see [Backup and restore](#backup-and-restore));
+- **replaces a member whose node is gone**, together with the volume on it, when you turn that on (see
+  [Node replacement](#node-replacement));
 - encrypts HTTPS and the Raft replication with certificates from a Secret or cert-manager, renews them without
   stopping the cluster, and gives the cluster a token of its own (see [TLS and cluster token](#tls-and-cluster-token));
 - emits Kubernetes Events for every membership change, leadership transfer, upgrade step and backup, and Prometheus
@@ -62,6 +65,11 @@ Watches one namespace, with a namespaced Role and RoleBinding and no cluster-sco
 ```sh
 helm install arcadedb-operator ./charts/arcadedb-operator -n team-a --set watchNamespace=team-a
 ```
+
+There is one exception: [node replacement](#node-replacement) reads nodes and PersistentVolumes, which are cluster-scoped, so
+the Role cannot grant that. `--set nodeReplacement.clusterRole=true` adds a ClusterRole for just these two and its binding, and
+installing it takes the right to create them. Without it no member is replaced, and a cluster that has the feature on and a
+member without a node says `NodeLossUnknown`.
 
 In this mode the metrics endpoint is plain, unauthenticated HTTP (the authenticated filter needs a ClusterRole):
 restrict it with a NetworkPolicy. See `values.yaml` for every option.
@@ -162,7 +170,9 @@ leader, replicas) and `kubectl describe arcadedbcluster demo` (conditions, membe
 | `upgradePolicy.maxLag` | `0` | Largest replication lag, in log entries, a restarted member may have before the next step. |
 | `upgradePolicy.stepTimeout` | `10m` | Bound of one upgrade step, of an unconfirmed peer removal during a scale-down, and of the wait for the start of the backup before an upgrade. |
 | `upgradePolicy.preUpgradeBackup` | `false` | Back up every database before the image changes (see [Backup before an upgrade](#backup-before-an-upgrade)). Needs `backup.destination`. |
-| `pvcRetention` | `Retain` | What happens to the volumes. `Retain`: kept when the cluster is deleted and when a member is scaled away; a later scale-up reuses them. `Delete`: deleted with the cluster (the StatefulSet's `persistentVolumeClaimRetentionPolicy.whenDeleted`), and the volumes of a scaled-away member are deleted by the operator once the member is out of the Raft group and its pod is gone. |
+| `nodeReplacement.enabled` | `false` | Give a member whose volume was on a node that is gone an empty volume on another node (see [Node replacement](#node-replacement)). It deletes the volume claims of that member. |
+| `nodeReplacement.gracePeriod` | `10m` | How long a member has to be lost before it is replaced. At least `1m`. |
+| `pvcRetention` | `Retain` | What happens to the volumes. `Retain`: kept when the cluster is deleted and when a member is scaled away; a later scale-up reuses them. `Delete`: deleted with the cluster (the StatefulSet's `persistentVolumeClaimRetentionPolicy.whenDeleted`), and the volumes of a scaled-away member are deleted by the operator once the member is out of the Raft group and its pod is gone. The exception to `Retain` is `nodeReplacement`, which deletes the claims of a member whose node is gone. To keep its disk, use a storage class with `reclaimPolicy: Retain`. |
 
 ### Immutable fields
 
@@ -204,10 +214,147 @@ state lives in `status.upgrade`. Each step must finish within `upgradePolicy.ste
   write outage: the follower first, then the leader after a leadership transfer; only the majority check is skipped.
 
 An upgrade or a scale-down waits for a running backup or restore (`Upgrading` or `Progressing` has the reason
-`WaitingForRun`), and a backup or restore waits for them.
+`WaitingForRun`), and a backup or restore waits for them. All of them wait for the [replacement of a member](#what-waits)
+(`WaitingForNodeReplacement`).
 
 When a new cluster was created with an image that does not exist, correct the image and then delete the pods by hand:
 the operator restarts no pod while the cluster has never been available.
+
+## Node replacement
+
+With storage that is bound to one node, such as local disks, the pod of a member stays Pending when its node dies, and the
+cluster runs without a spare. With `nodeReplacement` the operator gives the member an empty volume on another node, and the
+member gets the data from the others. It is off by default, because it deletes volume claims, also with `pvcRetention: Retain`.
+
+```yaml
+spec:
+  nodeReplacement:
+    enabled: true
+    gracePeriod: 10m   # default
+```
+
+A node is **dead when its Node object is gone**. One that is only `NotReady` is not, however long: it may come back, and the
+member may still run on it. In a cloud the cloud controller deletes the Node of a machine that no longer exists. On your own
+machines you do it, with `kubectl delete node`.
+
+> **Delete a Node only when its machine is off, or will never run again.** If the machine still runs without a connection, the
+> old member goes on there, and clients that reach it read old data. The new member has the same name: when the old one gets its
+> connection back, two servers act as one member of the Raft group. The operator cannot see this.
+
+Before you turn it on:
+
+- **Have at least three members.** The others must be a majority of all members, so one of one or two is never replaced:
+  `Degraded` says so.
+- **Keep a spare node**, or add one before the grace period ends. Members are spread over nodes only if possible: without a
+  spare, the new member shares a node with another one, and the loss of that node costs the majority.
+- **Use a storage class with `reclaimPolicy: Retain`** if you want to keep the disk of a dead node. The operator deletes the
+  claims and never a PersistentVolume, so with `Delete` its fate is up to the provisioner. A volume that is kept stays
+  `Released` until you remove it.
+- **Archives on the volume are lost with it**: those in `backups-<pod>`, or in the backup directory of the data volume.
+
+### What happens
+
+1. Kubernetes removes the pod of the deleted Node, which takes about a minute, and the StatefulSet makes one that stays
+   Pending. The operator sees that the volume asks for a node that does not exist: `Degraded` is True with the reason
+   `NodeLost`, and the grace period starts.
+2. After the grace period the operator starts, if the cluster is `Available` and the other Ready members are a majority of all.
+   It waits for a running backup or restore. It takes the member out of the Raft group through the leader, deletes the claims, and
+   then the pod.
+3. The StatefulSet makes the claims and the pod again. The replacement is over when the new member is Ready, listed by the
+   leader, and has caught up with it. `Progressing` has the reason `ReplacingMember` until then. `Degraded` ends earlier, with
+   the deletion of the first claim, so watch both.
+
+No other member restarts. Members are replaced one at a time, the lowest ordinal first. Until the new member has caught up, a
+cluster of three survives no other failure. **Drain no node in that time**: a PodDisruptionBudget sees only that the new member
+is Ready, not that it is still catching up, and lets another one go.
+
+When the node comes back before the first claim is deleted, or you turn `nodeReplacement` off, the replacement is dropped with
+the Event `NodeReplacementCancelled`, and the member starts on its old volume once its node is there. After that deletion it is
+finished in any case. The Event also comes when you scale the member away.
+
+Delete no pod and no claim by hand. The operator copes with it during a replacement, but Kubernetes may then take some minutes to
+make them again.
+
+### What waits
+
+While a member is lost or being replaced, other changes wait, so that the new member is not the first one on a new image or on
+new settings:
+
+| Change | Waits |
+|---|---|
+| `image`, `version`, `resources` and every other change of the pod template, rolling restarts, full restarts, the backup before an upgrade | From the moment the member is lost. |
+| An upgrade that has started | Stands still, and its step timeout with it. A pod that is restarting comes back first. A new member then starts on the new image. |
+| Scaling | From the end of the grace period. A scale-down that removes the lost member itself goes first. |
+| Backups and restores | From the end of the grace period. |
+
+A full restart after a certificate has expired does not wait, but changes only the settings of TLS and the token. The other
+changes follow after the replacement.
+
+The wait ends:
+
+- when the replacement is over;
+- when it could not start for longer than `upgradePolicy.stepTimeout`, for example without a majority, or in a cluster of one or
+  two members (`lostMembers[].holdEnded`). The grace period and a running backup do not count;
+- when an attempt was dropped, until the next one starts;
+- when it takes too long after the deletion of the claims: see `NodeReplacementTimedOut` below.
+
+**It does not end while something cannot be judged during a replacement that has deleted nothing yet**: a read of nodes or
+volumes that fails for ever, or two nodes with the same node key. `Degraded` says what it is. Repair that, or turn
+`nodeReplacement` off, which ends the replacement.
+
+A scale-down that has not removed its member from the Raft group yet is taken back for a replacement, and starts again after it.
+The annotation `arcadedb.com/force-scale-down` is kept for it. If you give that scale-down up in the meantime, remove the
+annotation by hand, or a later scale-down below a majority is not refused.
+
+### When it takes too long
+
+Each step has `upgradePolicy.stepTimeout`. `Degraded` then has one of these reasons:
+
+| Reason | Meaning | How long |
+|---|---|---|
+| `NodeLost` | A member is lost. The message says when it is replaced, or why not. Also after the claims could not be deleted in time: nothing was deleted, and the grace period started again. | Until the first claim is deleted, or the node is back. |
+| `PeerStillPresent` | The member did not leave the Raft group in time. Nothing was deleted, and the grace period started again. | Until the next attempt starts (`lostMembers[].droppedReason`). |
+| `NodeLossUnknown` | It cannot be known whether the volume is lost: nodes or volumes cannot be read, or a node key does not name one node. Nothing is deleted. | Until it is known. |
+| `NodeReplacementTimedOut` | The claims are deleted, and the new member is not back yet. A big database may just need longer. Otherwise the message says what is in the way, such as a claim that a finalizer keeps. | Until the replacement is over. |
+
+**Do not alert on the reason `NodeLost` alone.** When the cluster is `Degraded` for another reason already, that one stays, and the
+loss is only added to the message. The Event `NodeLost` comes once for each loss.
+
+After `NodeReplacementTimedOut` the replacement goes on, and nothing waits for it any more: backups, scaling, upgrades and
+restarts follow their own rules. No other member is replaced before it is over. The new member counts for the majority of the
+others only once it has caught up, so an upgrade of three members waits for it, and pauses after the step timeout, also with
+`pauseOnFailure: false`. You can scale the new member away, if it has the highest ordinal.
+
+A pause that the lost member alone has caused ends by itself after the replacement, or once the member is scaled away.
+Every other pause needs `arcadedb.com/resume-upgrade`. The scale-down of that member does not wait for the paused upgrade. From
+three members to two, the upgrade then stops with `NeedsThreeMembers`, and backups wait until you set
+`arcadedb.com/allow-disruptive-upgrade`.
+
+### Which volumes count
+
+A volume is lost only if it asks for one node, by the label `kubernetes.io/hostname` or by the name of the node, and no Node
+fits. A volume that is bound to a zone, or to nothing, never is: Kubernetes attaches it elsewhere.
+
+Some CSI drivers name the node with a label of their own, such as `topology.topolvm.io/node`. Add it to the chart value
+`nodeReplacement.nodeKeys` (the flag `--node-keys` of the operator):
+
+```sh
+helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator \
+  --set 'nodeReplacement.nodeKeys={topology.topolvm.io/node}'
+```
+
+- The label must have another value on every node. One that two nodes share is ignored. A label that ends in `/zone` or
+  `/region` is refused, and the operator does not start: a zone without a node for a while would make its volumes look lost.
+- Add it only if the driver soon labels a Node that was made anew, or uses node names as values. With a driver that does
+  neither, and whose label is missing on some nodes, a volume can look lost although its node is there.
+
+### Limits of node replacement
+
+- A node that comes back **under its old name with an empty disk** is not handled: its Node exists, so nothing says that the
+  volume is lost. Turn the machine off, delete its Node, and let it join again under a new name.
+- It does not move a member away from a node that works, and does not help a cluster that has lost its majority.
+- The metric `arcadedb_operator_actions_total` counts a replacement as `replace_member` when it is over, next to its
+  `remove_peer`, `delete_pvc` and `delete_pod`. `remove_peer` can miss a removal that the leader confirms late.
 
 ## TLS and cluster token
 
@@ -953,6 +1100,8 @@ peer id, leader id, version, capabilities, applied index, lag, ready), `observed
 
 | Field | Meaning |
 |---|---|
+| `lostMembers` | The members whose volume was on a node that is gone: since when, and why an attempt to replace one was dropped. Only with [`nodeReplacement`](#node-replacement). |
+| `nodeReplacement` | The [replacement](#node-replacement) under way: member, step (`RemovePeer`, `DeleteVolumes`, `DeletePod`, `WaitForMember`), the claims it deletes, and whether it timed out. Absent when there is none. |
 | `activeRun` | The backup or restore that has the cluster now: its kind, name and uid. Absent when there is none. |
 | `preUpgrade` | The [backup before an upgrade](#backup-before-an-upgrade): the name of the backup, the image the pods keep, the image they get, the phase (`Backup`, `Paused`, `Ready`, `Started`), and why it is paused. Absent when no upgrade uses one. |
 | `lastCompletedImage` | The image that every member ran when the last upgrade, or the creation of the cluster, was complete. |
@@ -976,11 +1125,14 @@ Conditions:
 |---|---|---|
 | `Available` | A leader is known and a majority is Ready. `Unknown` when no member could be observed. | `LeaderElected`, `NoLeader`, `MajorityUnreachable`, `NoMembers`, `CannotObserve` |
 | `QuorumLost` | The opposite of `Available` (detection only: the operator does not recover a lost quorum). | same as `Available` |
-| `Progressing` | A scale is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
-| `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown`, `WaitingForRun`, `WaitingForBackup`, `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
-| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `ClusterTokenMissing` (the StatefulSet was deleted and is not created without its token), `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
+| `Progressing` | A scale or the replacement of a member is in progress. | `ScalingUp`, `ScalingDown`, `WaitingForLeader`, `WaitingForQuorum`, `WaitingForRun`, `ScaleDeferred`, `ReplacingMember` (also one that is due and waits for a run), `WaitingForNodeReplacement` (a scale that waits), `AsExpected`; of the token: `TokenSecretMissing`, `TokenInvalid`, `TokenSecretConflict`, `RestartRequired`, `FullRestartWaiting`; of the certificate: `CertificateNameMissing` (a scale-up waits for a certificate that does not cover the new members) |
+| `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown` (also a paused upgrade, while the member it waited for is scaled away), `WaitingForRun`, `WaitingForBackup`, `WaitingForNodeReplacement` (it stands still, has not started, or has only the new member left to wait for), `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
+| `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of [node replacement](#when-it-takes-too-long): `NodeLost`, `NodeLossUnknown`, `NodeReplacementTimedOut`, `PeerStillPresent`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `ClusterTokenMissing` (the StatefulSet was deleted and is not created without its token), `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
+
+Events of node replacement: `NodeLost` (a Warning, once per loss), `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with the name
+of the volume that is left behind), `DeletePod`, `MemberReplaced`, `NodeReplacementCancelled`.
 
 Events of TLS and the token: `ClusterTokenRestored`, `SecurityRollStarted`, `FullRestartStarted`, `FullRestartPods` (the pods deleted to start
 them on the new template), `FullRestartComplete`, `ServiceNameNotCovered` (the certificate lacks the name of a Service: a
@@ -1014,7 +1166,9 @@ The limits of backups are in [their own list](#known-limits-of-backup-and-restor
   never the leader without moving the leadership first).
 - **Volumes on delete**: with the default `pvcRetention: Retain`, deleting the cluster keeps every volume. Delete the
   `data-<name>-<n>` (and `backups-<name>-<n>`) claims by hand, or set `pvcRetention: Delete` first.
-- No point-in-time recovery, no node replacement, quorum-loss recovery, rollback (phase 3), no OLM (phase 4).
+- **A dead node** leaves its member Pending when the storage is bound to it, unless [`nodeReplacement`](#node-replacement) is on.
+  You can also turn that on once the node is dead.
+- No point-in-time recovery, quorum-loss recovery, rollback (phase 3), no OLM (phase 4).
 
 ## Build and test
 
