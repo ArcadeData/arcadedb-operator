@@ -90,7 +90,8 @@ type memberLoss struct {
 // wrote ends the reconcile when a replacement was started. While the StatefulSet is missing nothing changes.
 func (r *ArcadeDBClusterReconciler) detectLoss(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (v replaceView, wrote bool, err error) {
 	v = replaceView{known: true, found: map[string]memberLoss{}}
-	before, recorded := c.Status.LostMembers, c.Status.NodeReplacement.DeepCopy()
+	before, recorded := slices.Clone(c.Status.LostMembers), c.Status.NodeReplacement.DeepCopy()
+	r.forgetOldBlock(c)
 	enabled := replacementEnabled(c)
 	if !enabled {
 		c.Status.LostMembers = nil
@@ -347,10 +348,24 @@ func lostOrReplaced(c *v1alpha1.ArcadeDBCluster, pod string) bool {
 	return replacedPod(c) == pod || slices.ContainsFunc(c.Status.LostMembers, func(m v1alpha1.LostMember) bool { return m.Pod == pod })
 }
 
+// forgetOldBlock drops a block of a replacement that nobody has looked at for long, for example without an operator: nothing of it
+// counts, and a hold that it had ended is back. Before anything can write the template, also that of a StatefulSet that is missing.
+func (r *ArcadeDBClusterReconciler) forgetOldBlock(c *v1alpha1.ArcadeDBCluster) {
+	if _, looked := r.looked.Load(client.ObjectKeyFromObject(c)); looked {
+		return
+	}
+	for i := range c.Status.LostMembers {
+		m := &c.Status.LostMembers[i]
+		// Without blockedSeen it is from an operator, or in a CRD, that does not know the field.
+		if !m.BlockedSeen.IsZero() && r.now().After(m.BlockedSeen.Add(blockedGap)) {
+			m.BlockedSince, m.BlockedSeen, m.HoldEnded = metav1.Time{}, metav1.Time{}, false
+		}
+	}
+}
+
 // noteWait finds out what the replacement of the next lost member waits for, and keeps what the hold rests on in the entries: the
 // last answer about the other members, and since when the wait is for something that ends the hold. When another member is next
-// than before, a block that lasts did not start anew. After a time in which nobody looked, for example without an operator, nothing
-// of it counts, and a hold that it had ended is back. Only a look at the members, observed, starts or refreshes the time.
+// than before, a block that lasts did not start anew. Only a look at the members, observed, starts or refreshes the time.
 func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView, observed bool) {
 	others := othersOf(c, v.sts, v.pods)
 	var next string
@@ -361,10 +376,9 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 	blocked := v.wait.Reason != "" && !v.wait.Holds
 	var since, seen metav1.Time
 	var ended bool
-	_, looked := r.looked.Load(client.ObjectKeyFromObject(c))
 	for _, m := range c.Status.LostMembers {
-		// Only one entry has it. Without blockedSeen it is from an operator, or in a CRD, that does not know the field.
-		if !m.BlockedSince.IsZero() && (observed || looked || m.BlockedSeen.IsZero() || !r.now().After(m.BlockedSeen.Add(blockedGap))) {
+		// Only one entry has it.
+		if !m.BlockedSince.IsZero() {
 			since, seen, ended = m.BlockedSince, m.BlockedSeen, m.HoldEnded
 		}
 	}

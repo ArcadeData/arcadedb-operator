@@ -1050,6 +1050,24 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.template()).To(Equal(template))
 		})
 
+		It("takes the end of the hold back before a deleted StatefulSet is created", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(13)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			before := templateImage(e.sts())
+			e.edit(image)
+			Expect(k8sClient.Delete(ctx, e.sts())).To(Succeed())
+			e.silent[2] = false
+			e.now = e.now.Add(30 * time.Minute)
+			e.restartOperator()
+			e.reconcile()
+			Expect(templateImage(e.sts())).To(Equal(before))
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+		})
+
 		It("goes on counting after a conflict between two rare looks", func() {
 			e.running(3, replacing)
 			e.lose(1)
