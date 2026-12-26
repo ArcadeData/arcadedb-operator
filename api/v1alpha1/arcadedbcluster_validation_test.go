@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -47,6 +48,7 @@ const (
 	keyClusterToken  = "clusterToken"
 	keyExtraArgs     = "extraArgs"
 	keyEnabled       = "enabled"
+	keyStepTimeout   = "stepTimeout"
 	testVersion      = "26.12.1"
 	testImage        = "reg.example.com/arcadedb:x"
 )
@@ -541,6 +543,104 @@ func TestRejectsLongItems(t *testing.T) {
 	if err := createWith(map[string]any{"ha": map[string]any{keyExtraArgs: []any{strings.Repeat("a", 4096)}}}); err != nil {
 		t.Fatalf("4096 characters must be accepted: %v", err)
 	}
+}
+
+func TestStepTimeoutHasALowerBound(t *testing.T) {
+	createWith := func(timeout string) error {
+		return k8sClient.Create(context.Background(), newCluster(func(spec map[string]any) {
+			spec["upgradePolicy"] = map[string]any{keyStepTimeout: timeout}
+		}))
+	}
+	if err := createWith("1m"); err != nil {
+		t.Fatalf("1m must be accepted: %v", err)
+	}
+	for _, timeout := range []string{"59s", "1ns", "0s", "-5m"} {
+		expectInvalid(t, createWith(timeout), "stepTimeout must be at least 1m")
+	}
+}
+
+// A cluster from before the lower bound stays writable: the API server checks the rule only when the value changes. That holds
+// for a rule on the field itself, not for one on upgradePolicy.
+func TestShortStepTimeoutFromBeforeTheBound(t *testing.T) {
+	ctx := context.Background()
+	const rules = "x-kubernetes-validations"
+	// setRules replaces the rules of stepTimeout in the CRD and returns those it had.
+	setRules := func(value any) any {
+		t.Helper()
+		crd := &unstructured.Unstructured{}
+		crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+		if err := k8sClient.Get(ctx, client.ObjectKey{Name: "arcadedbclusters.arcadedb.com"}, crd); err != nil {
+			t.Fatalf("get the CRD: %v", err)
+		}
+		var field any = crd.Object
+		const path = "spec versions schema openAPIV3Schema properties spec properties upgradePolicy properties stepTimeout"
+		for step := range strings.FieldsSeq(path) {
+			field = field.(map[string]any)[step]
+			if versions, ok := field.([]any); ok {
+				field = versions[0]
+			}
+		}
+		stepTimeout := field.(map[string]any)
+		old := stepTimeout[rules]
+		if value == nil {
+			delete(stepTimeout, rules)
+		} else {
+			stepTimeout[rules] = value
+		}
+		if err := k8sClient.Update(ctx, crd); err != nil {
+			t.Fatalf("update the CRD: %v", err)
+		}
+		return old
+	}
+	short := func() *unstructured.Unstructured {
+		return newCluster(func(spec map[string]any) { spec["upgradePolicy"] = map[string]any{keyStepTimeout: "30s"} })
+	}
+	// The API server takes a changed CRD into use a moment later.
+	eventually := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); !done(); time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("not within 30s: %s", what)
+			}
+		}
+	}
+
+	bound := setRules(nil)
+	if bound == nil {
+		t.Fatal("stepTimeout has no rule in the CRD")
+	}
+	restored := false
+	t.Cleanup(func() {
+		if !restored {
+			setRules(bound)
+		}
+	})
+	u := short()
+	eventually("30s accepted without the rule", func() bool { return k8sClient.Create(ctx, u) == nil })
+	setRules(bound)
+	restored = true
+	eventually("30s refused with the rule", func() bool {
+		return errors.IsInvalid(k8sClient.Create(ctx, short(), client.DryRunAll))
+	})
+
+	got := &ArcadeDBCluster{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(u), got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	got.Status.ObservedGeneration = got.Generation
+	if err := k8sClient.Status().Update(ctx, got); err != nil {
+		t.Errorf("a status update must be accepted: %v", err)
+	}
+	got.Spec.Replicas = 5
+	if err := k8sClient.Update(ctx, got); err != nil {
+		t.Errorf("a change of replicas must be accepted: %v", err)
+	}
+	got.Spec.UpgradePolicy.MaxLag = 3
+	if err := k8sClient.Update(ctx, got); err != nil {
+		t.Errorf("a change of maxLag must be accepted: %v", err)
+	}
+	got.Spec.UpgradePolicy.StepTimeout.Duration = 20 * time.Second
+	expectInvalid(t, k8sClient.Update(ctx, got), "stepTimeout must be at least 1m")
 }
 
 func TestNodeReplacementGracePeriod(t *testing.T) {
