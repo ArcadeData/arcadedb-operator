@@ -67,7 +67,7 @@ TEST_PROCS ?= 4
 test: manifests generate fmt vet setup-envtest ## Run tests; the controller specs run in TEST_PROCS processes.
 	export KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)"; \
 	failed=0; \
-	go test $$(go list ./... | grep -v -e /e2e -e /internal/controller) -coverprofile cover.out || failed=1; \
+	go test $$(go list ./... | grep -v -e /e2e -e '/internal/controller$$') -coverprofile cover.out || failed=1; \
 	go run github.com/onsi/ginkgo/v2/ginkgo --procs=$(TEST_PROCS) --timeout=45m \
 		--cover --coverprofile=cover-controller.out ./internal/controller || failed=1; \
 	exit $$failed
