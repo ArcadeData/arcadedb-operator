@@ -67,6 +67,9 @@ jobs:
           helm lint charts/arcadedb-operator
           helm unittest charts/arcadedb-operator
 
+      - name: Test the release script
+        run: hack/release_test.sh
+
       - name: Check license headers
         run: |
           go install github.com/google/addlicense@v1.1.1

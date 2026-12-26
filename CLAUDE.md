@@ -16,6 +16,7 @@ helm lint charts/arcadedb-operator
 helm unittest charts/arcadedb-operator   # needs the helm-unittest plugin
 hack/sync-chart-crds_test.sh     # tests of the chart sync script
 hack/publish-snapshot_test.sh    # tests of the snapshot image script
+hack/release_test.sh             # tests of the release script; a tag v* starts a release (README, "Release")
 ```
 
 Single tests (run `make setup-envtest` once first):

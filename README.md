@@ -47,15 +47,18 @@ Minimum ArcadeDB version: **26.12.1** for clusters and restores, **27.1.1** for 
 
 ## Install
 
-The chart is in [`charts/arcadedb-operator`](charts/arcadedb-operator). The operator image is
-`arcadedata/arcadedb-operator`, tagged with the chart's `appVersion`.
+Each [release](https://github.com/ArcadeData/arcadedb-operator/releases) has a chart,
+`oci://ghcr.io/arcadedata/charts/arcadedb-operator`, and an image with the same version, `arcadedata/arcadedb-operator`, for amd64
+and arm64. In the commands below put the version of a release, without the `v`, for `<version>`. As long as there is no release,
+install a [snapshot](#snapshots). The source of the chart is in [`charts/arcadedb-operator`](charts/arcadedb-operator).
 
 ### Cluster-wide (default)
 
 Watches every namespace, with a ClusterRole:
 
 ```sh
-helm install arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator --create-namespace
+helm install arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+  -n arcadedb-operator --create-namespace
 ```
 
 ### Namespace-scoped
@@ -63,7 +66,8 @@ helm install arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator -
 Watches one namespace, with a namespaced Role and RoleBinding and no cluster-scoped object besides the CRDs:
 
 ```sh
-helm install arcadedb-operator ./charts/arcadedb-operator -n team-a --set watchNamespace=team-a
+helm install arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+  -n team-a --set watchNamespace=team-a
 ```
 
 There is one exception: [node replacement](#node-replacement) reads nodes and PersistentVolumes, which are cluster-scoped, so
@@ -71,7 +75,8 @@ the Role cannot grant that. The value `nodeReplacement.clusterRole: true` adds a
 binding, and installing it takes the right to create them. To set it on an install that exists:
 
 ```sh
-helm upgrade arcadedb-operator ./charts/arcadedb-operator -n team-a --reset-then-reuse-values \
+helm upgrade arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+  -n team-a --reset-then-reuse-values \
   --set nodeReplacement.clusterRole=true
 ```
 
@@ -89,7 +94,7 @@ with three tags:
 
 | Tag | Image |
 | --- | --- |
-| `main-<commit>`, with the first 7 characters of the commit | Of that commit; it never changes. Of several pushes in a row, only the last may have one. |
+| `main-<commit>`, with the first 7 characters of the commit | Of that commit; it never changes. Of several pushes in a row, only the last may have one, and a commit with `[skip ci]` in its message gets one only from the nightly run, if it is still the newest then. |
 | `latest`, `<version>-SNAPSHOT` | Of the newest commit that was published. |
 
 Install the chart from a checkout of the same commit, as the CRDs and the RBAC rules belong to it:
@@ -110,16 +115,20 @@ production.
   apply them, then installs the chart with `--skip-crds`:
 
   ```sh
-  kubectl apply --server-side -f charts/arcadedb-operator/crds/   # admin, once
-  helm install arcadedb-operator ./charts/arcadedb-operator -n team-a --set watchNamespace=team-a --skip-crds
+  helm show crds oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+    | kubectl apply --server-side -f -   # admin, once
+  helm install arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+    -n team-a --set watchNamespace=team-a --skip-crds
   ```
 
 - `helm upgrade` **does not update** the CRDs in `crds/` (Helm installs them only on first install). Apply them by hand
   before upgrading the chart:
 
   ```sh
-  kubectl apply --server-side -f charts/arcadedb-operator/crds/
-  helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator
+  helm show crds oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+    | kubectl apply --server-side -f -
+  helm upgrade arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+    -n arcadedb-operator
   ```
 
   Backups and restores bring three new CRDs. An operator of this version does not start its work without them.
@@ -365,7 +374,8 @@ Some CSI drivers name the node with a label of their own, such as `topology.topo
 `nodeReplacement.nodeKeys` (the flag `--node-keys` of the operator):
 
 ```sh
-helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator --reset-then-reuse-values \
+helm upgrade arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+  -n arcadedb-operator --reset-then-reuse-values \
   --set 'nodeReplacement.nodeKeys={topology.topolvm.io/node}'
 ```
 
@@ -1218,6 +1228,23 @@ hack/sync-chart-crds.sh    # copy the CRD and RBAC rules into the chart
 helm unittest charts/arcadedb-operator
 make test-e2e              # end-to-end on a local kind cluster (its own kubeconfig; deleted afterwards)
 ```
+
+### Release
+
+A tag starts a release: `v1.2.3`, or `v1.2.3-rc.1` for a candidate. The [workflow](.github/workflows/release.yml) publishes the
+image, the chart, and a release on GitHub, and leaves the image tag `latest` to the snapshots. It refuses a commit that is not on
+`main` or whose CI run there did not pass, and a tag that does not fit the `version` and `appVersion` in `Chart.yaml`.
+
+```sh
+git fetch origin && git tag v1.2.3 origin/main && git push origin v1.2.3
+```
+
+- When it fails halfway, run the job again. A released version is never published again.
+- Check the notes of the release: GitHub lists the pull requests since the last one, candidates included.
+- After a release that is no candidate, set `version` and `appVersion` in `Chart.yaml` to the next version, for the snapshots.
+- After the very first one, make the package `charts/arcadedb-operator` public on GitHub, if it is not. Then add
+  `oci://ghcr.io/arcadedata/charts/arcadedb-operator` on [Artifact Hub](https://artifacthub.io) as a Helm repository, and store the
+  id that it shows in the repository variable `ARTIFACTHUB_REPOSITORY_ID`: later releases use it to prove the ownership.
 
 ## License
 
