@@ -121,6 +121,8 @@ has() {
 }
 
 run "a release publishes all three" "v$base" 0 1 1 1
+has "it asks for a CI run of this commit on main that passed" "$tmp/calls" \
+  "^gh run list --workflow ci.yml --branch main --event push --commit $commit --status success " 1
 has "its image says the commit, which a second run looks for" "$tmp/calls" \
   "^docker buildx build .*--label org.opencontainers.image.revision=$commit " 1
 has "its chart has the version" "$tmp/pushed" "^version: $base\$" 1

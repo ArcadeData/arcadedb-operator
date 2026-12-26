@@ -104,6 +104,15 @@ helm install arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator -
   --set image.tag="main-$(git rev-parse HEAD | cut -c1-7)"
 ```
 
+To go to a newer one, take the CRDs from the checkout too. Those of a release can be older, and the API server then drops the
+fields that they do not have, also from the status:
+
+```sh
+kubectl apply --server-side --force-conflicts -f charts/arcadedb-operator/crds/
+helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator --reset-then-reuse-values \
+  --set image.tag="main-$(git rev-parse HEAD | cut -c1-7)"
+```
+
 Prefer this tag to the ones that move. The Jobs of backups and restores run the image of the operator too, so with `latest`
 they can get a newer one than the operator that started them, and with `<version>-SNAPSHOT` an older one that a node still
 has. With either, also set `image.pullPolicy=Always`, or a node keeps the operator image that it has. Snapshots are not for
