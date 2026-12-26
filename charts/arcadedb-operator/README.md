@@ -34,10 +34,11 @@ YAML
 
 ## Upgrade
 
-Helm does not update CRDs, so apply them first:
+Helm does not update CRDs, so apply them first. `--force-conflicts` takes over the fields that Helm owns since the install:
 
 ```sh
-helm show crds oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> | kubectl apply --server-side -f -
+helm show crds oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+  | kubectl apply --server-side --force-conflicts -f -
 helm upgrade arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> -n arcadedb-operator
 ```
 

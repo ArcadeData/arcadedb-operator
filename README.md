@@ -122,11 +122,12 @@ production.
   ```
 
 - `helm upgrade` **does not update** the CRDs in `crds/` (Helm installs them only on first install). Apply them by hand
-  before upgrading the chart:
+  before upgrading the chart. `--force-conflicts` is needed because Helm owns the fields of the CRDs that it installed; without it
+  the apply fails when a schema has changed:
 
   ```sh
   helm show crds oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
-    | kubectl apply --server-side -f -
+    | kubectl apply --server-side --force-conflicts -f -
   helm upgrade arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
     -n arcadedb-operator
   ```

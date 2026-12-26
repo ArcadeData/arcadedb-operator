@@ -42,7 +42,8 @@ known limits of this release are documented at
 https://github.com/ArcadeData/arcadedb-operator#readme
 
 Note: helm upgrade does not update the CRDs of this chart. Before upgrading the chart, apply them by hand:
-  kubectl apply --server-side -f crds/   (from the chart directory)
+  helm show crds oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <new version> \
+    | kubectl apply --server-side --force-conflicts -f -
 {{- if and (not .Values.serviceAccount.create) (not .Values.serviceAccount.name) }}
 
 WARNING: serviceAccount.create is false and serviceAccount.name is empty, so the operator runs as the "default" service account of {{ .Release.Namespace }}. Set serviceAccount.name to an account that exists, or the RBAC bindings of this chart will grant its rights to "default".

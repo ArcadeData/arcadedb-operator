@@ -42,6 +42,11 @@ EOS
 cat > "$tmp/bin/gh" <<'EOS'
 #!/usr/bin/env bash
 echo "gh $*" >> "$CALLS"
+if [[ "$1 $2" == "release create" ]]; then
+  while [[ "$1" != --notes-file ]]; do shift; done
+  cp "$2" "$NOTES"
+  exit
+fi
 case "$1 $2" in
   "run list") echo "$CI_RUNS" ;;
   "release view")
@@ -85,7 +90,7 @@ missing="docker.io/example/operator: not found"
 run() {
   local name="$1" tag="$2" exit=0 got
   : > "$tmp/calls"
-  PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" PUSHED="$tmp/pushed" IMAGE=example/operator CHART_REPO=oci://example/charts \
+  PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" PUSHED="$tmp/pushed" NOTES="$tmp/notes" IMAGE=example/operator CHART_REPO=oci://example/charts \
     LOOKUP_ERROR="${LOOKUP_ERROR-$missing}" PUBLISHED="${PUBLISHED-}" CI_RUNS="${CI_RUNS-1}" \
     RELEASE_ERROR="${RELEASE_ERROR-release not found}" PUSH_EXIT="${PUSH_EXIT-0}" \
     "$tmp/repo/hack/release.sh" "$tag" > "$tmp/out" 2>&1 || exit=$?
@@ -121,6 +126,8 @@ has "its image says the commit, which a second run looks for" "$tmp/calls" \
 has "its chart has the version" "$tmp/pushed" "^version: $base\$" 1
 has "its chart runs the image of the version" "$tmp/pushed" "^appVersion: $base\$" 1
 has "its chart is no prerelease" "$tmp/pushed" 'artifacthub.io/prerelease: "false"' 1
+has "its notes update the CRDs over the fields of Helm" "$tmp/notes" "^  | kubectl apply --server-side --force-conflicts -f -\$" 1
+has "its notes name the version" "$tmp/notes" "/arcadedb-operator --version $base \\\\\$" 2
 has "it is no prerelease on GitHub" "$tmp/calls" "--prerelease" 0
 has "latest stays with the snapshots" "$tmp/calls" "latest" 0
 

@@ -104,7 +104,8 @@ helm install arcadedb-operator $chart_repo/arcadedb-operator --version $version 
 Upgrade, with the CRDs first, as Helm does not update them:
 
 \`\`\`sh
-helm show crds $chart_repo/arcadedb-operator --version $version | kubectl apply --server-side -f -
+helm show crds $chart_repo/arcadedb-operator --version $version \\
+  | kubectl apply --server-side --force-conflicts -f -
 helm upgrade arcadedb-operator $chart_repo/arcadedb-operator --version $version -n arcadedb-operator
 \`\`\`
 
