@@ -59,9 +59,18 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+# The controller specs spend most of their time waiting, so they run in several processes, each with its own envtest.
+# The other packages run first; a failure there does not skip the specs.
+TEST_PROCS ?= 4
+
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -timeout 45m $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+test: manifests generate fmt vet setup-envtest ## Run tests; the controller specs run in TEST_PROCS processes.
+	export KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)"; \
+	failed=0; \
+	go test $$(go list ./... | grep -v -e /e2e -e '/internal/controller$$') -coverprofile cover.out || failed=1; \
+	go run github.com/onsi/ginkgo/v2/ginkgo --procs=$(TEST_PROCS) --timeout=45m \
+		--cover --coverprofile=cover-controller.out ./internal/controller || failed=1; \
+	exit $$failed
 
 # The e2e tests run on a kind cluster with three workers in three zones, created by
 # hack/e2e-setup.sh with its own kubeconfig (the default kubeconfig is never touched),

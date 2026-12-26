@@ -10,7 +10,8 @@ Kubernetes operator (Go 1.26, kubebuilder v4 layout, controller-runtime) that ru
 
 ```sh
 make build                       # regenerates manifests/deepcopy, fmt, vet, builds bin/manager
-make test                        # all unit + envtest tests (downloads envtest binaries into bin/k8s on first run)
+make test                        # all unit + envtest tests (downloads envtest binaries into bin/k8s on first run);
+                                 # the controller specs run in 4 processes, TEST_PROCS changes that
 make lint                        # builds a custom golangci-lint with the logcheck plugin; make lint-fix to autofix
 helm lint charts/arcadedb-operator
 helm unittest charts/arcadedb-operator   # needs the helm-unittest plugin
@@ -85,7 +86,7 @@ The StatefulSet uses `OnDelete`: a template change restarts nothing by itself, t
 
 ## Testing notes
 
-- `internal/controller` tests are Ginkgo specs on envtest, which runs no StatefulSet controller or kubelet: the tests create the pods and set their state, script the members with `arcade.Fake`, and fix the clock through `Now`. The other packages use plain `testing` with Gomega.
+- `internal/controller` tests are Ginkgo specs on envtest, which runs no StatefulSet controller or kubelet: the tests create the pods and set their state, script the members with `arcade.Fake`, and fix the clock through `Now`. `make test` runs them in parallel processes, each with its own API server, so a spec must not depend on another one or on a fixed port or file. The other packages use plain `testing` with Gomega.
 - `internal/arcade/testdata/` holds server answers by ArcadeDB version.
 - `test/e2e/zz_node_test.go` stops a kind worker and deletes its Node, so its name makes it run last.
 - e2e files have the `e2e` build tag; `make lint` covers them, `make test` does not.
