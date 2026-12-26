@@ -203,7 +203,7 @@ leader, replicas) and `kubectl describe arcadedbcluster demo` (conditions, membe
 | `podDisruptionBudget.maxUnavailable` | `1` | Members that may be voluntarily disrupted at once (>= 1). |
 | `upgradePolicy.pauseOnFailure` | `true` | Pause the upgrade when a step times out (see annotations). `false` moves on and keeps the cluster Degraded. |
 | `upgradePolicy.maxLag` | `0` | Largest replication lag, in log entries, a restarted member may have before the next step. |
-| `upgradePolicy.stepTimeout` | `10m` | Bound of one upgrade step, of an unconfirmed peer removal during a scale-down, and of the wait for the start of the backup before an upgrade. |
+| `upgradePolicy.stepTimeout` | `10m` | Bound of one upgrade step, of an unconfirmed peer removal during a scale-down, of a full restart, of each step of a [node replacement](#node-replacement), and of the wait for the start of the backup before an upgrade. At least `1m`. A cluster that has a shorter one from before keeps it until you change it. |
 | `upgradePolicy.preUpgradeBackup` | `false` | Back up every database before the image changes (see [Backup before an upgrade](#backup-before-an-upgrade)). Needs `backup.destination`. |
 | `nodeReplacement.enabled` | `false` | Give a member whose volume was on a node that is gone an empty volume on another node (see [Node replacement](#node-replacement)). It deletes the volume claims of that member. |
 | `nodeReplacement.gracePeriod` | `10m` | How long a member has to be lost before it is replaced. At least `1m`. |
@@ -879,6 +879,9 @@ spec:
 
 A restore **never overwrites**. A database whose target name exists fails, and the others go on. To replace a database,
 restore it under a new name, check it, and then drop the old one; or drop the old one first.
+
+The members copy a restored database from the leader. For a moment after `Succeeded`, longer for a big database, a member that
+does not have it yet can answer that it does not exist or is not available.
 
 Without `databases` the whole backup is restored, and only a complete one is accepted. For an incomplete backup the
 restore fails and names what is missing. List the databases you want to get the ones that are there.

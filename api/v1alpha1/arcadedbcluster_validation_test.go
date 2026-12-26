@@ -543,6 +543,20 @@ func TestRejectsLongItems(t *testing.T) {
 	}
 }
 
+func TestStepTimeoutHasALowerBound(t *testing.T) {
+	createWith := func(timeout string) error {
+		return k8sClient.Create(context.Background(), newCluster(func(spec map[string]any) {
+			spec["upgradePolicy"] = map[string]any{"stepTimeout": timeout}
+		}))
+	}
+	if err := createWith("1m"); err != nil {
+		t.Fatalf("1m must be accepted: %v", err)
+	}
+	for _, timeout := range []string{"59s", "1ns", "0s", "-5m"} {
+		expectInvalid(t, createWith(timeout), "stepTimeout must be at least 1m")
+	}
+}
+
 func TestNodeReplacementGracePeriod(t *testing.T) {
 	ctx := context.Background()
 	with := func(nr map[string]any) *unstructured.Unstructured {
