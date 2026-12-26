@@ -1012,6 +1012,62 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
 		})
 
+		// refuseStatus lets the writes of the status fail, until the function that it returns is called.
+		refuseStatus := func(err error) (end func()) {
+			cl := e.r.Client
+			e.r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+					return err
+				},
+			})
+			return func() { e.r.Client = cl }
+		}
+
+		It("does not count looks that could not be stored", func() {
+			e.running(3, replacing)
+			template := e.template()
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			since := e.lost()[0].BlockedSince
+			Expect(since.IsZero()).To(BeFalse())
+			e.edit(image)
+			end := refuseStatus(errors.New("no space left"))
+			for i := range 30 {
+				e.silent[2] = i < 5 || i > 25
+				e.kube()
+				e.now = e.now.Add(time.Minute)
+				_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+				Expect(err).To(MatchError(ContainSubstring("no space left")))
+			}
+			Expect(e.lost()[0].BlockedSince).To(Equal(since), "nothing was stored")
+			end()
+			e.reconcile()
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+			e.reconcile()
+			Expect(e.template()).To(Equal(template))
+		})
+
+		It("goes on counting after a conflict between two rare looks", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			since := e.lost()[0].BlockedSince
+			e.now = e.now.Add(4 * time.Minute)
+			end := refuseStatus(apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("arcadedbclusters").GroupResource(), e.name, errors.New("changed")))
+			res, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(requeueConflict))
+			end()
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			Expect(e.lost()[0].BlockedSeen.Time).To(BeTemporally("==", e.now))
+		})
+
 		It("goes on counting when many clusters make the looks rare", func() {
 			e.running(3, replacing)
 			e.lose(1)

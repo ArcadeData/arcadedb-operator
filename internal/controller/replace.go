@@ -422,10 +422,16 @@ func (r *ArcadeDBClusterReconciler) judgeWait(c *v1alpha1.ArcadeDBCluster, v *re
 		return
 	}
 	r.noteWait(c, v, true)
-	r.looked.Store(client.ObjectKeyFromObject(c), new(int))
 	for i := range c.Status.LostMembers {
 		m := &c.Status.LostMembers[i]
 		m.HoldEnded = m.HoldEnded || !m.BlockedSince.IsZero() && r.now().After(m.BlockedSince.Add(stepTimeout(c)))
+	}
+}
+
+// noteLook remembers that this reconcile observed the members and stored what it saw.
+func (r *ArcadeDBClusterReconciler) noteLook(c *v1alpha1.ArcadeDBCluster, v replaceView) {
+	if v.sts != nil {
+		r.looked.Store(client.ObjectKeyFromObject(c), new(int))
 	}
 }
 

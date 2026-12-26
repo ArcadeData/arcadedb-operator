@@ -87,9 +87,9 @@ type ArcadeDBClusterReconciler struct {
 	// waitingSince is when this process first looked at a backup that had not started; firstWait sets it.
 	waitingSince time.Time
 	firstWait    sync.Once
-	// looked has the clusters whose last reconcile of this process observed the members, with a pointer that is new for each look.
-	// Between two such looks the time does not matter for a block of a replacement, see blockedGap: only a queue of other
-	// clusters makes it long.
+	// looked has the clusters whose last reconcile of this process observed the members and stored that, with a pointer that is
+	// new for each. Between two such looks the time does not matter for a block of a replacement, see blockedGap: only a queue of
+	// other clusters makes it long.
 	looked sync.Map
 }
 
@@ -130,7 +130,7 @@ func (r *ArcadeDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	last, _ := r.looked.Load(req.NamespacedName)
 	res, err := r.reconcile(ctx, req)
 	if res.RequeueAfter != requeueConflict {
-		// Still the same one: this reconcile did not get to a look. A conflict is tried again at once, and says nothing.
+		// Still the same one: this reconcile did not store a look. A conflict is tried again at once, and says nothing.
 		r.looked.CompareAndDelete(req.NamespacedName, last)
 	}
 	if err != nil {
@@ -257,6 +257,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	if conflict {
 		return ctrl.Result{RequeueAfter: requeueConflict}, nil
 	}
+	r.noteLook(c, loss)
 	// One-shot annotations are consumed only once the status that used them is stored.
 	consumed := consumedAnnotations(orig, c, loss.scaleKept, resumed, sec.dropAllowance)
 	if err := r.removeAnnotations(ctx, c, consumed...); err != nil {
