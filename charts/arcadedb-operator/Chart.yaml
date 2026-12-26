@@ -11,3 +11,81 @@ keywords:
   - arcadedb
   - database
   - operator
+annotations:
+  # For artifacthub.io. hack/release.sh sets prerelease for a release candidate.
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/operator: "true"
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://github.com/ArcadeData/arcadedb-operator#readme
+    - name: ArcadeDB
+      url: https://arcadedb.com
+  artifacthub.io/crds: |
+    - kind: ArcadeDBCluster
+      version: v1alpha1
+      name: arcadedbclusters.arcadedb.com
+      displayName: ArcadeDB cluster
+      description: A Raft-replicated ArcadeDB cluster, with its scaling, upgrades, TLS and backup destination
+    - kind: ArcadeDBBackup
+      version: v1alpha1
+      name: arcadedbbackups.arcadedb.com
+      displayName: ArcadeDB backup
+      description: One backup of the databases of a cluster to S3. Needs ArcadeDB 27.1.1 or later
+    - kind: ArcadeDBBackupSchedule
+      version: v1alpha1
+      name: arcadedbbackupschedules.arcadedb.com
+      displayName: ArcadeDB backup schedule
+      description: Creates backups of a cluster on a schedule. Needs ArcadeDB 27.1.1 or later
+    - kind: ArcadeDBRestore
+      version: v1alpha1
+      name: arcadedbrestores.arcadedb.com
+      displayName: ArcadeDB restore
+      description: Restores databases from a backup into a cluster, and never overwrites one
+  artifacthub.io/crdsExamples: |
+    - apiVersion: arcadedb.com/v1alpha1
+      kind: ArcadeDBCluster
+      metadata:
+        name: demo
+      spec:
+        version: "26.12.1"
+        replicas: 3
+        credentialsSecret: arcadedb-root
+        storage:
+          size: 20Gi
+    - apiVersion: arcadedb.com/v1alpha1
+      kind: ArcadeDBBackup
+      metadata:
+        name: demo-manual
+      spec:
+        clusterRef: demo
+        destination:
+          bucket: my-backups
+          prefix: production
+          region: eu-west-1
+          credentialsSecretRef: s3-credentials
+    - apiVersion: arcadedb.com/v1alpha1
+      kind: ArcadeDBBackupSchedule
+      metadata:
+        name: demo-nightly
+      spec:
+        schedule: "0 2 * * *"
+        timeZone: Europe/Rome
+        template:
+          clusterRef: demo
+          destination:
+            bucket: my-backups
+            prefix: production
+            region: eu-west-1
+            credentialsSecretRef: s3-credentials
+    - apiVersion: arcadedb.com/v1alpha1
+      kind: ArcadeDBRestore
+      metadata:
+        name: demo-restore-orders
+      spec:
+        clusterRef: demo
+        source:
+          backupRef: demo-manual
+        databases:
+          - name: orders
+            targetName: orders_restored
