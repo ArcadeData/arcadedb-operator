@@ -395,8 +395,13 @@ spec:
                     type: boolean
                   stepTimeout:
                     default: 10m
-                    description: stepTimeout bounds one upgrade step.
+                    description: |-
+                      stepTimeout bounds one step of an upgrade, a scale-down, a full restart or a node replacement, and the wait for
+                      the start of the backup before an upgrade. At least 1m.
                     type: string
+                    x-kubernetes-validations:
+                    - message: stepTimeout must be at least 1m
+                      rule: duration(self) >= duration('1m')
                 type: object
               version:
                 description: |-

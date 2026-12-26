@@ -383,8 +383,10 @@ type UpgradePolicy struct {
 	// +optional
 	MaxLag int64 `json:"maxLag,omitempty"`
 
-	// stepTimeout bounds one upgrade step.
+	// stepTimeout bounds one step of an upgrade, a scale-down, a full restart or a node replacement, and the wait for
+	// the start of the backup before an upgrade. At least 1m.
 	// +kubebuilder:default="10m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m')",message="stepTimeout must be at least 1m"
 	// +optional
 	StepTimeout metav1.Duration `json:"stepTimeout,omitzero"`
 }
