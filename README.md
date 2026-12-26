@@ -113,6 +113,14 @@ helm upgrade arcadedb-operator ./charts/arcadedb-operator -n arcadedb-operator -
   --set image.tag="main-$(git rev-parse HEAD | cut -c1-7)"
 ```
 
+To go from a snapshot to a release, apply the [CRDs](#crds) of the release and clear the tag. Helm keeps the values of the install,
+so an upgrade without this goes on running the snapshot:
+
+```sh
+helm upgrade arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator --version <version> \
+  -n arcadedb-operator --reset-then-reuse-values --set image.tag="" --set image.pullPolicy=IfNotPresent
+```
+
 Prefer this tag to the ones that move. The Jobs of backups and restores run the image of the operator too, so with `latest`
 they can get a newer one than the operator that started them, and with `<version>-SNAPSHOT` an older one that a node still
 has. With either, also set `image.pullPolicy=Always`, or a node keeps the operator image that it has. Snapshots are not for
