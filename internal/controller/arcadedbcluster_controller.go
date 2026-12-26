@@ -87,6 +87,10 @@ type ArcadeDBClusterReconciler struct {
 	// waitingSince is when this process first looked at a backup that had not started; firstWait sets it.
 	waitingSince time.Time
 	firstWait    sync.Once
+	// looked has the clusters whose last reconcile of this process observed the members, with a pointer that is new for each look.
+	// Between two such looks the time does not matter for a block of a replacement, see blockedGap: only a queue of other
+	// clusters makes it long.
+	looked sync.Map
 }
 
 // Least privilege: each verb below has a caller.
@@ -123,7 +127,12 @@ type ArcadeDBClusterReconciler struct {
 // Reconcile creates and updates the objects of an ArcadeDBCluster, observes
 // its members and reports the result in status.
 func (r *ArcadeDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	last, _ := r.looked.Load(req.NamespacedName)
 	res, err := r.reconcile(ctx, req)
+	if res.RequeueAfter != requeueConflict {
+		// Still the same one: this reconcile did not get to a look. A conflict is tried again at once, and says nothing.
+		r.looked.CompareAndDelete(req.NamespacedName, last)
+	}
 	if err != nil {
 		reconcileErrorsTotal.Inc()
 	}

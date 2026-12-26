@@ -88,7 +88,7 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		if loss.scaleTakenBack {
 			// The replacement waits for nothing now.
 			loss.scaleKept = true
-			r.noteWait(c, loss)
+			r.noteWait(c, loss, true)
 			return false, nil
 		}
 	}
@@ -175,7 +175,7 @@ func (r *ArcadeDBClusterReconciler) noteRemoved(c *v1alpha1.ArcadeDBCluster, los
 	loss.sts, loss.pods.replicas = sts, replicasOf(sts)
 	// It was observed before it left, and does not count for a majority any more.
 	c.Status.Members = slices.DeleteFunc(c.Status.Members, func(m v1alpha1.MemberStatus) bool { return m.Pod == removed })
-	r.noteWait(c, loss)
+	r.noteWait(c, loss, true)
 	if c.Status.NodeReplacement == nil {
 		r.announceReplacement(c, loss)
 	}

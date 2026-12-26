@@ -946,12 +946,100 @@ var _ = Describe("Node replacement", func() {
 			e.kube()
 			e.pass(2)
 			since := e.lost()[0].BlockedSince
+			e.restartOperator()
 			c := e.get()
 			c.Status.LostMembers[0].BlockedSeen = metav1.Time{}
 			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 			e.now = e.now.Add(3 * time.Minute)
 			e.reconcile()
 			Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			Expect(e.lost()[0].BlockedSeen.Time).To(BeTemporally("==", e.now))
+		})
+
+		It("does not count from a reconcile that failed before it looked at the members", func() {
+			e.running(3, replacing, func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.UpgradePolicy.StepTimeout = metav1.Duration{Duration: time.Minute}
+			})
+			template := e.template()
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeFalse())
+			e.edit(image)
+			e.now = e.now.Add(30 * time.Minute)
+			e.restartOperator()
+			reader := e.r.APIReader
+			e.r.APIReader = interceptor.NewClient(reader.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok {
+						return errors.New("no connection")
+					}
+					return cl.Get(ctx, k, obj, opts...)
+				},
+			})
+			_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).To(MatchError(ContainSubstring("no connection")))
+			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeTrue())
+			e.r.APIReader = reader
+			e.now = e.now.Add(90 * time.Second)
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			e.reconcile()
+			Expect(e.template()).To(Equal(template))
+		})
+
+		It("counts anew when no reconcile got to the members for long, in the same process", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(13)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			reader := e.r.APIReader
+			e.r.APIReader = interceptor.NewClient(reader.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return errors.New("no connection")
+				},
+			})
+			_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).To(HaveOccurred())
+			e.r.APIReader = reader
+			e.now = e.now.Add(30 * time.Minute)
+			e.reconcile()
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+		})
+
+		It("goes on counting when many clusters make the looks rare", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			since := e.lost()[0].BlockedSince
+			for range 3 {
+				e.now = e.now.Add(4 * time.Minute)
+				e.reconcile()
+				Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			}
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+		})
+
+		It("does not write the time of the last look at every look", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			seen := e.lost()[0].BlockedSeen
+			Expect(seen.Time).To(BeTemporally("==", e.now))
+			e.now = e.now.Add(29 * time.Second)
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSeen).To(Equal(seen))
+			e.now = e.now.Add(time.Second)
+			e.reconcile()
 			Expect(e.lost()[0].BlockedSeen.Time).To(BeTemporally("==", e.now))
 		})
 

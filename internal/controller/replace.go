@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
@@ -47,8 +48,9 @@ const (
 	// reasonNodeReplacementTimedOut: a replacement that is past the point of no return holds nothing back any more.
 	reasonNodeReplacementTimedOut = "NodeReplacementTimedOut"
 
-	// blockedGap is how long nobody has to look at a blocked replacement before the block counts anew: it may have been over in
-	// between. A lost member is looked at every requeueNotReady, and a restart of the operator takes less.
+	// blockedGap is how old blockedSeen may be for a block to go on counting: it may have been over in between. Only for a process
+	// whose last try did not get to a look, as many clusters can keep a running operator from looking at each of them as often. A
+	// restart of the operator takes less.
 	blockedGap = 2 * time.Minute
 	// blockedSeenEvery is how old blockedSeen gets while the block lasts, to not write the status at every look.
 	blockedSeenEvery = 30 * time.Second
@@ -110,7 +112,7 @@ func (r *ArcadeDBClusterReconciler) detectLoss(ctx context.Context, c *v1alpha1.
 			v.unsure = r.findLost(ctx, c, v.pods, &v)
 		}
 		r.findPassed(ctx, c, &v)
-		r.noteWait(c, &v)
+		r.noteWait(c, &v, false)
 	}
 	started := r.startReplacement(c, &v)
 	if apiequality.Semantic.DeepEqual(before, c.Status.LostMembers) && apiequality.Semantic.DeepEqual(recorded, c.Status.NodeReplacement) {
@@ -347,9 +349,9 @@ func lostOrReplaced(c *v1alpha1.ArcadeDBCluster, pod string) bool {
 
 // noteWait finds out what the replacement of the next lost member waits for, and keeps what the hold rests on in the entries: the
 // last answer about the other members, and since when the wait is for something that ends the hold. When another member is next
-// than before, a block that lasts did not start anew. It did after a time in which nobody looked, for example without an operator,
-// and a hold that it had ended is back.
-func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
+// than before, a block that lasts did not start anew. After a time in which nobody looked, for example without an operator, nothing
+// of it counts, and a hold that it had ended is back. Only a look at the members, observed, starts or refreshes the time.
+func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView, observed bool) {
 	others := othersOf(c, v.sts, v.pods)
 	var next string
 	next, v.wait = replacement.MayStart(c, others, r.now())
@@ -357,11 +359,21 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 		v.wait = replacement.Wait{Reason: reasonNodeLossUnknown, Message: v.unknown}
 	}
 	blocked := v.wait.Reason != "" && !v.wait.Holds
-	since, seen, ended := r.metaNow(), r.metaNow(), false
+	var since, seen metav1.Time
+	var ended bool
+	_, looked := r.looked.Load(client.ObjectKeyFromObject(c))
 	for _, m := range c.Status.LostMembers {
 		// Only one entry has it. Without blockedSeen it is from an operator, or in a CRD, that does not know the field.
-		if !m.BlockedSince.IsZero() && (m.BlockedSeen.IsZero() || !r.now().After(m.BlockedSeen.Add(blockedGap))) {
+		if !m.BlockedSince.IsZero() && (observed || looked || m.BlockedSeen.IsZero() || !r.now().After(m.BlockedSeen.Add(blockedGap))) {
 			since, seen, ended = m.BlockedSince, m.BlockedSeen, m.HoldEnded
+		}
+	}
+	if observed {
+		if since.IsZero() {
+			since = r.metaNow()
+		}
+		if !r.now().Before(seen.Add(blockedSeenEvery)) {
+			seen = r.metaNow()
 		}
 	}
 	if n := c.Status.NodeReplacement; n != nil && others.Updated != nil {
@@ -409,16 +421,11 @@ func (r *ArcadeDBClusterReconciler) judgeWait(c *v1alpha1.ArcadeDBCluster, v *re
 	if v.sts == nil {
 		return
 	}
-	r.noteWait(c, v)
+	r.noteWait(c, v, true)
+	r.looked.Store(client.ObjectKeyFromObject(c), new(int))
 	for i := range c.Status.LostMembers {
 		m := &c.Status.LostMembers[i]
-		if m.BlockedSince.IsZero() {
-			continue
-		}
-		m.HoldEnded = m.HoldEnded || r.now().After(m.BlockedSince.Add(stepTimeout(c)))
-		if !r.now().Before(m.BlockedSeen.Add(blockedSeenEvery)) {
-			m.BlockedSeen = r.metaNow()
-		}
+		m.HoldEnded = m.HoldEnded || !m.BlockedSince.IsZero() && r.now().After(m.BlockedSince.Add(stepTimeout(c)))
 	}
 }
 
