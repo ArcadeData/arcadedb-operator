@@ -347,7 +347,8 @@ The wait ends:
 
 - when the replacement is over;
 - when it could not start for longer than `upgradePolicy.stepTimeout`, for example without a majority, or in a cluster of one or
-  two members (`lostMembers[].holdEnded`). The grace period and a running backup do not count;
+  two members (`lostMembers[].holdEnded`). The grace period and a running backup do not count. After more than two minutes in
+  which the operator did not run, or could not look at the cluster, this time starts anew;
 - when an attempt was dropped, until the next one starts;
 - when it takes too long after the deletion of the claims: see `NodeReplacementTimedOut` below.
 

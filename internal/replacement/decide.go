@@ -55,7 +55,7 @@ const defaultGracePeriod = 10 * time.Minute
 
 // Engaged reports whether a member is lost or being replaced and nothing ends the hold: other changes stand still. That a
 // replacement could not start for too long is recorded in holdEnded and not computed here: after a time in which no operator ran, a
-// blockedSince may be about something that is over.
+// blockedSince may be about something that is over, and then it counts anew.
 func Engaged(st *v1alpha1.ArcadeDBClusterStatus) bool {
 	if st.NodeReplacement != nil {
 		return !st.NodeReplacement.TimedOut

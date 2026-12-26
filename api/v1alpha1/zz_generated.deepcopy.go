@@ -685,6 +685,7 @@ func (in *LostMember) DeepCopyInto(out *LostMember) {
 	*out = *in
 	in.Since.DeepCopyInto(&out.Since)
 	in.BlockedSince.DeepCopyInto(&out.BlockedSince)
+	in.BlockedSeen.DeepCopyInto(&out.BlockedSeen)
 	in.DroppedAt.DeepCopyInto(&out.DroppedAt)
 	if in.OthersUpdated != nil {
 		in, out := &in.OthersUpdated, &out.OthersUpdated

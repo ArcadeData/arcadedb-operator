@@ -47,6 +47,12 @@ const (
 	// reasonNodeReplacementTimedOut: a replacement that is past the point of no return holds nothing back any more.
 	reasonNodeReplacementTimedOut = "NodeReplacementTimedOut"
 
+	// blockedGap is how long nobody has to look at a blocked replacement before the block counts anew: it may have been over in
+	// between. A lost member is looked at every requeueNotReady, and a restart of the operator takes less.
+	blockedGap = 2 * time.Minute
+	// blockedSeenEvery is how old blockedSeen gets while the block lasts, to not write the status at every look.
+	blockedSeenEvery = 30 * time.Second
+
 	waitsForNodeReplacement = "the replacement of a member whose node is gone"
 )
 
@@ -341,7 +347,8 @@ func lostOrReplaced(c *v1alpha1.ArcadeDBCluster, pod string) bool {
 
 // noteWait finds out what the replacement of the next lost member waits for, and keeps what the hold rests on in the entries: the
 // last answer about the other members, and since when the wait is for something that ends the hold. When another member is next
-// than before, a block that lasts did not start anew.
+// than before, a block that lasts did not start anew. It did after a time in which nobody looked, for example without an operator,
+// and a hold that it had ended is back.
 func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
 	others := othersOf(c, v.sts, v.pods)
 	var next string
@@ -350,11 +357,11 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 		v.wait = replacement.Wait{Reason: reasonNodeLossUnknown, Message: v.unknown}
 	}
 	blocked := v.wait.Reason != "" && !v.wait.Holds
-	since, ended := r.metaNow(), false
+	since, seen, ended := r.metaNow(), r.metaNow(), false
 	for _, m := range c.Status.LostMembers {
-		// Only one entry has it.
-		if !m.BlockedSince.IsZero() {
-			since, ended = m.BlockedSince, m.HoldEnded
+		// Only one entry has it. Without blockedSeen it is from an operator, or in a CRD, that does not know the field.
+		if !m.BlockedSince.IsZero() && (m.BlockedSeen.IsZero() || !r.now().After(m.BlockedSeen.Add(blockedGap))) {
+			since, seen, ended = m.BlockedSince, m.BlockedSeen, m.HoldEnded
 		}
 	}
 	if n := c.Status.NodeReplacement; n != nil && others.Updated != nil {
@@ -365,9 +372,9 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 		if others.Updated != nil {
 			m.OthersUpdated = others.Updated
 		}
-		m.BlockedSince, m.HoldEnded = metav1.Time{}, false
+		m.BlockedSince, m.BlockedSeen, m.HoldEnded = metav1.Time{}, metav1.Time{}, false
 		if blocked && m.Pod == next {
-			m.BlockedSince, m.HoldEnded = since, ended
+			m.BlockedSince, m.BlockedSeen, m.HoldEnded = since, seen, ended
 		}
 	}
 	r.noteDue(c, v)
@@ -405,7 +412,13 @@ func (r *ArcadeDBClusterReconciler) judgeWait(c *v1alpha1.ArcadeDBCluster, v *re
 	r.noteWait(c, v)
 	for i := range c.Status.LostMembers {
 		m := &c.Status.LostMembers[i]
-		m.HoldEnded = m.HoldEnded || !m.BlockedSince.IsZero() && r.now().After(m.BlockedSince.Add(stepTimeout(c)))
+		if m.BlockedSince.IsZero() {
+			continue
+		}
+		m.HoldEnded = m.HoldEnded || r.now().After(m.BlockedSince.Add(stepTimeout(c)))
+		if !r.now().Before(m.BlockedSeen.Add(blockedSeenEvery)) {
+			m.BlockedSeen = r.metaNow()
+		}
 	}
 }
 

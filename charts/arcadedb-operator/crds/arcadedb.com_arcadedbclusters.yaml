@@ -682,9 +682,14 @@ spec:
                   description: LostMember is a member whose volume is on a node that
                     is gone.
                   properties:
+                    blockedSeen:
+                      description: blockedSeen is when the operator last looked at
+                        the members and found that the replacement cannot start.
+                      format: date-time
+                      type: string
                     blockedSince:
                       description: blockedSince is since when a replacement cannot
-                        start.
+                        start. It starts anew when nobody has looked for some minutes.
                       format: date-time
                       type: string
                     droppedAt:

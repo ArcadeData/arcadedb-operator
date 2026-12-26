@@ -59,9 +59,13 @@ type LostMember struct {
 	// since is when the member was first seen as lost; the grace period counts from it.
 	Since metav1.Time `json:"since"`
 
-	// blockedSince is since when a replacement cannot start.
+	// blockedSince is since when a replacement cannot start. It starts anew when nobody has looked for some minutes.
 	// +optional
 	BlockedSince metav1.Time `json:"blockedSince,omitzero"`
+
+	// blockedSeen is when the operator last looked at the members and found that the replacement cannot start.
+	// +optional
+	BlockedSeen metav1.Time `json:"blockedSeen,omitzero"`
 
 	// holdEnded is true once the replacement could not start for longer than upgradePolicy.stepTimeout, so changes that
 	// wait for it go on.
