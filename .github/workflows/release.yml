@@ -9,8 +9,9 @@ on:
 permissions:
   contents: read
 
+# One group per tag: GitHub keeps only the newest of the runs that wait in a group, and would drop the release of another tag.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -55,13 +56,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: hack/release.sh "$GITHUB_REF_NAME"
 
-      # Proves to Artifact Hub that the chart is ours. The id is the one that it shows after the chart was added there.
+  # Proves to Artifact Hub that the chart is ours. The id is the one that it shows after the chart was added there.
+  # A job of its own, so that it can run again alone: the job above refuses a version that is released.
+  ownership:
+    name: Artifact Hub ownership file
+    needs: release
+    if: vars.ARTIFACTHUB_REPOSITORY_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
       - name: Set up ORAS
-        if: vars.ARTIFACTHUB_REPOSITORY_ID != ''
         uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
-      - name: Publish the Artifact Hub ownership file
-        if: vars.ARTIFACTHUB_REPOSITORY_ID != ''
+      - name: Publish the file
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY_ID: ${{ vars.ARTIFACTHUB_REPOSITORY_ID }}

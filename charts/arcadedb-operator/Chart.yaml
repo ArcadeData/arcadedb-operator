@@ -31,12 +31,12 @@ annotations:
       version: v1alpha1
       name: arcadedbbackups.arcadedb.com
       displayName: ArcadeDB backup
-      description: One backup of the databases of a cluster to S3
+      description: One backup of the databases of a cluster to S3. Needs ArcadeDB 27.1.1 or later
     - kind: ArcadeDBBackupSchedule
       version: v1alpha1
       name: arcadedbbackupschedules.arcadedb.com
       displayName: ArcadeDB backup schedule
-      description: Creates backups of a cluster on a schedule
+      description: Creates backups of a cluster on a schedule. Needs ArcadeDB 27.1.1 or later
     - kind: ArcadeDBRestore
       version: v1alpha1
       name: arcadedbrestores.arcadedb.com
@@ -48,23 +48,22 @@ annotations:
       metadata:
         name: demo
       spec:
-        version: "27.1.1"
+        version: "26.12.1"
         replicas: 3
         credentialsSecret: arcadedb-root
         storage:
           size: 20Gi
-        backup:
-          destination:
-            bucket: my-backups
-            prefix: production
-            region: eu-west-1
-            credentialsSecretRef: s3-credentials
     - apiVersion: arcadedb.com/v1alpha1
       kind: ArcadeDBBackup
       metadata:
         name: demo-manual
       spec:
         clusterRef: demo
+        destination:
+          bucket: my-backups
+          prefix: production
+          region: eu-west-1
+          credentialsSecretRef: s3-credentials
     - apiVersion: arcadedb.com/v1alpha1
       kind: ArcadeDBBackupSchedule
       metadata:
@@ -74,6 +73,11 @@ annotations:
         timeZone: Europe/Rome
         template:
           clusterRef: demo
+          destination:
+            bucket: my-backups
+            prefix: production
+            region: eu-west-1
+            credentialsSecretRef: s3-credentials
     - apiVersion: arcadedb.com/v1alpha1
       kind: ArcadeDBRestore
       metadata:

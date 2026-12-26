@@ -1239,7 +1239,7 @@ image, the chart, and a release on GitHub, and leaves the image tag `latest` to 
 git fetch origin && git tag v1.2.3 origin/main && git push origin v1.2.3
 ```
 
-- When it fails halfway, run the job again. A released version is never published again.
+- When it fails halfway, run the failed jobs again. A released version is never published again.
 - Check the notes of the release: GitHub lists the pull requests since the last one, candidates included.
 - After a release that is no candidate, set `version` and `appVersion` in `Chart.yaml` to the next version, for the snapshots.
 - After the very first one, make the package `charts/arcadedb-operator` public on GitHub, if it is not. Then add
