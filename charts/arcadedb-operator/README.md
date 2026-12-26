@@ -13,7 +13,8 @@ helm install arcadedb-operator oci://ghcr.io/arcadedata/charts/arcadedb-operator
 ```
 
 This watches every namespace. With `--set watchNamespace=<namespace>` the operator watches only that one, with a namespaced
-Role; the CRDs are cluster-scoped all the same.
+Role; the CRDs are cluster-scoped all the same. In that case add `-n <namespace>` to both commands below, as the operator sees
+no cluster in another namespace.
 
 Then create a cluster:
 
