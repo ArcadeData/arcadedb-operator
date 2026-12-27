@@ -82,7 +82,7 @@ var scaleReasons = map[string]bool{
 func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient,
 	loss *replaceView) (done bool, err error) {
 	if loss.wait.Reason == replacement.WaitScaleDown {
-		if loss.scaleTakenBack, err = r.takeBackScaleDown(ctx, c, cl); err != nil {
+		if loss.scaleTakenBack, err = r.takeBackScaleDown(ctx, c, loss.sts, cl); err != nil {
 			return false, err
 		}
 		if loss.scaleTakenBack {
@@ -134,7 +134,7 @@ func (r *ArcadeDBClusterReconciler) reconcileScale(ctx context.Context, c *v1alp
 		}
 	}
 	if want > cur {
-		if lost := r.scaleWaitsFor(c, loss, ""); lost != "" {
+		if lost := r.scaleWaitsFor(c, loss); lost != "" {
 			scaleWaits(c, want, lost)
 			return false, nil
 		}
@@ -219,6 +219,30 @@ func nextRemoval(c *v1alpha1.ArcadeDBCluster, cur int32) string {
 	return next
 }
 
+// leavingMembers returns the members that a scale-down is to remove, the next one first, as long as nextRemoval has one. A lost
+// one among them needs no replacement. One that is not the next counts only when the members that stay are Ready enough for every
+// removal before it, or the scale-down could wait for the replacement that it keeps from starting.
+func leavingMembers(c *v1alpha1.ArcadeDBCluster, cur int32) []string {
+	next := nextRemoval(c, cur)
+	if next == "" {
+		return nil
+	}
+	leaving := []string{next}
+	for ord := cur - 1; ord > c.Spec.Replicas; ord-- {
+		ready := 0
+		for _, m := range c.Status.Members {
+			if m.Ready && ordinalOf(m.Pod) < ord {
+				ready++
+			}
+		}
+		if ready < majorityOf(int(ord)) {
+			break
+		}
+		leaving = append(leaving, podName(c, ord-1))
+	}
+	return leaving
+}
+
 // scaleWaits reports that the scale to want members waits for the replacement of the member lost. When Progressing is about that
 // replacement already, it stays.
 func scaleWaits(c *v1alpha1.ArcadeDBCluster, want int32, lost string) {
@@ -229,18 +253,18 @@ func scaleWaits(c *v1alpha1.ArcadeDBCluster, want int32, lost string) {
 }
 
 // takeBackScaleDown clears a scale-down whose member is still in the Raft group, when it alone keeps the replacement of another
-// member from starting: each would wait for the other. The spec still asks for it, so it starts again afterwards. The leader's list
+// member from starting: each would wait for the other. Not for a member that the scale-down removes later, see leavingMembers. The spec still asks for it, so it starts again afterwards. The leader's list
 // decides, as startedAt goes when the leadership moves back to the member: while that list cannot be read, nothing is taken back.
 // A removal that was asked for may still be under way. Only when that is long ago, and too few members are Ready to ask again, was
 // it lost with its leader. One that gets through after all does no harm, as the replacement counts only members that are listed.
-func (r *ArcadeDBClusterReconciler) takeBackScaleDown(ctx context.Context, c *v1alpha1.ArcadeDBCluster, cl arcade.ArcadeClient) (taken bool, err error) {
+func (r *ArcadeDBClusterReconciler) takeBackScaleDown(ctx context.Context, c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, cl arcade.ArcadeClient) (taken bool, err error) {
 	sd := c.Status.ScaleDown
 	if sd == nil || sd.Removing == "" || !slices.Contains([]string{"", stepTransferLeader, stepRemovePeer}, sd.Step) {
 		return false, nil
 	}
 	without := c.DeepCopy()
 	without.Status.ScaleDown = nil
-	lost, wait := replacement.MayStart(without, replacement.Others{}, r.now())
+	lost, wait := replacement.MayStart(without, replacement.Others{Leaving: leavingMembers(without, replicasOf(sts))}, r.now())
 	if lost == "" || lost == sd.Removing || wait.Reason != "" {
 		return false, nil
 	}
@@ -287,7 +311,7 @@ func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, lo
 		}
 		return
 	}
-	if lost := r.scaleWaitsFor(c, loss, podName(c, cur-1)); lost != "" {
+	if lost := r.scaleWaitsFor(c, loss, append(leavingMembers(c, cur), podName(c, cur-1))...); lost != "" {
 		scaleWaits(c, want, lost)
 		return
 	}

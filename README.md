@@ -341,7 +341,7 @@ new settings:
 |---|---|
 | `image`, `version`, `resources` and every other change of the pod template, rolling restarts, full restarts, the backup before an upgrade | From the moment the member is lost. |
 | An upgrade that has started | Stands still, and its step timeout with it. A pod that is restarting comes back first. A new member then starts on the new image. |
-| Scaling | From the end of the grace period. A scale-down that removes the lost member itself goes first, but only before its replacement has started. |
+| Scaling | From the end of the grace period. A scale-down that removes the lost member, also after other ones, goes first, but only before its replacement has started. When it cannot remove the ones before, as too few of the members that stay are Ready, the lost member is replaced. |
 | Backups and restores | From the end of the grace period. |
 
 A full restart after a certificate has expired does not wait, but changes only the settings of TLS and the token. The other
@@ -360,7 +360,8 @@ The wait ends:
 deleted one already. `Degraded` says so. Repair that, or turn `nodeReplacement` off, which ends the replacement once the claims can
 be read. When something else cannot be read or judged, such as the nodes, the replacement is dropped after the step timeout.
 
-A scale-down that has not removed its member from the Raft group yet is taken back for a replacement, and starts again after it.
+A scale-down that has not removed its member from the Raft group yet is taken back for the replacement of a member that stays, and
+starts again after it.
 The annotation `arcadedb.com/force-scale-down` is kept for it. If you give that scale-down up in the meantime, remove the
 annotation by hand, or a later scale-down below a majority is not refused.
 
