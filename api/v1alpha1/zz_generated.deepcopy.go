@@ -744,6 +744,8 @@ func (in *NodeReplacementSpec) DeepCopy() *NodeReplacementSpec {
 func (in *NodeReplacementState) DeepCopyInto(out *NodeReplacementState) {
 	*out = *in
 	in.StartedAt.DeepCopyInto(&out.StartedAt)
+	in.UnreadSince.DeepCopyInto(&out.UnreadSince)
+	in.UnreadSeen.DeepCopyInto(&out.UnreadSeen)
 	if in.Claims != nil {
 		in, out := &in.Claims, &out.Claims
 		*out = make([]LostClaim, len(*in))

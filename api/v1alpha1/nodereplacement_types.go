@@ -123,6 +123,15 @@ type NodeReplacementState struct {
 	// +optional
 	StartedAt metav1.Time `json:"startedAt,omitzero"`
 
+	// unreadSince is since when it cannot be known whether the volume is lost, before the first deletion. After
+	// upgradePolicy.stepTimeout the replacement is dropped.
+	// +optional
+	UnreadSince metav1.Time `json:"unreadSince,omitzero"`
+
+	// unreadSeen is when the operator last found that it cannot be known, within 30s.
+	// +optional
+	UnreadSeen metav1.Time `json:"unreadSeen,omitzero"`
+
 	// claims are the claims that may be deleted.
 	// +optional
 	Claims []LostClaim `json:"claims,omitempty"`

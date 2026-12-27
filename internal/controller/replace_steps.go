@@ -45,6 +45,8 @@ type stepWait struct {
 	graceRuns bool
 	// clockStops is for a wait that says nothing about the step: something cannot be read, or a run or a full restart goes first.
 	clockStops bool
+	// unread goes with clockStops when something cannot be read or judged, which may last for ever.
+	unread bool
 }
 
 // replaceMember runs the recorded step, and stops before the next one until that is stored: what is deleted cannot be brought
@@ -67,6 +69,7 @@ func (r *ArcadeDBClusterReconciler) replaceMember(ctx context.Context, c *v1alph
 		// The operator stops: what failed for that is nothing to report.
 		return true, err
 	}
+	r.noteUnread(c, n, wait.unread && !v.passed)
 	if c.Status.NodeReplacement == nil {
 		setProgressing(c, metav1.ConditionFalse, reasonAsExpected, n.Pod+" was replaced")
 	} else if n.Step == step {
@@ -99,7 +102,7 @@ func (r *ArcadeDBClusterReconciler) runStep(ctx context.Context, c *v1alpha1.Arc
 	case restartRuns(c) && n.Step == v1alpha1.ReplaceRemovePeer:
 		return stepWait{gone: aheadOfReplacement}, nil
 	case !v.known:
-		return stepWait{msg: v.unknown, clockStops: true}, nil
+		return stepWait{msg: v.unknown, clockStops: true, unread: true}, nil
 	case restartRuns(c) && !v.passed:
 		return stepWait{gone: aheadOfReplacement}, nil
 	case restartRuns(c) && n.Step == v1alpha1.ReplaceWaitForMember:
@@ -140,6 +143,10 @@ func (r *ArcadeDBClusterReconciler) judgeStep(ctx context.Context, c *v1alpha1.A
 		restarts := restartRuns(c) && wait.clockStops
 		n.TimedOut = taken > limit && !restarts
 	case wait.clockStops:
+		if wait.unread && r.now().After(n.UnreadSince.Add(limit)) {
+			// Others must not wait for ever for reads that may never work again.
+			r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, fmt.Sprintf("for longer than %s, %s", limit, wait.msg), false)
+		}
 		// Not with a write on every look, so between a quarter and a half of the time is left when this ends. Never more than that, so
 		// that one read that fails now and then does not start the time again.
 		if taken > limit*3/4 {
@@ -149,6 +156,22 @@ func (r *ArcadeDBClusterReconciler) judgeStep(ctx context.Context, c *v1alpha1.A
 		r.dropUnlessPassed(ctx, c, cl, n, reasonPeerStillPresent, fmt.Sprintf("it did not leave the Raft group within %s: %s", limit, wait.msg), false)
 	case taken > limit:
 		r.dropUnlessPassed(ctx, c, cl, n, reasonNodeLost, fmt.Sprintf("its volumes were not deleted within %s: %s", limit, wait.msg), false)
+	}
+}
+
+// noteUnread keeps since when it cannot be known whether the volume is lost. The time starts anew when nobody has
+// looked for long, for example without an operator, by the same rule as that of a block: see blockedGap.
+func (r *ArcadeDBClusterReconciler) noteUnread(c *v1alpha1.ArcadeDBCluster, n *v1alpha1.NodeReplacementState, unread bool) {
+	if !unread {
+		n.UnreadSince, n.UnreadSeen = metav1.Time{}, metav1.Time{}
+		return
+	}
+	_, looked := r.looked.Load(client.ObjectKeyFromObject(c))
+	if n.UnreadSince.IsZero() || !looked && r.now().After(n.UnreadSeen.Add(blockedGap)) {
+		n.UnreadSince = r.metaNow()
+	}
+	if !r.now().Before(n.UnreadSeen.Add(blockedSeenEvery)) {
+		n.UnreadSeen = r.metaNow()
 	}
 }
 
@@ -259,7 +282,7 @@ func (r *ArcadeDBClusterReconciler) stillLost(ctx context.Context, c *v1alpha1.A
 	err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: n.Pod}, p)
 	switch {
 	case client.IgnoreNotFound(err) != nil:
-		return nil, stepWait{msg: "its pod cannot be read: " + err.Error(), clockStops: true}
+		return nil, stepWait{msg: "its pod cannot be read: " + err.Error(), clockStops: true, unread: true}
 	case err == nil && (p.Spec.NodeName != "" || podIsReady(p)):
 		return nil, stepWait{gone: "its pod has a node"}
 	}
@@ -267,9 +290,9 @@ func (r *ArcadeDBClusterReconciler) stillLost(ctx context.Context, c *v1alpha1.A
 	loss, err := r.judgeMember(ctx, c, n.Pod, &nodes)
 	switch {
 	case err != nil:
-		return nil, stepWait{msg: "it is not known whether its volume is lost: " + err.Error(), clockStops: true}
+		return nil, stepWait{msg: "it is not known whether its volume is lost: " + err.Error(), clockStops: true, unread: true}
 	case loss.Unknown != "":
-		return nil, stepWait{msg: "it is not known whether its volume is lost: " + loss.Unknown, clockStops: true}
+		return nil, stepWait{msg: "it is not known whether its volume is lost: " + loss.Unknown, clockStops: true, unread: true}
 	case !loss.Lost, len(n.Claims) == 0, loss.claims[0] != n.Claims[0]:
 		return nil, stepWait{gone: "the volume that was lost is not lost any more"}
 	}
