@@ -220,18 +220,22 @@ func nextRemoval(c *v1alpha1.ArcadeDBCluster, cur int32) string {
 }
 
 // leavingMembers returns the members that a scale-down is to remove, the next one first, as long as nextRemoval has one. A lost
-// one among them needs no replacement. One that is not the next counts only when the members that stay are Ready enough for every
-// removal before it, or the scale-down could wait for the replacement that it keeps from starting.
+// one among them needs no replacement. One that is not the next counts only when enough of the members below it are Ready and listed
+// by the leader for every removal before it, see removePeer, or the scale-down could wait for the replacement that it keeps from
+// starting. During an upgrade only the next one counts: the upgrade goes ahead of the others, and needs them all.
 func leavingMembers(c *v1alpha1.ArcadeDBCluster, cur int32) []string {
 	next := nextRemoval(c, cur)
 	if next == "" {
 		return nil
 	}
 	leaving := []string{next}
+	if c.Status.Upgrade != nil {
+		return leaving
+	}
 	for ord := cur - 1; ord > c.Spec.Replicas; ord-- {
 		ready := 0
 		for _, m := range c.Status.Members {
-			if m.Ready && ordinalOf(m.Pod) < ord {
+			if m.Ready && !m.Unlisted && ordinalOf(m.Pod) < ord {
 				ready++
 			}
 		}

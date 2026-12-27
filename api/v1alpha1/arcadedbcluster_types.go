@@ -414,6 +414,9 @@ type MemberStatus struct {
 	Ready        bool     `json:"ready"`
 	// https is true when the member serves HTTPS. For a member without a pod it is what its pod will serve.
 	HTTPS bool `json:"https,omitempty"`
+	// unlisted is true when the leader answered with its peers, and this member is not among them. It counts for no majority then.
+	// +optional
+	Unlisted bool `json:"unlisted,omitempty"`
 }
 
 // ScaleDownState records the progress of a scale-down so it can resume after a restart.

@@ -493,14 +493,16 @@ var _ = Describe("Node replacement and scaling", func() {
 		}),
 	)
 
-	DescribeTable("replaces a lost member that a scale-down removes later, when too few others are Ready for that", func(recorded bool) {
-		e.running(5, replacing)
-		e.lose(3)
+	silent := func() {
 		e.silent[0] = true
 		e.kube()
-		e.settle()
+	}
+	DescribeTable("replaces a lost member that a scale-down removes later, when too few others count for that", func(recorded bool, prepare func()) {
+		e.running(5, replacing)
+		e.lose(3)
 		e.scaleTo(3)
 		graceOver()
+		prepare()
 		if recorded {
 			scaleDownAt(4, removes, 0)
 		}
@@ -512,8 +514,10 @@ var _ = Describe("Node replacement and scaling", func() {
 		Expect(e.replicas()).To(Equal(3))
 		Expect(removedPeers()).To(Equal([]int32{3, 4, 3}))
 	},
-		Entry("before the scale-down starts", false),
-		Entry("and takes the scale-down back", true),
+		Entry("as one is not Ready, before the scale-down starts", false, silent),
+		Entry("as the leader does not list one, before the scale-down starts", false, func() { unlist(1) }),
+		Entry("as one is not Ready, and takes the scale-down back", true, silent),
+		Entry("as the leader does not list one, and takes the scale-down back", true, func() { unlist(1) }),
 	)
 
 	It("replaces a lost member that a scale-down removes later, when that waits for an upgrade", func() {
@@ -991,13 +995,16 @@ var _ = Describe("Node replacement and upgrades", func() {
 		expectUpgraded(4)
 	})
 
-	It("lets the scale-down go first that removes another lost member after the one that an upgrade paused on", func() {
+	It("replaces another lost member that a scale-down removes after the one that an upgrade paused on, and does that first", func() {
 		lost := pausedOnLost(5)
 		loses(3)
+		e.reconcile()
 		e.scaleTo(3)
-		e.now = e.now.Add(10 * time.Minute)
+		e.now = e.now.Add(20 * time.Minute)
+		e.while(func() bool { return e.step() == "" }, func() { e.pass(1) })
+		Expect(e.get().Status.NodeReplacement.Pod).To(Equal(e.pod(3)))
+		Expect(e.replicas()).To(Equal(5))
 		e.while(func() bool { return e.replicas() == 5 }, func() { e.pass(1) })
-		Expect(e.deletes()).NotTo(ContainElement("X-3"))
 		Expect(e.pods()).NotTo(HaveKey(e.pod(lost)))
 		e.while(func() bool { return e.replicas() != 3 }, func() { e.pass(1) })
 		e.settle()

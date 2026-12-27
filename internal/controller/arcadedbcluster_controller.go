@@ -224,6 +224,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 
 	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
 	c.Status = status.Compute(c, obs, r.now())
+	noteUnlisted(c, obs)
 	reportAccess(c, problem, obs)
 	r.judgeWait(c, &loss)
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is

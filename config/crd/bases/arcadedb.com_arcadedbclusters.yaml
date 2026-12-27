@@ -775,6 +775,11 @@ spec:
                       type: string
                     ready:
                       type: boolean
+                    unlisted:
+                      description: unlisted is true when the leader answered with
+                        its peers, and this member is not among them. It counts for
+                        no majority then.
+                      type: boolean
                     version:
                       type: string
                   required:

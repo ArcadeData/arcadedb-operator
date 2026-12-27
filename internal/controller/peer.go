@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/status"
 )
 
 // peerRemoval is how far the removal of a peer got in this reconcile. With all of it empty, only startedAt was set.
@@ -99,6 +101,23 @@ func (r *ArcadeDBClusterReconciler) listedReady(ctx context.Context, c *v1alpha1
 		}
 	}
 	return ready, len(c.Status.Members)/2 + 1, nil
+}
+
+// noteUnlisted records which members the leader does not list, by the rule of listedReady and from the answer that the leader gave
+// to this reconcile. So detectLoss, which asks no server, can count like removePeer. Without such an answer none is unlisted.
+func noteUnlisted(c *v1alpha1.ArcadeDBCluster, obs []status.Observation) {
+	at := slices.IndexFunc(obs, func(o status.Observation) bool { return o.Pod.Name == c.Status.Leader })
+	if at < 0 || obs[at].Err != nil || obs[at].Member == nil {
+		return
+	}
+	leader := obs[at].Member
+	if !leader.IsLeader || !listsHost(leader.Peers, c.Status.Leader) {
+		return
+	}
+	for i := range c.Status.Members {
+		m := &c.Status.Members[i]
+		m.Unlisted = !peerListed(leader.Peers, m.Pod, m.PeerID)
+	}
 }
 
 // peersUnread is the removal of the peer of pod while the leader's peers cannot be read. Without an id that the member
