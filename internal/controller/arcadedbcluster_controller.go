@@ -91,6 +91,9 @@ type ArcadeDBClusterReconciler struct {
 	// new for each. Between two such looks the time does not matter for a block of a replacement, see blockedGap: only a queue of
 	// other clusters makes it long.
 	looked sync.Map
+	// unlisted has, by cluster, the pods that the leader did not list as peers when this process last observed the members, as a
+	// map[string]bool. See noteUnlisted.
+	unlisted sync.Map
 }
 
 // Least privilege: each verb below has a caller.
@@ -144,6 +147,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	c := &v1alpha1.ArcadeDBCluster{}
 	if err := r.reader().Get(ctx, req.NamespacedName, c); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.unlisted.Delete(req.NamespacedName)
 			setExpiryMetric(req.Namespace, req.Name, time.Time{})
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -224,7 +228,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 
 	prevDegraded := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionDegraded)
 	c.Status = status.Compute(c, obs, r.now())
-	noteUnlisted(c, obs)
+	r.noteUnlisted(c, obs)
 	reportAccess(c, problem, obs)
 	r.judgeWait(c, &loss)
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is

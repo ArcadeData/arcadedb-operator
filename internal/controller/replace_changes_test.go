@@ -518,7 +518,24 @@ var _ = Describe("Node replacement and scaling", func() {
 		Entry("as the leader does not list one, before the scale-down starts", false, func() { unlist(1) }),
 		Entry("as one is not Ready, and takes the scale-down back", true, silent),
 		Entry("as the leader does not list one, and takes the scale-down back", true, func() { unlist(1) }),
+		Entry("as the leader does not list one, after a restart of the operator", false, func() {
+			unlist(1)
+			e.restartOperator()
+		}),
 	)
+
+	It("hands the leadership of a member that goes only to one that the leader lists", func() {
+		e.running(7, replacing)
+		e.lose(5)
+		e.lead(e.pod(6))
+		e.scaleTo(5)
+		graceOver()
+		scaleDownAt(6, transfers, 0)
+		unlist(0)
+		e.reconcile()
+		Expect(e.get().Status.ScaleDown).To(HaveValue(And(HaveField("Removing", e.pod(6)), HaveField("TransferTarget", e.pod(1)))))
+		Expect(e.step()).To(BeEmpty())
+	})
 
 	It("replaces a lost member that a scale-down removes later, when that waits for an upgrade", func() {
 		e.running(5, replacing)

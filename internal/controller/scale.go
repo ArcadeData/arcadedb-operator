@@ -222,8 +222,8 @@ func nextRemoval(c *v1alpha1.ArcadeDBCluster, cur int32) string {
 // leavingMembers returns the members that a scale-down is to remove, the next one first, as long as nextRemoval has one. A lost
 // one among them needs no replacement. One that is not the next counts only when enough of the members below it are Ready and listed
 // by the leader for every removal before it, see removePeer, or the scale-down could wait for the replacement that it keeps from
-// starting. During an upgrade only the next one counts: the upgrade goes ahead of the others, and needs them all.
-func leavingMembers(c *v1alpha1.ArcadeDBCluster, cur int32) []string {
+// starting. unlisted is that of unlistedIn. During an upgrade only the next one counts: the upgrade goes ahead of the others, and needs them all.
+func leavingMembers(c *v1alpha1.ArcadeDBCluster, cur int32, unlisted map[string]bool) []string {
 	next := nextRemoval(c, cur)
 	if next == "" {
 		return nil
@@ -235,7 +235,7 @@ func leavingMembers(c *v1alpha1.ArcadeDBCluster, cur int32) []string {
 	for ord := cur - 1; ord > c.Spec.Replicas; ord-- {
 		ready := 0
 		for _, m := range c.Status.Members {
-			if m.Ready && !m.Unlisted && ordinalOf(m.Pod) < ord {
+			if m.Ready && !unlisted[m.Pod] && ordinalOf(m.Pod) < ord {
 				ready++
 			}
 		}
@@ -268,7 +268,7 @@ func (r *ArcadeDBClusterReconciler) takeBackScaleDown(ctx context.Context, c *v1
 	}
 	without := c.DeepCopy()
 	without.Status.ScaleDown = nil
-	lost, wait := replacement.MayStart(without, replacement.Others{Leaving: leavingMembers(without, replicasOf(sts))}, r.now())
+	lost, wait := replacement.MayStart(without, replacement.Others{Leaving: leavingMembers(without, replicasOf(sts), r.unlistedIn(c))}, r.now())
 	if lost == "" || lost == sd.Removing || wait.Reason != "" {
 		return false, nil
 	}
@@ -315,7 +315,7 @@ func (r *ArcadeDBClusterReconciler) startRemoval(c *v1alpha1.ArcadeDBCluster, lo
 		}
 		return
 	}
-	if lost := r.scaleWaitsFor(c, loss, append(leavingMembers(c, cur), podName(c, cur-1))...); lost != "" {
+	if lost := r.scaleWaitsFor(c, loss, append(leavingMembers(c, cur, r.unlistedIn(c)), podName(c, cur-1))...); lost != "" {
 		scaleWaits(c, want, lost)
 		return
 	}
@@ -407,10 +407,11 @@ func (r *ArcadeDBClusterReconciler) transferLeader(ctx context.Context, c *v1alp
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("waiting for a leader among the remaining members before removing %s", sd.Removing))
 		return false, nil
 	}
+	unlisted := r.unlistedIn(c)
 	// Prefer a member that stays after the whole scale-down, else one that stays after this pod.
-	target := lowestReadyBelow(c, min(sd.TargetReplicas, ord), behind)
+	target := lowestReadyBelow(c, min(sd.TargetReplicas, ord), behind, unlisted)
 	if target == nil {
-		target = lowestReadyBelow(c, ord, behind)
+		target = lowestReadyBelow(c, ord, behind, unlisted)
 	}
 	if target == nil || target.PeerID == "" {
 		setProgressing(c, metav1.ConditionTrue, reasonWaitingForLeader, fmt.Sprintf("no Ready member to take the leadership from %s", sd.Removing)+describeBehind(c, behind))
@@ -576,13 +577,14 @@ func (r *ArcadeDBClusterReconciler) setReplicas(ctx context.Context, c *v1alpha1
 	return nil
 }
 
-// lowestReadyBelow returns the Ready member with the lowest ordinal below ord, but not behind.
-func lowestReadyBelow(c *v1alpha1.ArcadeDBCluster, ord int32, behind string) *v1alpha1.MemberStatus {
+// lowestReadyBelow returns the Ready member with the lowest ordinal below ord, but not behind, nor one that is unlisted: the
+// leader hands the leadership only to a peer.
+func lowestReadyBelow(c *v1alpha1.ArcadeDBCluster, ord int32, behind string, unlisted map[string]bool) *v1alpha1.MemberStatus {
 	var best *v1alpha1.MemberStatus
 	for i := range c.Status.Members {
 		m := &c.Status.Members[i]
 		o := ordinalOf(m.Pod)
-		if m.Ready && m.Pod != behind && o >= 0 && o < ord && (best == nil || o < ordinalOf(best.Pod)) {
+		if m.Ready && m.Pod != behind && !unlisted[m.Pod] && o >= 0 && o < ord && (best == nil || o < ordinalOf(best.Pod)) {
 			best = m
 		}
 	}

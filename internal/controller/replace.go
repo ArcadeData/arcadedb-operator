@@ -320,8 +320,8 @@ func (r *ArcadeDBClusterReconciler) judgeClaim(ctx context.Context, c *v1alpha1.
 // othersOf says what the pods of the members that are not lost tell, nor being replaced. A lost one tells nothing: it neither runs a
 // revision nor settles before it is replaced, so that two lost members would wait for each other. It also names the members that a
 // scale-down is about to remove.
-func othersOf(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, pods *upgradeView) replacement.Others {
-	others := replacement.Others{Leaving: leavingMembers(c, replicasOf(sts))}
+func (r *ArcadeDBClusterReconciler) othersOf(c *v1alpha1.ArcadeDBCluster, sts *appsv1.StatefulSet, pods *upgradeView) replacement.Others {
+	others := replacement.Others{Leaving: leavingMembers(c, replicasOf(sts), r.unlistedIn(c))}
 	if pods.target == "" || sts.Status.ObservedGeneration < sts.Generation {
 		return others
 	}
@@ -367,7 +367,7 @@ func (r *ArcadeDBClusterReconciler) forgetOldBlock(c *v1alpha1.ArcadeDBCluster) 
 // last answer about the other members, and since when the wait is for something that ends the hold. When another member is next
 // than before, a block that lasts did not start anew. Only a look at the members, observed, starts or refreshes the time.
 func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView, observed bool) {
-	others := othersOf(c, v.sts, v.pods)
+	others := r.othersOf(c, v.sts, v.pods)
 	var next string
 	next, v.wait = replacement.MayStart(c, others, r.now())
 	if next != "" && (!v.known || v.unsure[next]) {

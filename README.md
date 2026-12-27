@@ -1165,7 +1165,7 @@ kubectl annotate arcadedbcluster demo arcadedb.com/resume-upgrade=true
 ## Status
 
 `kubectl get arcadedbcluster` shows the phase, the leader and the replicas. `status` also carries `members` (per pod:
-peer id, leader id, version, capabilities, applied index, lag, ready, and `unlisted` when the leader does not list it as a peer), `observedGeneration`, `initialPeers`,
+peer id, leader id, version, capabilities, applied index, lag, ready), `observedGeneration`, `initialPeers`,
 `scaleDown` and `upgrade`, and:
 
 | Field | Meaning |

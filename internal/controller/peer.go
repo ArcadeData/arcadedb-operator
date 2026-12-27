@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
@@ -103,21 +104,30 @@ func (r *ArcadeDBClusterReconciler) listedReady(ctx context.Context, c *v1alpha1
 	return ready, len(c.Status.Members)/2 + 1, nil
 }
 
-// noteUnlisted records which members the leader does not list, by the rule of listedReady and from the answer that the leader gave
-// to this reconcile. So detectLoss, which asks no server, can count like removePeer. Without such an answer none is unlisted.
-func noteUnlisted(c *v1alpha1.ArcadeDBCluster, obs []status.Observation) {
+// noteUnlisted remembers which members the leader does not list, by the rule of listedReady and from the answer that the leader gave
+// to this reconcile. So detectLoss, which asks no server, can count like removePeer. Without such an answer, or before the first one
+// after a start of the operator, nobody is unlisted: that only delays the start of a replacement until the next look.
+func (r *ArcadeDBClusterReconciler) noteUnlisted(c *v1alpha1.ArcadeDBCluster, obs []status.Observation) {
+	key := client.ObjectKeyFromObject(c)
 	at := slices.IndexFunc(obs, func(o status.Observation) bool { return o.Pod.Name == c.Status.Leader })
-	if at < 0 || obs[at].Err != nil || obs[at].Member == nil {
+	if at < 0 || obs[at].Err != nil || obs[at].Member == nil || !obs[at].Member.IsLeader || !listsHost(obs[at].Member.Peers, c.Status.Leader) {
+		r.unlisted.Delete(key)
 		return
 	}
-	leader := obs[at].Member
-	if !leader.IsLeader || !listsHost(leader.Peers, c.Status.Leader) {
-		return
+	unlisted := map[string]bool{}
+	for _, m := range c.Status.Members {
+		if !peerListed(obs[at].Member.Peers, m.Pod, m.PeerID) {
+			unlisted[m.Pod] = true
+		}
 	}
-	for i := range c.Status.Members {
-		m := &c.Status.Members[i]
-		m.Unlisted = !peerListed(leader.Peers, m.Pod, m.PeerID)
-	}
+	r.unlisted.Store(key, unlisted)
+}
+
+// unlistedIn returns what noteUnlisted remembers of the cluster.
+func (r *ArcadeDBClusterReconciler) unlistedIn(c *v1alpha1.ArcadeDBCluster) map[string]bool {
+	unlisted, _ := r.unlisted.Load(client.ObjectKeyFromObject(c))
+	pods, _ := unlisted.(map[string]bool)
+	return pods
 }
 
 // peersUnread is the removal of the peer of pod while the leader's peers cannot be read. Without an id that the member
