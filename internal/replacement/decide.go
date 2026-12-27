@@ -115,9 +115,9 @@ type Wait struct {
 
 // Others is what the StatefulSet and the pods other than the lost ones say.
 type Others struct {
-	Updated *bool  // all run the update revision; nil: not known
-	Busy    string // during an upgrade: the pod that is gone, terminating, or updated and not settled
-	Leaving string // the member that a scale-down removes next, which may start and is not in the status yet
+	Updated *bool    // all run the update revision; nil: not known
+	Busy    string   // during an upgrade: the pod that is gone, terminating, or updated and not settled
+	Leaving []string // the members that a scale-down is to remove, which may go on and has not recorded the next one yet
 }
 
 // MayStart returns the member to replace next, "" when none is lost, and what it waits for, zero when it may start. It decides
@@ -171,11 +171,11 @@ func majorityWait(c *v1alpha1.ArcadeDBCluster, pod string) Wait {
 }
 
 // scaleDownWait: a scale-down that has chosen its member goes on or is taken back first. That is up to the scale-down, as it
-// knows whether the removal of the peer was asked for. One that has not started goes first only when it removes pod itself.
+// knows whether the removal of the peer was asked for. One that has not started goes first only when it removes pod too.
 func scaleDownWait(c *v1alpha1.ArcadeDBCluster, others Others, pod string) Wait {
 	sd := c.Status.ScaleDown
 	switch {
-	case others.Leaving == pod:
+	case slices.Contains(others.Leaving, pod):
 		// While it waits for a run, that is what the replacement would wait for too.
 		return Wait{Reason: WaitScaleDown, Message: "a scale-down is to remove the same member", Holds: c.Status.ActiveRun != nil}
 	case sd == nil || sd.Removing == "":

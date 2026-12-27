@@ -464,6 +464,102 @@ var _ = Describe("Node replacement and scaling", func() {
 		Entry("recorded, after the grace period", true, graceOver),
 	)
 
+	DescribeTable("leaves the lost member to the scale-down that removes it after another one", func(prepare func()) {
+		e.running(5, replacing)
+		e.lose(3)
+		e.scaleTo(3)
+		prepare()
+		e.while(func() bool { return e.replicas() != 3 || e.get().Status.ScaleDown != nil }, func() { e.pass(1) })
+		e.settle()
+		Expect(removedPeers()).To(Equal([]int32{4, 3}))
+		Expect(e.lost()).To(BeEmpty())
+		Expect(e.events()).NotTo(ContainSubstring("NodeReplacementStarted"))
+		e.expectDegraded("AsExpected")
+	},
+		Entry("during the grace period", func() {}),
+		Entry("after the grace period", graceOver),
+		Entry("with the other removal under way after the grace period", func() {
+			graceOver()
+			scaleDownAt(4, removes, 0)
+		}),
+		Entry("after a run", func() {
+			end := e.run()
+			graceOver()
+			e.pass(13)
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(e.condition("Progressing").Reason).To(Equal("WaitingForRun"))
+			end()
+		}),
+	)
+
+	silent := func() {
+		e.silent[0] = true
+		e.kube()
+	}
+	DescribeTable("replaces a lost member that a scale-down removes later, when too few others count for that", func(recorded bool, prepare func()) {
+		e.running(5, replacing)
+		e.lose(3)
+		e.scaleTo(3)
+		graceOver()
+		prepare()
+		if recorded {
+			scaleDownAt(4, removes, 0)
+		}
+		e.until(removes, e.reconcile)
+		Expect(e.get().Status.ScaleDown).To(BeNil())
+		e.until("", e.tick)
+		Expect(removedPeers()).To(Equal([]int32{3}))
+		e.settle()
+		Expect(e.replicas()).To(Equal(3))
+		Expect(removedPeers()).To(Equal([]int32{3, 4, 3}))
+	},
+		Entry("as one is not Ready, before the scale-down starts", false, silent),
+		Entry("as the leader does not list one, before the scale-down starts", false, func() { unlist(1) }),
+		Entry("as one is not Ready, and takes the scale-down back", true, silent),
+		Entry("as the leader does not list one, and takes the scale-down back", true, func() { unlist(1) }),
+		Entry("as the leader does not list one, after a restart of the operator", false, func() {
+			unlist(1)
+			e.restartOperator()
+		}),
+	)
+
+	It("forgets which members the leader does not list once the cluster is deleted", func() {
+		e.running(3, replacing)
+		unlist(1)
+		e.reconcile()
+		c := e.get()
+		Expect(e.r.unlistedIn(c)).To(HaveKey(e.pod(1)))
+		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
+		e.reconcile()
+		Expect(e.r.unlistedIn(c)).To(BeEmpty())
+	})
+
+	It("hands the leadership of a member that goes only to one that the leader lists", func() {
+		e.running(7, replacing)
+		e.lose(5)
+		e.lead(e.pod(6))
+		e.scaleTo(5)
+		graceOver()
+		scaleDownAt(6, transfers, 0)
+		unlist(0)
+		e.reconcile()
+		Expect(e.get().Status.ScaleDown).To(HaveValue(And(HaveField("Removing", e.pod(6)), HaveField("TransferTarget", e.pod(1)))))
+		Expect(e.step()).To(BeEmpty())
+	})
+
+	It("replaces a lost member that a scale-down removes later, when that waits for an upgrade", func() {
+		e.running(5, replacing)
+		e.lose(3)
+		e.scaleTo(3)
+		graceOver()
+		e.setStatus(func(st *v1alpha1.ArcadeDBClusterStatus) {
+			st.Upgrade = &v1alpha1.UpgradeState{TargetRevision: e.sts().Status.UpdateRevision, Step: "SelectPod", StartedAt: metav1.NewTime(e.now)}
+		})
+		e.reconcile()
+		Expect(e.step()).To(Equal(removes))
+	})
+
 	It("lets the scale-down of the lost member wait for a run, with the template held and ahead of queued runs", func() {
 		e.running(3, replacing)
 		e.lose(2)
@@ -925,6 +1021,23 @@ var _ = Describe("Node replacement and upgrades", func() {
 		Expect(e.get().Status.ScaleDown).To(HaveValue(HaveField("Removing", e.pod(lost))))
 		e.settle()
 		expectUpgraded(4)
+	})
+
+	It("replaces another lost member that a scale-down removes after the one that an upgrade paused on, and does that first", func() {
+		lost := pausedOnLost(5)
+		loses(3)
+		e.reconcile()
+		e.scaleTo(3)
+		e.now = e.now.Add(20 * time.Minute)
+		e.while(func() bool { return e.step() == "" }, func() { e.pass(1) })
+		Expect(e.get().Status.NodeReplacement.Pod).To(Equal(e.pod(3)))
+		Expect(e.replicas()).To(Equal(5))
+		e.while(func() bool { return e.replicas() == 5 }, func() { e.pass(1) })
+		Expect(e.pods()).NotTo(HaveKey(e.pod(lost)))
+		e.while(func() bool { return e.replicas() != 3 }, func() { e.pass(1) })
+		e.settle()
+		Expect(e.lost()).To(BeEmpty())
+		expectUpgraded(3)
 	})
 
 	It("lets no other scale pass a paused upgrade", func() {

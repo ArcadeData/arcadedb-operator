@@ -162,8 +162,7 @@ var _ = Describe("Node replacement under stress", func() {
 		endsWell(to, testImage, replaced...)
 	},
 		Entry("two that stay", 3, 0, 1, 0, 1),
-		// Member 3 is not the next one that the scale-down removes, so it is replaced before.
-		Entry("one that stays and one that goes later", 3, 0, 3, 0, 3),
+		Entry("one that stays and one that goes later", 3, 0, 3, 0),
 		Entry("the two that go", 3, 3, 4),
 		Entry("one that stays and the last", 4, 1, 4, 1),
 	)
