@@ -398,6 +398,9 @@ func (r *ArcadeDBClusterReconciler) applySpec(ctx context.Context, c *v1alpha1.A
 		if gate.closed() || c.Status.FullRestart.SettingsOnly {
 			keep, sec.settingsOnly = "", true
 		}
+	case live == nil && c.Status.FullRestart != nil && c.Status.FullRestart.Image != "":
+		// Also when the hold is over: the restart brings the members back on this image, and the other one is an upgrade after it.
+		keep = c.Status.FullRestart.Image
 	case gate.closed() || !replacement.HoldsTemplate(&c.Status):
 	case live == nil:
 		// Only the image can be kept. During and after a full restart the members may run a newer one than the last completed.

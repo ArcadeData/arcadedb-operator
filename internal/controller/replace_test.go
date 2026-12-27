@@ -2604,6 +2604,54 @@ var _ = Describe("Node replacement", func() {
 				Entry("WaitForMember", "WaitForMember"),
 			)
 
+			// runsNewer is a cluster whose last upgrade was never recorded as complete, such as after a failed full restart.
+			runsNewer := func() {
+				GinkgoHelper()
+				c := e.get()
+				c.Status.LastCompletedImage = "arcadedata/arcadedb:26.11.1"
+				Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			}
+			DescribeTable("creates a deleted StatefulSet with the image that is held", func(reached func(f *v1alpha1.FullRestartState) bool, withPods bool, prepare func()) {
+				soon()
+				e.until(atPod, e.reconcile)
+				if prepare != nil {
+					prepare()
+				}
+				expire()
+				e.stopAfterWrite = true
+				e.while(begun, e.reconcile)
+				e.stopAfterWrite = false
+				e.while(func() bool { return !reached(restart()) }, func() { e.pass(1) })
+				Expect(restart().SettingsOnly).To(BeTrue())
+				Expect(templateImage(e.sts())).To(Equal(testImage))
+				Expect(k8sClient.Delete(ctx, e.sts())).To(Succeed())
+				if withPods {
+					for _, p := range e.pods() {
+						Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
+					}
+				}
+				e.reconcile()
+				Expect(templateImage(e.sts())).To(Equal(testImage))
+				Expect(mounted(e.sts().Spec.Template.Spec)).To(Equal(e.get().Status.TLS.SecretName))
+
+				By("the restart and the replacement, before the image")
+				back()
+				e.while(func() bool { return restart() != nil || e.step() != "" }, func() {
+					Expect(templateImage(e.sts())).To(Equal(testImage))
+					e.tick()
+				})
+				e.settle()
+				Expect(templateImage(e.sts())).To(Equal(otherImage))
+				Expect(e.get().Status.LastCompletedImage).To(Equal(otherImage))
+			},
+				Entry("before the restart has written the template", func(*v1alpha1.FullRestartState) bool { return true }, false, nil),
+				Entry("before a member stopped", func(f *v1alpha1.FullRestartState) bool { return f.Revision != "" }, false, nil),
+				Entry("while the members start", func(f *v1alpha1.FullRestartState) bool { return f.Step == stepStarting }, false, nil),
+				Entry("with its pods", func(f *v1alpha1.FullRestartState) bool { return f.Step == stepStarting }, true, nil),
+				Entry("after the restart has failed", func(f *v1alpha1.FullRestartState) bool { return f.Failed }, false, nil),
+				Entry("which is not the last completed one", func(f *v1alpha1.FullRestartState) bool { return f.Step == stepStarting }, true, runsNewer),
+			)
+
 			It("counts the time of the new member from the end of the restart", func() {
 				soon()
 				e.until(atPod, e.reconcile)
