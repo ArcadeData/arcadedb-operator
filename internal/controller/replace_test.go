@@ -68,6 +68,8 @@ type replaceEnv struct {
 	volumeOn map[string]int
 	// unreadable is the kind whose reads fail, such as "Node".
 	unreadable string
+	// podUnreadable lets the read of a single pod fail. The list of the pods goes on working.
+	podUnreadable bool
 	// reads are the kinds of the nodes, volumes and claims that the operator read.
 	reads []string
 	// done is what the operator did for a replacement, in order: the removals of a peer, the deletions, and the step in each
@@ -154,6 +156,9 @@ func (e *replaceEnv) watchReads() {
 			Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if err := note(obj); err != nil {
 					return err
+				}
+				if _, ok := obj.(*corev1.Pod); ok && e.podUnreadable {
+					return apierrors.NewForbidden(corev1.Resource("pods"), k.Name, errors.New("no permission"))
 				}
 				return cl.Get(ctx, k, obj, opts...)
 			},
@@ -2160,6 +2165,26 @@ var _ = Describe("Node replacement", func() {
 			Entry("volumes at RemovePeer", "RemovePeer", "PersistentVolume"),
 			Entry("nodes at DeleteVolumes", atVolumes, nodeKind),
 			Entry("volumes at DeleteVolumes", atVolumes, "PersistentVolume"),
+		)
+
+		DescribeTable("is dropped too when its pod cannot be read for too long", func(step string) {
+			e.running(3, replacing)
+			e.begin()
+			e.until(step, e.reconcile)
+			uid, taken := e.claim(0).UID, slices.Clone(e.done)
+			e.podUnreadable = true
+			e.reconcile()
+			e.pass(10)
+			Expect(e.step()).To(Equal(step))
+			e.pass(1)
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.lost()).To(HaveLen(1))
+			Expect(e.lost()[0].DroppedMessage).To(And(ContainSubstring("its pod cannot be read"), ContainSubstring("10m0s")))
+			Expect(e.done).To(Equal(append(taken, wrote)))
+			Expect(e.claim(0).UID).To(Equal(uid))
+		},
+			Entry("at RemovePeer", "RemovePeer"),
+			Entry("at DeleteVolumes", atVolumes),
 		)
 
 		It("is dropped too when two nodes share a node key for too long", func() {
