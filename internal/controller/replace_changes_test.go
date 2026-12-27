@@ -524,6 +524,17 @@ var _ = Describe("Node replacement and scaling", func() {
 		}),
 	)
 
+	It("forgets which members the leader does not list once the cluster is deleted", func() {
+		e.running(3, replacing)
+		unlist(1)
+		e.reconcile()
+		c := e.get()
+		Expect(e.r.unlistedIn(c)).To(HaveKey(e.pod(1)))
+		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
+		e.reconcile()
+		Expect(e.r.unlistedIn(c)).To(BeEmpty())
+	})
+
 	It("hands the leadership of a member that goes only to one that the leader lists", func() {
 		e.running(7, replacing)
 		e.lose(5)

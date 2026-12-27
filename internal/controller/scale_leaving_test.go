@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -24,6 +25,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
+	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
+	"github.com/ArcadeData/arcadedb-operator/internal/status"
 )
 
 // sevenMembers is a cluster of seven that is scaled to want, with those members not Ready.
@@ -75,4 +78,41 @@ func TestLowestReadyBelow(t *testing.T) {
 	g.Expect(lowestReadyBelow(c, 6, "", unlisted).Pod).To(Equal(podName(c, 2)))
 	g.Expect(lowestReadyBelow(c, 6, podName(c, 2), unlisted).Pod).To(Equal(podName(c, 3)))
 	g.Expect(lowestReadyBelow(c, 1, "", unlisted)).To(BeNil())
+}
+
+// An old answer must not go on counting, as it could start a replacement, which deletes claims.
+func TestNoteUnlistedForgetsWithoutAnAnswer(t *testing.T) {
+	c := sevenMembers(5)
+	c.Status.Leader = podName(c, 0)
+	// answer is what the leader says, with the peers that it lists.
+	answer := func(change func(o *status.Observation), listed ...int32) []status.Observation {
+		o := status.Observation{Member: &arcade.Member{IsLeader: true}}
+		o.Pod.Name = c.Status.Leader
+		for _, i := range listed {
+			o.Member.Peers = append(o.Member.Peers, arcade.Peer{ID: podName(c, i)})
+		}
+		if change != nil {
+			change(&o)
+		}
+		return []status.Observation{o}
+	}
+	for _, tc := range []struct {
+		name string
+		obs  []status.Observation
+	}{
+		{name: "the leader was not observed"},
+		{name: "the leader does not answer", obs: answer(func(o *status.Observation) { o.Member, o.Err = nil, errors.New("no answer") })},
+		{name: "it does not lead any more", obs: answer(func(o *status.Observation) { o.Member.IsLeader = false }, 0, 2, 3, 4, 5, 6)},
+		{name: "it does not list itself", obs: answer(nil, 2, 3, 4, 5, 6)},
+		{name: "it lists all", obs: answer(nil, 0, 1, 2, 3, 4, 5, 6)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			r := &ArcadeDBClusterReconciler{}
+			r.noteUnlisted(c, answer(nil, 0, 2, 3, 4, 5, 6))
+			g.Expect(r.unlistedIn(c)).To(Equal(map[string]bool{podName(c, 1): true}))
+			r.noteUnlisted(c, tc.obs)
+			g.Expect(r.unlistedIn(c)).To(BeEmpty())
+		})
+	}
 }
