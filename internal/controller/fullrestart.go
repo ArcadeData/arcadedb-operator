@@ -293,6 +293,10 @@ func (r *ArcadeDBClusterReconciler) startFullRestart(ctx context.Context, c *v1a
 		// Recorded, as the template that this restart writes ends the hold: the other members do not run it yet.
 		SettingsOnly: replacement.HoldsTemplate(&c.Status),
 	}
+	if c.Status.FullRestart.SettingsOnly {
+		// Not the last completed one: after a failed full restart the members may run a newer one.
+		c.Status.FullRestart.Image = templateImage(s.live)
+	}
 	// Only then: without the replacement nothing holds the template.
 	dropped, why := r.dropForRestart(ctx, c)
 	c.Status.SecurityRoll, c.Status.Upgrade = nil, nil

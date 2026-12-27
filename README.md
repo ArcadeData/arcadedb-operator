@@ -315,7 +315,8 @@ Before the first claim is deleted, a replacement can be dropped, with the Event 
 - the node came back, or you turned `nodeReplacement` off. The member starts on its old volume once its node is there;
 - the member did not leave the Raft group, or its claims could not be deleted, within the step timeout. The grace period starts
   again, and then the next attempt;
-- a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too;
+- a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too.
+  A held change of the image still comes after that restart, also when somebody deletes the StatefulSet meanwhile;
 - the grace period is not over any more: you made `gracePeriod` longer, or the node came back and went again, which starts a new one.
   The next attempt starts when that period ends.
 

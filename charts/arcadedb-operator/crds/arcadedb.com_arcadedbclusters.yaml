@@ -541,6 +541,11 @@ spec:
                       failed is true when the members were not back within upgradePolicy.stepTimeout. Members that come back later still
                       complete the restart; until then any change of the spec, with the annotation, starts another one.
                     type: boolean
+                  image:
+                    description: |-
+                      image is the ArcadeDB image that the pod template keeps with settingsOnly. A StatefulSet that somebody deletes during the
+                      restart is created again with it.
+                    type: string
                   kind:
                     description: kind says which change the restart applies.
                     type: string

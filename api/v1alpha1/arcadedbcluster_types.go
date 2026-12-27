@@ -352,6 +352,11 @@ type FullRestartState struct {
 	// +optional
 	SettingsOnly bool `json:"settingsOnly,omitempty"`
 
+	// image is the ArcadeDB image that the pod template keeps with settingsOnly. A StatefulSet that somebody deletes during the
+	// restart is created again with it.
+	// +optional
+	Image string `json:"image,omitempty"`
+
 	// startedAt is when the current step started.
 	// +optional
 	StartedAt metav1.Time `json:"startedAt,omitzero"`

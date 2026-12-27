@@ -173,7 +173,9 @@ new template, as during an upgrade.
 
 Two more things are written during the hold. A roll for TLS that is recorded and not in the template yet gets its settings, as
 the status names them as those in use already. A StatefulSet that somebody deleted is created again with `lastCompletedImage`,
-except while `status.fullRestart` is set, as the members may run a newer image then.
+except while `status.fullRestart` is set, as the members may run a newer image then. A full restart that writes only the settings
+records the image of the template that it keeps (`fullRestart.image`), and the StatefulSet is created with that one, until the
+restart is over. Only the image can be kept: other changes of the template, such as resources, are in the new StatefulSet.
 
 The hold must not keep back the change that would repair the cluster, so it ends in these cases:
 
