@@ -234,7 +234,8 @@ and what waits goes first, such as a change that repairs another member. The clo
 cannot be read or judged: that says nothing about the step. When it can be read again, at most half of `stepTimeout` is given
 back, so that a read that fails now and then does not start the time again. When nothing could be found out for longer than
 `stepTimeout` in one piece (`nodeReplacement.unreadSince`), the replacement is dropped too, so that reads that fail for ever do not
-hold the rest back. The next attempt needs an answer first. A time in which no operator ran does not count. Only while the claim of the
+hold the rest back. The next attempt needs an answer first. After about two
+minutes without a look (`unreadSeen`), for example without an operator, that time starts anew, as for a block. Only while the claim of the
 data itself cannot be read at `DeleteVolumes` is nothing dropped: it may be deleted already, and then the replacement has to go on.
 
 **The node comes back.** Before the point of no return the replacement is dropped, with the Event `NodeReplacementCancelled`.

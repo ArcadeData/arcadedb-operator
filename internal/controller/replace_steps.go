@@ -159,16 +159,19 @@ func (r *ArcadeDBClusterReconciler) judgeStep(ctx context.Context, c *v1alpha1.A
 	}
 }
 
-// noteUnread keeps since when it cannot be known whether the volume is lost. An operator that looks for the first time and finds a
-// time that is over already starts it anew: the one that noted it would have dropped the replacement, so nobody has looked since.
+// noteUnread keeps since when it cannot be known whether the volume is lost. The time starts anew when nobody has
+// looked for long, for example without an operator, by the same rule as that of a block: see blockedGap.
 func (r *ArcadeDBClusterReconciler) noteUnread(c *v1alpha1.ArcadeDBCluster, n *v1alpha1.NodeReplacementState, unread bool) {
 	if !unread {
-		n.UnreadSince = metav1.Time{}
+		n.UnreadSince, n.UnreadSeen = metav1.Time{}, metav1.Time{}
 		return
 	}
 	_, looked := r.looked.Load(client.ObjectKeyFromObject(c))
-	if n.UnreadSince.IsZero() || !looked && r.now().After(n.UnreadSince.Add(stepTimeout(c))) {
+	if n.UnreadSince.IsZero() || !looked && r.now().After(n.UnreadSeen.Add(blockedGap)) {
 		n.UnreadSince = r.metaNow()
+	}
+	if !r.now().Before(n.UnreadSeen.Add(blockedSeenEvery)) {
+		n.UnreadSeen = r.metaNow()
 	}
 }
 

@@ -843,6 +843,11 @@ spec:
                       timedOut is true once a step after the first deletion took longer than upgradePolicy.stepTimeout. The replacement
                       goes on, and other changes do not wait for it any more.
                     type: boolean
+                  unreadSeen:
+                    description: unreadSeen is when the operator last found that it
+                      cannot be known, within 30s.
+                    format: date-time
+                    type: string
                   unreadSince:
                     description: |-
                       unreadSince is since when it cannot be known whether the volume is lost, before the first deletion. After

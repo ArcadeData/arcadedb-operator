@@ -128,6 +128,10 @@ type NodeReplacementState struct {
 	// +optional
 	UnreadSince metav1.Time `json:"unreadSince,omitzero"`
 
+	// unreadSeen is when the operator last found that it cannot be known, within 30s.
+	// +optional
+	UnreadSeen metav1.Time `json:"unreadSeen,omitzero"`
+
 	// claims are the claims that may be deleted.
 	// +optional
 	Claims []LostClaim `json:"claims,omitempty"`

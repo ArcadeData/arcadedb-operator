@@ -474,6 +474,17 @@ var _ = Describe("Node replacement", func() {
 
 	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
+	// refuseStatus lets the writes of the status fail, until the function that it returns is called.
+	refuseStatus := func(err error) (end func()) {
+		cl := e.r.Client
+		e.r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+				return err
+			},
+		})
+		return func() { e.r.Client = cl }
+	}
+
 	removed, volumes, gone, started := "remove:X-1:X-0", "delete PersistentVolumeClaim data-X-0", "delete Pod X-0", "status RemovePeer"
 	deleting := wrote + atVolumes
 	archives := "delete PersistentVolumeClaim backups-X-0"
@@ -1011,17 +1022,6 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.lost()[0].HoldEnded).To(BeFalse())
 			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
 		})
-
-		// refuseStatus lets the writes of the status fail, until the function that it returns is called.
-		refuseStatus := func(err error) (end func()) {
-			cl := e.r.Client
-			e.r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
-				SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
-					return err
-				},
-			})
-			return func() { e.r.Client = cl }
-		}
 
 		It("does not count looks that could not be stored", func() {
 			e.running(3, replacing)
@@ -2194,19 +2194,52 @@ var _ = Describe("Node replacement", func() {
 			}
 		})
 
-		It("does not count the time without an operator as reads that fail", func() {
+		DescribeTable("does not count the time without an operator as reads that fail", func(gap time.Duration) {
 			e.running(3, replacing)
 			e.begin()
 			e.unreadable = nodeKind
 			e.pass(3)
-			e.now = e.now.Add(time.Hour)
+			e.now = e.now.Add(gap)
 			e.restartOperator()
 			e.reconcile()
-			Expect(e.step()).To(Equal("RemovePeer"))
+			Expect(e.get().Status.NodeReplacement.UnreadSince.Time).To(BeTemporally("==", e.now))
 			e.pass(10)
 			Expect(e.step()).To(Equal("RemovePeer"))
 			e.pass(1)
 			Expect(e.step()).To(BeEmpty())
+		},
+			Entry("longer than the step timeout", time.Hour),
+			Entry("shorter than the step timeout", 6*time.Minute+30*time.Second),
+		)
+
+		It("goes on counting reads that fail when the operator only restarts", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.unreadable = nodeKind
+			e.pass(9)
+			e.restartOperator()
+			e.pass(2)
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.pass(1)
+			Expect(e.step()).To(BeEmpty())
+		})
+
+		It("is dropped for reads that fail also when the write of that failed", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.unreadable = nodeKind
+			e.pass(11)
+			Expect(e.step()).To(Equal("RemovePeer"))
+			end := refuseStatus(errors.New("no space left"))
+			e.now = e.now.Add(time.Minute)
+			_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).To(MatchError(ContainSubstring("no space left")))
+			end()
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.now = e.now.Add(30 * time.Second)
+			e.reconcile()
+			Expect(e.step()).To(BeEmpty())
+			Expect(strings.Count(e.events(), " NodeReplacementCancelled ")).To(BeNumerically(">=", 1))
 		})
 
 		It("is not dropped when the answer to the deletion was lost", func() {

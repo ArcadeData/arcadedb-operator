@@ -316,7 +316,8 @@ Before the first claim is deleted, a replacement can be dropped, with the Event 
 - the member did not leave the Raft group, or its claims could not be deleted, within the step timeout. The grace period starts
   again, and then the next attempt;
 - nodes or volumes could not be read or judged for longer than the step timeout, so that nobody knew whether the volume is lost. The
-  grace period starts again, and the next attempt also needs an answer;
+  grace period starts again, and the next attempt also needs an answer. Failures from before a gap of about two minutes, in which
+  the operator did not run or could not look at the cluster, do not count;
 - a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too.
   A held change of the image still comes after that restart, also when somebody deletes the StatefulSet meanwhile;
 - the grace period is not over any more: you made `gracePeriod` longer, or the node came back and went again, which starts a new one.
