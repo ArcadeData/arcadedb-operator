@@ -2224,6 +2224,16 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.step()).To(BeEmpty())
 		})
 
+		It("counts the time between two looks of a running operator as reads that fail", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.unreadable = nodeKind
+			e.reconcile()
+			e.now = e.now.Add(11 * time.Minute)
+			e.reconcile()
+			Expect(e.step()).To(BeEmpty())
+		})
+
 		It("is dropped for reads that fail also when the write of that failed", func() {
 			e.running(3, replacing)
 			e.begin()
