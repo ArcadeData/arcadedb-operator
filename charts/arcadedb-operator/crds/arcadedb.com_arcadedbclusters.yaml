@@ -843,6 +843,12 @@ spec:
                       timedOut is true once a step after the first deletion took longer than upgradePolicy.stepTimeout. The replacement
                       goes on, and other changes do not wait for it any more.
                     type: boolean
+                  unreadSince:
+                    description: |-
+                      unreadSince is since when it cannot be known whether the volume is lost, before the first deletion. After
+                      upgradePolicy.stepTimeout the replacement is dropped.
+                    format: date-time
+                    type: string
                 required:
                 - node
                 - pod

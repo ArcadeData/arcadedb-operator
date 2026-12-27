@@ -2090,13 +2090,13 @@ var _ = Describe("Node replacement", func() {
 			}),
 		)
 
-		DescribeTable("drops and deletes nothing while something cannot be read", func(step, kind string) {
+		DescribeTable("drops and deletes nothing while something cannot be read", func(step, kind string, minutes int) {
 			e.running(3, replacing)
 			e.begin()
 			e.until(step, e.reconcile)
 			taken := slices.Clone(e.done)
 			e.unreadable = kind
-			e.pass(25)
+			e.pass(minutes)
 			Expect(e.done).To(Equal(taken))
 			Expect(e.step()).To(Equal(step))
 			Expect(e.claim(0)).To(HaveValue(HaveField("DeletionTimestamp", BeNil())))
@@ -2112,11 +2112,102 @@ var _ = Describe("Node replacement", func() {
 			e.until("", e.tick)
 			Expect(e.events()).To(And(ContainSubstring("MemberReplaced"), Not(ContainSubstring("PeerStillPresent")), Not(ContainSubstring("Cancelled"))))
 		},
-			Entry("claims at RemovePeer", "RemovePeer", claimKind),
-			Entry("claims at DeleteVolumes", atVolumes, claimKind),
-			Entry("nodes at RemovePeer", "RemovePeer", nodeKind),
-			Entry("nodes at DeleteVolumes", atVolumes, nodeKind),
+			Entry("claims at RemovePeer", "RemovePeer", claimKind, 9),
+			Entry("claims at DeleteVolumes, for ever: they may be deleted", atVolumes, claimKind, 25),
+			Entry("nodes at RemovePeer", "RemovePeer", nodeKind, 9),
+			Entry("nodes at DeleteVolumes", atVolumes, nodeKind, 9),
 		)
+
+		DescribeTable("is dropped when it was not known for too long whether the volume is lost, and deletes nothing", func(step, kind string) {
+			e.running(3, replacing)
+			e.begin()
+			e.edit(image)
+			template := e.template()
+			e.until(step, e.reconcile)
+			uid, taken := e.claim(0).UID, slices.Clone(e.done)
+			e.unreadable = kind
+			e.reconcile()
+			e.pass(10)
+			Expect(e.step()).To(Equal(step))
+			Expect(mayRun()).NotTo(BeEmpty())
+			Expect(e.template()).To(Equal(template))
+			e.pass(1)
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.lost()).To(HaveLen(1))
+			Expect(e.lost()[0].DroppedAt.Time).To(BeTemporally("==", e.now))
+			Expect(e.lost()[0].DroppedMessage).To(And(ContainSubstring("no permission"), ContainSubstring("10m0s")))
+			Expect(mayRun()).To(BeEmpty())
+			e.expectDegraded("NodeLossUnknown", "was dropped", "no permission")
+
+			By("what waited goes first, and nothing starts while the reads fail")
+			e.pass(30)
+			Expect(templateImage(e.sts())).To(Equal(otherImage))
+			Expect(mayRun()).To(BeEmpty())
+			Expect(e.step()).To(BeEmpty())
+			Expect(e.done).To(Equal(append(taken, wrote)))
+			Expect(e.claim(0).UID).To(Equal(uid))
+			Expect(strings.Count(e.events(), " NodeReplacementCancelled ")).To(Equal(1))
+
+			By("the next attempt, once they work")
+			e.unreadable = ""
+			e.until("RemovePeer", func() { e.pass(1) })
+			e.until("", e.tick)
+			Expect(e.claim(0).UID).NotTo(Equal(uid))
+			Expect(e.events()).To(ContainSubstring("MemberReplaced"))
+		},
+			Entry("claims at RemovePeer", "RemovePeer", claimKind),
+			Entry("nodes at RemovePeer", "RemovePeer", nodeKind),
+			Entry("volumes at RemovePeer", "RemovePeer", "PersistentVolume"),
+			Entry("nodes at DeleteVolumes", atVolumes, nodeKind),
+			Entry("volumes at DeleteVolumes", atVolumes, "PersistentVolume"),
+		)
+
+		It("is dropped too when two nodes share a node key for too long", func() {
+			e.running(3, replacing)
+			e.begin()
+			node := &corev1.Node{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: e.node(1)}, node)).To(Succeed())
+			node.Labels[corev1.LabelHostname] = e.node(2)
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+			e.reconcile()
+			e.expectDegraded("NodeLossUnknown")
+			e.pass(10)
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.pass(1)
+			Expect(e.step()).To(BeEmpty())
+			Expect(mayRun()).To(BeEmpty())
+			Expect(e.done).To(Equal([]string{started, wrote}))
+		})
+
+		It("counts only reads that fail one after the other", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.keepsPeers = true
+			for range 3 {
+				e.unreadable = nodeKind
+				e.pass(7)
+				Expect(e.get().Status.NodeReplacement.UnreadSince.IsZero()).To(BeFalse())
+				e.unreadable = ""
+				e.reconcile()
+				Expect(e.step()).To(Equal("RemovePeer"))
+				Expect(e.get().Status.NodeReplacement.UnreadSince.IsZero()).To(BeTrue())
+			}
+		})
+
+		It("does not count the time without an operator as reads that fail", func() {
+			e.running(3, replacing)
+			e.begin()
+			e.unreadable = nodeKind
+			e.pass(3)
+			e.now = e.now.Add(time.Hour)
+			e.restartOperator()
+			e.reconcile()
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.pass(10)
+			Expect(e.step()).To(Equal("RemovePeer"))
+			e.pass(1)
+			Expect(e.step()).To(BeEmpty())
+		})
 
 		It("is not dropped when the answer to the deletion was lost", func() {
 			e.running(3, replacing, withArchives)

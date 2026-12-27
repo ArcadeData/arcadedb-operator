@@ -315,6 +315,8 @@ Before the first claim is deleted, a replacement can be dropped, with the Event 
 - the node came back, or you turned `nodeReplacement` off. The member starts on its old volume once its node is there;
 - the member did not leave the Raft group, or its claims could not be deleted, within the step timeout. The grace period starts
   again, and then the next attempt;
+- nodes or volumes could not be read or judged for longer than the step timeout, so that nobody knew whether the volume is lost. The
+  grace period starts again, and the next attempt also needs an answer;
 - a full restart that cannot wait goes first, such as one for an expired certificate. The grace period starts again too.
   A held change of the image still comes after that restart, also when somebody deletes the StatefulSet meanwhile;
 - the grace period is not over any more: you made `gracePeriod` longer, or the node came back and went again, which starts a new one.
@@ -353,9 +355,9 @@ The wait ends:
 - when an attempt was dropped, until the next one starts;
 - when it takes too long after the deletion of the claims: see `NodeReplacementTimedOut` below.
 
-**It does not end while something cannot be judged during a replacement that has deleted nothing yet**: a read of nodes or
-volumes that fails for ever, or two nodes with the same node key. `Degraded` says what it is. Repair that, or turn
-`nodeReplacement` off, which ends the replacement.
+**It does not end while the claims cannot be read at the step `DeleteVolumes`**: the operator cannot know then whether it has
+deleted one already. `Degraded` says so. Repair that, or turn `nodeReplacement` off, which ends the replacement once the claims can
+be read. When something else cannot be read or judged, such as the nodes, the replacement is dropped after the step timeout.
 
 A scale-down that has not removed its member from the Raft group yet is taken back for a replacement, and starts again after it.
 The annotation `arcadedb.com/force-scale-down` is kept for it. If you give that scale-down up in the meantime, remove the
