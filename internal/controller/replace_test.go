@@ -900,35 +900,241 @@ var _ = Describe("Node replacement", func() {
 			Expect(e.template()).NotTo(Equal(template))
 		})
 
-		DescribeTable("decides on what it sees after a gap, not on the time that has passed", func(back bool) {
+		DescribeTable("counts from the first look after a gap, as nobody knows what was in between", func(ended, back bool) {
 			e.running(3, replacing)
 			template := e.template()
 			e.lose(1)
-			e.edit(image)
-			e.pass(1)
 			e.silent[2] = true
 			e.kube()
-			e.pass(2)
+			if ended {
+				e.pass(13)
+			} else {
+				e.pass(2)
+			}
 			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeFalse())
+			Expect(e.lost()[0].HoldEnded).To(Equal(ended))
+			e.edit(image)
 			e.silent[2] = !back
 			e.kube()
 			e.now = e.now.Add(30 * time.Minute)
 			e.restartOperator()
 			e.reconcile()
 			Expect(e.template()).To(Equal(template), "nobody has looked yet")
-			Expect(e.lost()[0].HoldEnded).To(Equal(!back), "judged on what this reconcile saw")
-			e.pass(3)
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
 			if back {
-				Expect(e.lost()[0].BlockedSince.IsZero()).To(BeTrue())
+				e.pass(3)
 				Expect(e.template()).To(Equal(template))
-			} else {
-				Expect(templateImage(e.sts())).To(Equal(otherImage))
-				e.expectDegraded("NodeLost", "go on")
+				return
 			}
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+			e.pass(9)
+			Expect(e.template()).To(Equal(template))
+			e.pass(4)
+			Expect(templateImage(e.sts())).To(Equal(otherImage))
+			e.expectDegraded("NodeLost", "go on")
 		},
-			Entry("the majority is back", true),
-			Entry("the majority is still away", false),
+			Entry("the majority is back", false, true),
+			Entry("the majority is still away", false, false),
+			Entry("the hold had ended, and the majority is back", true, true),
+			Entry("the hold had ended, and the majority is still away", true, false),
 		)
+
+		It("goes on counting from a status without the time of the last look", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(2)
+			since := e.lost()[0].BlockedSince
+			e.restartOperator()
+			c := e.get()
+			c.Status.LostMembers[0].BlockedSeen = metav1.Time{}
+			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+			e.now = e.now.Add(3 * time.Minute)
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			Expect(e.lost()[0].BlockedSeen.Time).To(BeTemporally("==", e.now))
+		})
+
+		It("does not count from a reconcile that failed before it looked at the members", func() {
+			e.running(3, replacing, func(c *v1alpha1.ArcadeDBCluster) {
+				c.Spec.UpgradePolicy.StepTimeout = metav1.Duration{Duration: time.Minute}
+			})
+			template := e.template()
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeFalse())
+			e.edit(image)
+			e.now = e.now.Add(30 * time.Minute)
+			e.restartOperator()
+			reader := e.r.APIReader
+			e.r.APIReader = interceptor.NewClient(reader.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok {
+						return errors.New("no connection")
+					}
+					return cl.Get(ctx, k, obj, opts...)
+				},
+			})
+			_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).To(MatchError(ContainSubstring("no connection")))
+			Expect(e.lost()[0].BlockedSince.IsZero()).To(BeTrue())
+			e.r.APIReader = reader
+			e.now = e.now.Add(90 * time.Second)
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			e.reconcile()
+			Expect(e.template()).To(Equal(template))
+		})
+
+		It("counts anew when no reconcile got to the members for long, in the same process", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(13)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			reader := e.r.APIReader
+			e.r.APIReader = interceptor.NewClient(reader.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return errors.New("no connection")
+				},
+			})
+			_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).To(HaveOccurred())
+			e.r.APIReader = reader
+			e.now = e.now.Add(30 * time.Minute)
+			e.reconcile()
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+		})
+
+		// refuseStatus lets the writes of the status fail, until the function that it returns is called.
+		refuseStatus := func(err error) (end func()) {
+			cl := e.r.Client
+			e.r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+					return err
+				},
+			})
+			return func() { e.r.Client = cl }
+		}
+
+		It("does not count looks that could not be stored", func() {
+			e.running(3, replacing)
+			template := e.template()
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			since := e.lost()[0].BlockedSince
+			Expect(since.IsZero()).To(BeFalse())
+			e.edit(image)
+			end := refuseStatus(errors.New("no space left"))
+			for i := range 30 {
+				e.silent[2] = i < 5 || i > 25
+				e.kube()
+				e.now = e.now.Add(time.Minute)
+				_, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+				Expect(err).To(MatchError(ContainSubstring("no space left")))
+			}
+			Expect(e.lost()[0].BlockedSince).To(Equal(since), "nothing was stored")
+			end()
+			e.reconcile()
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(e.lost()[0].BlockedSince.Time).To(BeTemporally("==", e.now))
+			e.reconcile()
+			Expect(e.template()).To(Equal(template))
+		})
+
+		It("takes the end of the hold back before a deleted StatefulSet is created", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(13)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			before := templateImage(e.sts())
+			e.edit(image)
+			Expect(k8sClient.Delete(ctx, e.sts())).To(Succeed())
+			e.silent[2] = false
+			e.now = e.now.Add(30 * time.Minute)
+			e.restartOperator()
+			e.reconcile()
+			Expect(templateImage(e.sts())).To(Equal(before))
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+		})
+
+		It("goes on counting after a conflict between two rare looks", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			since := e.lost()[0].BlockedSince
+			e.now = e.now.Add(4 * time.Minute)
+			end := refuseStatus(apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("arcadedbclusters").GroupResource(), e.name, errors.New("changed")))
+			res, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(requeueConflict))
+			end()
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			Expect(e.lost()[0].BlockedSeen.Time).To(BeTemporally("==", e.now))
+		})
+
+		It("goes on counting when many clusters make the looks rare", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			since := e.lost()[0].BlockedSince
+			for range 3 {
+				e.now = e.now.Add(4 * time.Minute)
+				e.reconcile()
+				Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			}
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+		})
+
+		It("does not write the time of the last look at every look", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(1)
+			seen := e.lost()[0].BlockedSeen
+			Expect(seen.Time).To(BeTemporally("==", e.now))
+			e.now = e.now.Add(29 * time.Second)
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSeen).To(Equal(seen))
+			e.now = e.now.Add(time.Second)
+			e.reconcile()
+			Expect(e.lost()[0].BlockedSeen.Time).To(BeTemporally("==", e.now))
+		})
+
+		It("goes on counting after a short restart of the operator", func() {
+			e.running(3, replacing)
+			e.lose(1)
+			e.silent[2] = true
+			e.kube()
+			e.pass(6)
+			since := e.lost()[0].BlockedSince
+			e.now = e.now.Add(time.Minute)
+			e.restartOperator()
+			e.pass(1)
+			Expect(e.lost()[0].BlockedSince).To(Equal(since))
+			e.pass(5)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+			e.now = e.now.Add(time.Minute)
+			e.restartOperator()
+			e.pass(1)
+			Expect(e.lost()[0].HoldEnded).To(BeTrue())
+		})
 
 		It("holds on when the clock jumps", func() {
 			e.running(3, replacing)

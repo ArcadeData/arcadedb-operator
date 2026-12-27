@@ -68,6 +68,7 @@ status:
       node: worker-2                 # the value that the volume asks for
       since: "2026-12-24T10:00:00Z"
       blockedSince: null             # since when a replacement cannot start, see "The template of the new member"
+      blockedSeen: null              # when the operator last looked and found that
       due: false                     # it can start, or waits only for a run: queued runs wait for it
       holdEnded: false               # that has lasted longer than stepTimeout: what waits goes on
       droppedAt: null                # when the last attempt was dropped, until the next one starts
@@ -181,7 +182,9 @@ The hold must not keep back the change that would repair the cluster, so it ends
   longer than `stepTimeout`, counted from `blockedSince`. A readiness probe that fails once, one failed read of the nodes or an
   election does not end it, because a template that is written cannot be taken back. For the same reason the end is not computed
   from the clock: a reconcile that has observed the members and still finds the block records it as `holdEnded`, and the next one
-  writes the template. So an old `blockedSince` after a time without an operator ends nothing.
+  writes the template. After about two minutes without a look (`blockedSeen`), as no operator ran or its reconciles failed, the
+  time starts anew at the next look and `holdEnded` is taken back: the block may have been over in between, and an old answer ends
+  nothing. An operator that only gets to the cluster rarely, because it has many, goes on counting.
   Waiting for the replacement of another member does not count either: the hold stays while any recorded replacement has not
   timed out.
 - **A full restart has failed** and the other members do not run the update revision: at once, as only a restart gets on.

@@ -74,7 +74,7 @@ func (r *ArcadeDBClusterReconciler) replaceMember(ctx context.Context, c *v1alph
 	}
 	if c.Status.NodeReplacement == nil {
 		// What the next lost member waits for was found out with the record.
-		r.noteWait(c, v)
+		r.noteWait(c, v, true)
 		r.announceReplacement(c, v)
 		return true, nil
 	}

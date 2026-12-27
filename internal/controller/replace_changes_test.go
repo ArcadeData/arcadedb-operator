@@ -761,6 +761,30 @@ var _ = Describe("Node replacement and upgrades", func() {
 		}),
 	)
 
+	It("lets an upgrade stand still again after a time without an operator", func() {
+		e.running(3, replacing)
+		atTransfer()
+		loses(2)
+		e.pass(1)
+		Expect(upgrade().Frozen).To(BeTrue())
+		silence(1, true)
+		untilUpgrade(func(u *v1alpha1.UpgradeState) bool { return !u.Frozen }, func() { e.pass(1) })
+		Expect(e.lost()[0].HoldEnded).To(BeTrue())
+		step := upgrade().Step
+		e.now = e.now.Add(30 * time.Minute)
+		e.restartOperator()
+		e.writes = nil
+		for range 10 {
+			e.pass(1)
+			Expect(e.lost()[0].HoldEnded).To(BeFalse())
+			Expect(upgrade().Frozen).To(BeTrue())
+			Expect(upgrade().Step).To(Equal(step))
+			Expect(e.deletes()).To(BeEmpty())
+		}
+		untilUpgrade(func(u *v1alpha1.UpgradeState) bool { return !u.Frozen }, func() { e.pass(1) })
+		Expect(upgrade().StartedAt.Time).To(BeTemporally("==", e.now))
+	})
+
 	It("lets an upgrade that has not started wait, and a run go on", func() {
 		e.running(3, replacing)
 		end := e.run()

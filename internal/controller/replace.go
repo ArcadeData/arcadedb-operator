@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/replacement"
@@ -46,6 +47,13 @@ const (
 	reasonReplacingMember = "ReplacingMember"
 	// reasonNodeReplacementTimedOut: a replacement that is past the point of no return holds nothing back any more.
 	reasonNodeReplacementTimedOut = "NodeReplacementTimedOut"
+
+	// blockedGap is how old blockedSeen may be for a block to go on counting: it may have been over in between. Only for a process
+	// whose last try did not get to a look, as many clusters can keep a running operator from looking at each of them as often. A
+	// restart of the operator takes less.
+	blockedGap = 2 * time.Minute
+	// blockedSeenEvery is how old blockedSeen gets while the block lasts, to not write the status at every look.
+	blockedSeenEvery = 30 * time.Second
 
 	waitsForNodeReplacement = "the replacement of a member whose node is gone"
 )
@@ -82,7 +90,8 @@ type memberLoss struct {
 // wrote ends the reconcile when a replacement was started. While the StatefulSet is missing nothing changes.
 func (r *ArcadeDBClusterReconciler) detectLoss(ctx context.Context, c *v1alpha1.ArcadeDBCluster) (v replaceView, wrote bool, err error) {
 	v = replaceView{known: true, found: map[string]memberLoss{}}
-	before, recorded := c.Status.LostMembers, c.Status.NodeReplacement.DeepCopy()
+	before, recorded := slices.Clone(c.Status.LostMembers), c.Status.NodeReplacement.DeepCopy()
+	r.forgetOldBlock(c)
 	enabled := replacementEnabled(c)
 	if !enabled {
 		c.Status.LostMembers = nil
@@ -104,7 +113,7 @@ func (r *ArcadeDBClusterReconciler) detectLoss(ctx context.Context, c *v1alpha1.
 			v.unsure = r.findLost(ctx, c, v.pods, &v)
 		}
 		r.findPassed(ctx, c, &v)
-		r.noteWait(c, &v)
+		r.noteWait(c, &v, false)
 	}
 	started := r.startReplacement(c, &v)
 	if apiequality.Semantic.DeepEqual(before, c.Status.LostMembers) && apiequality.Semantic.DeepEqual(recorded, c.Status.NodeReplacement) {
@@ -339,10 +348,25 @@ func lostOrReplaced(c *v1alpha1.ArcadeDBCluster, pod string) bool {
 	return replacedPod(c) == pod || slices.ContainsFunc(c.Status.LostMembers, func(m v1alpha1.LostMember) bool { return m.Pod == pod })
 }
 
+// forgetOldBlock drops a block of a replacement that nobody has looked at for long, for example without an operator: nothing of it
+// counts, and a hold that it had ended is back. Before anything can write the template, also that of a StatefulSet that is missing.
+func (r *ArcadeDBClusterReconciler) forgetOldBlock(c *v1alpha1.ArcadeDBCluster) {
+	if _, looked := r.looked.Load(client.ObjectKeyFromObject(c)); looked {
+		return
+	}
+	for i := range c.Status.LostMembers {
+		m := &c.Status.LostMembers[i]
+		// Without blockedSeen it is from an operator, or in a CRD, that does not know the field.
+		if !m.BlockedSeen.IsZero() && r.now().After(m.BlockedSeen.Add(blockedGap)) {
+			m.BlockedSince, m.BlockedSeen, m.HoldEnded = metav1.Time{}, metav1.Time{}, false
+		}
+	}
+}
+
 // noteWait finds out what the replacement of the next lost member waits for, and keeps what the hold rests on in the entries: the
 // last answer about the other members, and since when the wait is for something that ends the hold. When another member is next
-// than before, a block that lasts did not start anew.
-func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView) {
+// than before, a block that lasts did not start anew. Only a look at the members, observed, starts or refreshes the time.
+func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *replaceView, observed bool) {
 	others := othersOf(c, v.sts, v.pods)
 	var next string
 	next, v.wait = replacement.MayStart(c, others, r.now())
@@ -350,11 +374,20 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 		v.wait = replacement.Wait{Reason: reasonNodeLossUnknown, Message: v.unknown}
 	}
 	blocked := v.wait.Reason != "" && !v.wait.Holds
-	since, ended := r.metaNow(), false
+	var since, seen metav1.Time
+	var ended bool
 	for _, m := range c.Status.LostMembers {
 		// Only one entry has it.
 		if !m.BlockedSince.IsZero() {
-			since, ended = m.BlockedSince, m.HoldEnded
+			since, seen, ended = m.BlockedSince, m.BlockedSeen, m.HoldEnded
+		}
+	}
+	if observed {
+		if since.IsZero() {
+			since = r.metaNow()
+		}
+		if !r.now().Before(seen.Add(blockedSeenEvery)) {
+			seen = r.metaNow()
 		}
 	}
 	if n := c.Status.NodeReplacement; n != nil && others.Updated != nil {
@@ -365,9 +398,9 @@ func (r *ArcadeDBClusterReconciler) noteWait(c *v1alpha1.ArcadeDBCluster, v *rep
 		if others.Updated != nil {
 			m.OthersUpdated = others.Updated
 		}
-		m.BlockedSince, m.HoldEnded = metav1.Time{}, false
+		m.BlockedSince, m.BlockedSeen, m.HoldEnded = metav1.Time{}, metav1.Time{}, false
 		if blocked && m.Pod == next {
-			m.BlockedSince, m.HoldEnded = since, ended
+			m.BlockedSince, m.BlockedSeen, m.HoldEnded = since, seen, ended
 		}
 	}
 	r.noteDue(c, v)
@@ -402,10 +435,17 @@ func (r *ArcadeDBClusterReconciler) judgeWait(c *v1alpha1.ArcadeDBCluster, v *re
 	if v.sts == nil {
 		return
 	}
-	r.noteWait(c, v)
+	r.noteWait(c, v, true)
 	for i := range c.Status.LostMembers {
 		m := &c.Status.LostMembers[i]
 		m.HoldEnded = m.HoldEnded || !m.BlockedSince.IsZero() && r.now().After(m.BlockedSince.Add(stepTimeout(c)))
+	}
+}
+
+// noteLook remembers that this reconcile observed the members and stored what it saw.
+func (r *ArcadeDBClusterReconciler) noteLook(c *v1alpha1.ArcadeDBCluster, v replaceView) {
+	if v.sts != nil {
+		r.looked.Store(client.ObjectKeyFromObject(c), new(int))
 	}
 }
 
