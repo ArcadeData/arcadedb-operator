@@ -42,8 +42,11 @@ For each `ArcadeDBCluster` the operator:
 It never execs into pods, never restarts a member to change the peer list, and never acts without a healthy
 majority of the old and the new configuration.
 
-Minimum ArcadeDB version: **26.12.1** for clusters and restores, **27.1.1** for backups and for
-[encrypted replication](#tls-and-cluster-token).
+### Supported versions
+
+| Operator | Clusters and restores | Backups and [encrypted replication](#tls-and-cluster-token) | Tested with |
+|---|---|---|---|
+| 0.1 | ArcadeDB 26.12.1 or later | ArcadeDB 27.1.1 or later | 26.12.1, 27.1.1-SNAPSHOT |
 
 ## Install
 
