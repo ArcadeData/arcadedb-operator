@@ -713,8 +713,13 @@ the Secret, in the namespace of the cluster:
 kubectl create secret generic arcadedb-metrics --from-literal=username=metrics --from-literal=password='<password>'
 ```
 
-The operator never reads this Secret, so it does not notice when it is missing or wrong: Prometheus then shows the targets as
-down. Without `spec.tls` Prometheus sends the password in clear.
+The operator never reads this Secret, so it does not notice when it is missing or wrong, and `MonitoringReady` stays `True`:
+
+- **Wrong user or password:** Prometheus shows the targets as down.
+- **The Secret or one of its keys is missing:** the Prometheus Operator leaves out the whole `ServiceMonitor`. There are no
+  targets, so an alert on `up == 0` does not fire. A Warning Event `InvalidConfiguration` on the `ServiceMonitor` says why.
+
+Without `spec.tls` Prometheus sends the password in clear.
 
 ### When the ServiceMonitor is not there
 
