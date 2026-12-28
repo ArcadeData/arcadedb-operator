@@ -60,7 +60,7 @@ CI also checks the Apache license header ("Arcade Data Ltd") on Go and shell fil
 1. Fix `status.initialPeers`, once, before the StatefulSet exists.
 2. `detectLoss` (`replace.go`): updates `status.lostMembers` and records the start of a node replacement, in one write before anything can change the template. A start ends the reconcile.
 3. `applySpec`: `gateUpgrade` (`preupgrade.go`, holds the old image while a pre-upgrade backup runs), then `reconcileSecurity` (`security.go`, picks the TLS/token settings to render), then `applyOwned`.
-4. Observe every member and compute the status.
+4. Observe every member and compute the status. Then `reconcileMonitoring` (`monitoring.go`) brings the ServiceMonitor of `spec.monitoring` in line; no problem with it is an error.
 5. The recorded step of a node replacement (`replace_steps.go`), then either the recorded full restart (`fullrestart.go`), or scale (`scale.go`) and then upgrade (`upgrade.go`, next to a replacement `upgrade_replace.go`). The removal of a Raft peer is shared by scale-down and replacement (`peer.go`).
 6. Store the status, and only then remove the one-shot annotations that were used (`arcadedb.com/force-scale-down`, `resume-upgrade`, `allow-disruptive-upgrade`, `allow-full-restart`).
 

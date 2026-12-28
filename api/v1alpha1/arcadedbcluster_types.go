@@ -37,6 +37,9 @@ const (
 	// ConditionTLSReady is present with spec.tls and for as long as any member uses TLS. It is False, with a
 	// reason, while the certificate cannot be used or a change waits for the allow-full-restart annotation.
 	ConditionTLSReady = "TLSReady"
+	// ConditionMonitoringReady is present while spec.monitoring is on, and until the ServiceMonitor is deleted after that. It is
+	// about the ServiceMonitor only: True does not say that Prometheus scrapes the members.
+	ConditionMonitoringReady = "MonitoringReady"
 )
 
 // Sources of the token in status.clusterToken.source.
@@ -74,6 +77,7 @@ const DefaultImageRepository = "arcadedata/arcadedb"
 // +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a, a.startsWith('-Darcadedb.ssl.') || a.startsWith('-Darcadedb.ha.tls.'))",message="ha.extraArgs may not set arcadedb.ssl.* or arcadedb.ha.tls.* when spec.tls is set: the operator sets them from spec.tls (use spec.tls.replication to leave replication in clear)"
 // +kubebuilder:validation:XValidation:rule="!has(self.ha.clusterToken) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a, a.startsWith('-Darcadedb.ha.clusterToken'))",message="ha.extraArgs may not set arcadedb.ha.clusterToken* when spec.ha.clusterToken is set: use spec.ha.clusterToken.secretName for your own token"
 // +kubebuilder:validation:XValidation:rule="!(has(self.upgradePolicy) && has(self.upgradePolicy.preUpgradeBackup) && self.upgradePolicy.preUpgradeBackup) || has(self.backup)",message="upgradePolicy.preUpgradeBackup needs spec.backup"
+// +kubebuilder:validation:XValidation:rule="!(has(self.monitoring) && has(self.monitoring.enabled) && self.monitoring.enabled) || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a, a.startsWith('-Darcadedb.serverMetrics=') || a.startsWith('-Darcadedb.serverMetrics.prometheus.'))",message="ha.extraArgs may not set arcadedb.serverMetrics or arcadedb.serverMetrics.prometheus.* when spec.monitoring is enabled: the operator sets them (use spec.monitoring.credentialsSecret to ask for a login)"
 type ArcadeDBClusterSpec struct {
 	// image is the full container image. It takes precedence over version.
 	// +kubebuilder:validation:MinLength=1
@@ -156,6 +160,31 @@ type ArcadeDBClusterSpec struct {
 	// nodeReplacement replaces a member whose volume was on a node that is gone. Off when unset.
 	// +optional
 	NodeReplacement *NodeReplacementSpec `json:"nodeReplacement,omitempty"`
+
+	// monitoring lets Prometheus collect the metrics of the members. Off when unset.
+	// +optional
+	Monitoring *MonitoringSpec `json:"monitoring,omitempty"`
+}
+
+// MonitoringSpec configures the metrics of the members.
+type MonitoringSpec struct {
+	// enabled turns on the /prometheus endpoint of every member and creates a ServiceMonitor for them, which needs the
+	// Prometheus Operator. Changing it restarts the members one at a time.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// credentialsSecret names a Secret with the keys username and password, which Prometheus logs in with. The operator
+	// does not read it. When unset, the endpoint needs no login: whoever reaches the HTTP port can read the
+	// metrics, which show the names of the databases.
+	// Setting or unsetting it restarts the members one at a time.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	CredentialsSecret string `json:"credentialsSecret,omitempty"`
+
+	// labels are added to the ServiceMonitor, for a Prometheus that selects by label. They do not replace the
+	// labels the operator sets.
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // BackupDefaults are the defaults of the backups of a cluster.

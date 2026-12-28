@@ -111,6 +111,8 @@ type ArcadeDBClusterReconciler struct {
 //   refers to them. Never listed or watched, which would show every Secret of the namespace.
 // - certificates (cert-manager): read uncached, created and patched for tls.issuerRef. Never watched, as the kind may not
 //   exist, and never deleted: the owner reference does that.
+// - servicemonitors (Prometheus Operator): read uncached, created and patched for spec.monitoring, and deleted when it is
+//   turned off. Never watched, as the kind may not exist.
 // - arcadedbbackupschedules are listed and watched with the permissions of their own controller.
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbbackups,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=arcadedb.com,resources=arcadedbclusters,verbs=get;list;watch;patch
@@ -125,6 +127,7 @@ type ArcadeDBClusterReconciler struct {
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;delete
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;create;patch
+// +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile creates and updates the objects of an ArcadeDBCluster, observes
@@ -234,6 +237,10 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
 	// stored: the schedules are no reason to stop looking after the members.
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
+	if r.reconcileMonitoring(ctx, c, orig, sec.settings) {
+		// Before a scale or an upgrade that the cluster may not ask for any more.
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own. A full restart takes their place.
 	var scaleDone, upgradeDone, resumed bool
@@ -245,9 +252,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	reportWaitingRestart(c, sec.restart)
 	r.reportToken(c, sec.token, before)
-	if sec.hold {
-		reportHeldImage(c)
-	}
+	reportHeldImage(c, sec.hold)
 	r.reportExpiry(c, sec.expiry)
 	r.reportLoss(c, loss)
 	// Like the backups: no reason to lose the status.

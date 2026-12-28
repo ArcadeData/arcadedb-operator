@@ -35,6 +35,8 @@ For each `ArcadeDBCluster` the operator:
   [Node replacement](#node-replacement));
 - encrypts HTTPS and the Raft replication with certificates from a Secret or cert-manager, renews them without
   stopping the cluster, and gives the cluster a token of its own (see [TLS and cluster token](#tls-and-cluster-token));
+- lets Prometheus collect the metrics of every member, with a `ServiceMonitor` that follows the cluster (see
+  [Monitoring](#monitoring));
 - emits Kubernetes Events for every membership change, leadership transfer, upgrade step and backup, and Prometheus
   metrics (`arcadedb_operator_actions_total`, `arcadedb_operator_reconcile_errors_total`,
   `arcadedb_operator_upgrade_step_seconds`, and four for [scheduled backups](#metrics-and-alerts)).
@@ -42,8 +44,11 @@ For each `ArcadeDBCluster` the operator:
 It never execs into pods, never restarts a member to change the peer list, and never acts without a healthy
 majority of the old and the new configuration.
 
-Minimum ArcadeDB version: **26.12.1** for clusters and restores, **27.1.1** for backups and for
-[encrypted replication](#tls-and-cluster-token).
+### Supported versions
+
+| Operator | Clusters and restores | Backups and [encrypted replication](#tls-and-cluster-token) | Tested with |
+|---|---|---|---|
+| 0.1 | ArcadeDB 26.12.1 or later | ArcadeDB 27.1.1 or later | 26.12.1, 27.1.1-SNAPSHOT |
 
 ## Install
 
@@ -191,7 +196,7 @@ leader, replicas) and `kubectl describe arcadedbcluster demo` (conditions, membe
 | `storage.storageClassName` | cluster default | Storage class of the volumes. **Immutable.** |
 | `storage.backupsSize` | unset | Size of a separate backups volume per member; without it backups go to the data volume. **Immutable.** |
 | `ha.clusterName` | the resource name | Raft cluster name. **Immutable.** |
-| `ha.extraArgs` | `[]` | Extra arguments appended to the ArcadeDB server command line, at most 256 of at most 4096 characters. A change restarts the members (an upgrade). With `tls` they may not set `arcadedb.ssl.*` or `arcadedb.ha.tls.*`, and with `ha.clusterToken` no `arcadedb.ha.clusterToken*`. |
+| `ha.extraArgs` | `[]` | Extra arguments appended to the ArcadeDB server command line, at most 256 of at most 4096 characters. A change restarts the members (an upgrade). With `tls` they may not set `arcadedb.ssl.*` or `arcadedb.ha.tls.*`, with `ha.clusterToken` no `arcadedb.ha.clusterToken*`, and with `monitoring.enabled` neither `arcadedb.serverMetrics` nor `arcadedb.serverMetrics.prometheus.*`. |
 | `ha.clusterToken` | unset | Gives the cluster a token of its own. Unset: a new cluster gets a generated token, a cluster that predates tokens keeps the derived one. Set it, even as `{}`, and the operator generates one; `ha.clusterToken.secretName` names a Secret with the key `clusterToken` instead (see [TLS and cluster token](#tls-and-cluster-token)). |
 | `tls.secretName` | - | A Secret you manage, with `tls.crt`, `tls.key` and `ca.crt`. Exactly one of `tls.secretName` and `tls.issuerRef`. |
 | `tls.issuerRef` | - | A cert-manager issuer (`name`, `kind` default `Issuer`, `group` default `cert-manager.io`). The operator owns the `Certificate`. |
@@ -207,6 +212,9 @@ leader, replicas) and `kubectl describe arcadedbcluster demo` (conditions, membe
 | `upgradePolicy.preUpgradeBackup` | `false` | Back up every database before the image changes (see [Backup before an upgrade](#backup-before-an-upgrade)). Needs `backup.destination`. |
 | `nodeReplacement.enabled` | `false` | Give a member whose volume was on a node that is gone an empty volume on another node (see [Node replacement](#node-replacement)). It deletes the volume claims of that member. |
 | `nodeReplacement.gracePeriod` | `10m` | How long a member has to be lost before it is replaced. At least `1m`. |
+| `monitoring.enabled` | `false` | Turn on `/prometheus` on every member and create a `ServiceMonitor` (see [Monitoring](#monitoring)). A change restarts the members (an upgrade). |
+| `monitoring.credentialsSecret` | - | A Secret with the keys `username` and `password`, which Prometheus logs in with. Without it the endpoint needs no login. Setting or removing it restarts the members (an upgrade); another name does not. |
+| `monitoring.labels` | `{}` | Labels added to the `ServiceMonitor`. They do not replace those of the operator. |
 | `pvcRetention` | `Retain` | What happens to the volumes. `Retain`: kept when the cluster is deleted and when a member is scaled away; a later scale-up reuses them. `Delete`: deleted with the cluster (the StatefulSet's `persistentVolumeClaimRetentionPolicy.whenDeleted`), and the volumes of a scaled-away member are deleted by the operator once the member is out of the Raft group and its pod is gone. The exception to `Retain` is `nodeReplacement`, which deletes the claims of a member whose node is gone. To keep its disk, use a storage class with `reclaimPolicy: Retain`. |
 
 ### Immutable fields
@@ -661,6 +669,73 @@ and [`..._tls_certmanager.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluste
 - Changing `issuerRef` to `secretName`, or removing `tls`, leaves the cert-manager `Certificate` behind. Delete it by hand.
 - TLS covers HTTPS and the replication. Bolt, Postgres, gRPC and the metrics endpoint of the operator are not covered, and
   there are no HTTPS client certificates.
+
+## Monitoring
+
+```yaml
+spec:
+  monitoring:
+    enabled: true
+    credentialsSecret: arcadedb-metrics   # optional: without it the endpoint needs no login
+    labels:
+      release: prometheus                 # optional: what your Prometheus selects by
+```
+
+This turns on the Prometheus plugin of ArcadeDB, which serves the metrics of a member on `/prometheus`, and creates a
+`ServiceMonitor` named like the cluster, which needs the [Prometheus Operator](https://prometheus-operator.dev). It scrapes
+every member once, also one that is not Ready. With `spec.tls` it uses HTTPS and verifies the members, and it follows every
+renewal of the certificate. The label `app_kubernetes_io_instance` of the metrics has the name of the cluster. The interval is
+that of your Prometheus.
+
+- **Turning it on or off restarts the members**, like an upgrade: one at a time, and with 1 or 2 members only with
+  [`allow-disruptive-upgrade`](#annotations). Until every member is restarted, the scrapes of some of them fail.
+- **Taking `credentialsSecret` away from a running cluster stops all scrapes at first.** Prometheus does not log in any more from
+  then on, but a member asks for the login until it is restarted. With 1 or 2 members, or while the upgrade is paused or waits,
+  that can take long, and `MonitoringReady` stays `True`.
+- **Prometheus has to select the `ServiceMonitor`.** kube-prometheus-stack takes by default only those with the label
+  `release: <name of its Helm release>`: put it in `monitoring.labels`.
+- **Other plugins** in `ha.extraArgs` (`-Darcadedb.server.plugins=...`) stay on: the operator adds its own to the last such
+  argument.
+- The `ServiceMonitor` belongs to the operator, which undoes changes of its labels and its spec. Turning monitoring off deletes it.
+
+### Who can read the metrics
+
+Without `credentialsSecret`, whoever reaches port 2480, or 2490 with TLS, can read `/prometheus`, also through an Ingress. The
+rest of the API still asks for a login. The metrics show **the names of the databases** and of time series types, with how often
+they are used and how long the queries and requests take. They contain no records. So set `credentialsSecret` for a cluster that
+can be reached from outside, and wherever the name of a database says something, such as the name of a customer.
+
+Give Prometheus a user of its own without any database, never `root`. Create it in ArcadeDB, with the command
+`create user {"name":"metrics","password":"<password>","databases":{}}` on `POST /api/v1/server`, and put the same values in
+the Secret, in the namespace of the cluster:
+
+```sh
+kubectl create secret generic arcadedb-metrics --from-literal=username=metrics --from-literal=password='<password>'
+```
+
+The operator never reads this Secret, so it does not notice when it is missing or wrong, and `MonitoringReady` stays `True`:
+
+- **Wrong user or password:** Prometheus shows the targets as down.
+- **The Secret or one of its keys is missing:** the Prometheus Operator leaves out the whole `ServiceMonitor`. There are no
+  targets, so an alert on `up == 0` does not fire. A Warning Event `InvalidConfiguration` on the `ServiceMonitor` says why.
+
+Without `spec.tls` Prometheus sends the password in clear.
+
+### When the ServiceMonitor is not there
+
+The condition `MonitoringReady` says why, with a Warning Event once for each problem. It is about the `ServiceMonitor` only:
+`True` does not say that Prometheus scrapes the members. A problem never makes the cluster `Degraded` and holds nothing back.
+
+| Reason | What to do |
+|---|---|
+| `PrometheusOperatorMissing` | The kind `ServiceMonitor` does not exist. Install the Prometheus Operator; the operator then goes on by itself. Without it, `/prometheus` works all the same, for a scrape configuration of your own. |
+| `ServiceMonitorConflict` | A `ServiceMonitor` with the name of the cluster belongs to somebody else. The operator does not touch it: delete or rename it. |
+| `ServiceMonitorFailed` | The API server refused to read, write or delete it; the message says why. The operator tries again. |
+
+The operator has the rights `get`, `create`, `patch` and `delete` on `servicemonitors.monitoring.coreos.com`, in
+[namespace mode](#namespace-scoped) only in the watched namespace. A sample:
+[`config/samples/arcadedb_v1alpha1_arcadedbcluster_monitoring.yaml`](config/samples/arcadedb_v1alpha1_arcadedbcluster_monitoring.yaml).
+The metrics of the operator itself are not part of this.
 
 ## Backup and restore
 
@@ -1199,6 +1274,7 @@ Conditions:
 | `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown` (also a paused upgrade, while the member it waited for is scaled away), `WaitingForRun`, `WaitingForBackup`, `WaitingForNodeReplacement` (it stands still, has not started, or has only the new member left to wait for), `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
 | `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of [node replacement](#when-it-takes-too-long): `NodeLost`, `NodeLossUnknown`, `NodeReplacementTimedOut`, `PeerStillPresent`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `ClusterTokenMissing` (the StatefulSet was deleted and is not created without its token), `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
+| `MonitoringReady` | The `ServiceMonitor` is as it should be. Present with `monitoring.enabled` once the cluster has its StatefulSet, and after that until the `ServiceMonitor` is deleted. | `AsExpected`; when `False`: `PrometheusOperatorMissing`, `ServiceMonitorConflict`, `ServiceMonitorFailed` (see [Monitoring](#when-the-servicemonitor-is-not-there)); `Unknown` for a moment before the first one is created: `ServiceMonitorPending` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
 
 Events of node replacement: `NodeLost` (a Warning, once per loss), `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with
@@ -1210,6 +1286,8 @@ them on the new template), `FullRestartComplete`, `ServiceNameNotCovered` (the c
 warning only), `ReplicationTLSNeedsNewerServer` (encrypted replication on an image whose tag is a version older than
 27.1.1, once per change of the spec: a warning only), and a Warning Event with the reason of each new problem condition
 above.
+
+Events of monitoring: a Warning with the reason of each new problem of `MonitoringReady`.
 
 ## Known limits
 

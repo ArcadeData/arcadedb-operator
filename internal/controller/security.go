@@ -501,8 +501,11 @@ func holdsImage(c *v1alpha1.ArcadeDBCluster, live *appsv1.StatefulSet) bool {
 	return u == nil || (!paused(c) && len(u.TimedOut) == 0)
 }
 
-// reportHeldImage adds to the Upgrading condition that the image of the spec has to wait.
-func reportHeldImage(c *v1alpha1.ArcadeDBCluster) {
+// reportHeldImage adds to the Upgrading condition that the image of the spec has to wait, while it is held.
+func reportHeldImage(c *v1alpha1.ArcadeDBCluster, held bool) {
+	if !held {
+		return
+	}
 	up := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionUpgrading)
 	note := fmt.Sprintf("; the upgrade to %s waits for the change of TLS", c.EffectiveImage())
 	if up != nil && !strings.HasSuffix(up.Message, note) {

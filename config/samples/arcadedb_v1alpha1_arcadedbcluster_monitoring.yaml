@@ -1,0 +1,18 @@
+# A cluster that Prometheus scrapes with a login. It needs the Prometheus Operator. Create the Secret first:
+#
+#   kubectl create secret generic arcadedb-metrics --from-literal=username=metrics --from-literal=password='<password>'
+#
+# and then, in ArcadeDB, a user with the same name and password and without any database (see the README).
+apiVersion: arcadedb.com/v1alpha1
+kind: ArcadeDBCluster
+metadata:
+  name: demo
+spec:
+  version: "26.12.1"
+  replicas: 3
+  credentialsSecret: arcadedb-root
+  monitoring:
+    enabled: true
+    credentialsSecret: arcadedb-metrics   # without it, whoever reaches the HTTP port can read the metrics
+    labels:
+      release: prometheus   # kube-prometheus-stack selects by the name of its Helm release

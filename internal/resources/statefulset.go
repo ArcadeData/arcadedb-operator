@@ -89,10 +89,13 @@ func serverArgs(c *v1alpha1.ArcadeDBCluster, s Settings) []string {
 		"-Darcadedb.ha.serverList=" + serverList(c),
 		fmt.Sprintf("-Darcadedb.ha.raftPort=%d", RaftPort),
 		"-Darcadedb.ha.raftStorageDirectory=" + dataDir + "/raft",
-		// The last one: WithSettings finds the arguments of the settings behind it.
-		clusterNameArg + clusterName,
 	}
-	return slices.Concat(base, s.args(), s.extraArgs(c.Spec.HA.ExtraArgs))
+	extra := s.extraArgs(c.Spec.HA.ExtraArgs)
+	if Monitored(c) {
+		extra = withPrometheusPlugin(extra)
+	}
+	// The cluster name is right before the arguments of the settings: WithSettings finds them behind it.
+	return slices.Concat(base, monitoringArgs(c), []string{clusterNameArg + clusterName}, s.args(), extra)
 }
 
 func spread(key string, c *v1alpha1.ArcadeDBCluster) corev1.TopologySpreadConstraint {

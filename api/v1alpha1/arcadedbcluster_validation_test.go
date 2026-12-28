@@ -48,6 +48,9 @@ const (
 	keyClusterToken  = "clusterToken"
 	keyExtraArgs     = "extraArgs"
 	keyEnabled       = "enabled"
+	keyMonitoring    = "monitoring"
+	keyCredentials   = "credentialsSecret"
+	testNamespace    = "default"
 	keyStepTimeout   = "stepTimeout"
 	testVersion      = "26.12.1"
 	testImage        = "reg.example.com/arcadedb:x"
@@ -101,9 +104,9 @@ func TestMain(m *testing.M) {
 // so that defaulting and CEL rules see exactly what a user YAML produces.
 func newCluster(mutateSpec func(spec map[string]any)) *unstructured.Unstructured {
 	spec := map[string]any{
-		"version":           testVersion,
-		"replicas":          int64(3),
-		"credentialsSecret": testCredentials,
+		"version":      testVersion,
+		"replicas":     int64(3),
+		keyCredentials: testCredentials,
 	}
 	if mutateSpec != nil {
 		mutateSpec(spec)
@@ -124,12 +127,12 @@ func TestRejectsZeroReplicas(t *testing.T) {
 }
 
 func TestRequiresCredentialsSecret(t *testing.T) {
-	u := newCluster(func(spec map[string]any) { delete(spec, "credentialsSecret") })
+	u := newCluster(func(spec map[string]any) { delete(spec, keyCredentials) })
 	err := k8sClient.Create(context.Background(), u)
 	if err == nil || !errors.IsInvalid(err) {
 		t.Fatalf("expected an invalid error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "credentialsSecret") {
+	if !strings.Contains(err.Error(), keyCredentials) {
 		t.Fatalf("error %q does not name credentialsSecret", err)
 	}
 }
@@ -208,7 +211,7 @@ func TestExplicitFalsePauseOnFailureSurvivesTypedCreate(t *testing.T) {
 	ctx := context.Background()
 	no := false
 	c := &ArcadeDBCluster{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", GenerateName: "typed-"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, GenerateName: "typed-"},
 		Spec: ArcadeDBClusterSpec{
 			Version:           testVersion,
 			Replicas:          3,
@@ -343,6 +346,61 @@ func TestRejectsBadTLSAndClusterToken(t *testing.T) {
 	}
 }
 
+func TestMonitoring(t *testing.T) {
+	const metrics, login = "-Darcadedb.serverMetrics=false", "-Darcadedb.serverMetrics.prometheus.requireAuthentication=true"
+	on, off := map[string]any{keyEnabled: true}, map[string]any{keyEnabled: false}
+	const refused = "ha.extraArgs may not set arcadedb.serverMetrics or arcadedb.serverMetrics.prometheus.*"
+	cases := map[string]struct {
+		monitoring map[string]any
+		args       []any
+		want       string
+	}{
+		"on":                          {on, nil, ""},
+		"with a Secret and labels":    {map[string]any{keyEnabled: true, keyCredentials: "metrics", "labels": map[string]any{"release": "prometheus"}}, nil, ""},
+		"empty":                       {map[string]any{}, []any{metrics, login}, ""},
+		"metrics argument":            {on, []any{metrics}, refused},
+		"prometheus argument":         {on, []any{"-Darcadedb.ha.quorum=majority", login}, refused},
+		"other metrics arguments":     {on, []any{"-Darcadedb.serverMetrics.otlp.enabled=true"}, ""},
+		"plugins argument":            {on, []any{"-Darcadedb.server.plugins=PostgresProtocolPlugin"}, ""},
+		"off, with the arguments":     {off, []any{metrics, login}, ""},
+		"without, with the arguments": {nil, []any{metrics, login}, ""},
+		"empty Secret name":           {map[string]any{keyEnabled: true, keyCredentials: ""}, nil, "spec.monitoring.credentialsSecret"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spec := map[string]any{}
+			if tc.monitoring != nil {
+				spec[keyMonitoring] = tc.monitoring
+			}
+			if tc.args != nil {
+				spec["ha"] = map[string]any{keyExtraArgs: tc.args}
+			}
+			err := createWith(spec)
+			if tc.want != "" {
+				expectInvalid(t, err, tc.want)
+			} else if err != nil {
+				t.Fatalf("must be accepted: %v", err)
+			}
+		})
+	}
+}
+
+// A field that is not in the CRD would be dropped without an error.
+func TestMonitoringIsStored(t *testing.T) {
+	cluster := &ArcadeDBCluster{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "monitoring-", Namespace: testNamespace},
+		Spec: ArcadeDBClusterSpec{Version: testVersion, Replicas: 1, CredentialsSecret: testCredentials,
+			Monitoring: &MonitoringSpec{Enabled: true, CredentialsSecret: "metrics", Labels: map[string]string{"release": "prometheus"}}},
+	}
+	want := cluster.Spec.Monitoring.DeepCopy()
+	if err := k8sClient.Create(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(cluster.Spec.Monitoring, want) {
+		t.Fatalf("stored %+v, want %+v", cluster.Spec.Monitoring, want)
+	}
+}
+
 func TestRejectsTooManyExtraArgsAndDNSNames(t *testing.T) {
 	many := func(n int) []any {
 		out := make([]any, n)
@@ -457,7 +515,7 @@ func TestImmutableFieldsAreFreeAtCreationAndOtherFieldsStayMutable(t *testing.T)
 func createTyped(t *testing.T) *ArcadeDBCluster {
 	t.Helper()
 	c := &ArcadeDBCluster{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", GenerateName: "status-"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, GenerateName: "status-"},
 		Spec:       ArcadeDBClusterSpec{Version: testVersion, Replicas: 3, CredentialsSecret: testCredentials},
 	}
 	if err := k8sClient.Create(context.Background(), c); err != nil {

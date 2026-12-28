@@ -40,7 +40,7 @@ const (
 	httpPortName  = "http"
 	httpsPortName = "https"
 
-	storePasswordKey = "password"
+	passwordKey = "password"
 
 	tlsVolume = "tls"
 
@@ -227,7 +227,7 @@ func (s Settings) addTo(pod *corev1.PodSpec) {
 
 func (s Settings) storePassword(env string) corev1.EnvVar {
 	return corev1.EnvVar{Name: env, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-		LocalObjectReference: corev1.LocalObjectReference{Name: s.TLSSecret}, Key: storePasswordKey,
+		LocalObjectReference: corev1.LocalObjectReference{Name: s.TLSSecret}, Key: passwordKey,
 	}}}
 }
 

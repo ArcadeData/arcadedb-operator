@@ -40,7 +40,7 @@ func ports(withRaft, https bool) []corev1.ServicePort {
 // published because Raft peers must resolve each other before they are Ready.
 func HeadlessService(c *v1alpha1.ArcadeDBCluster, s Settings) *corev1.Service {
 	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: HeadlessName(c), Namespace: c.Namespace, Labels: Labels(c)},
+		ObjectMeta: metav1.ObjectMeta{Name: HeadlessName(c), Namespace: c.Namespace, Labels: headlessLabels(Labels(c))},
 		Spec: corev1.ServiceSpec{
 			ClusterIP:                corev1.ClusterIPNone,
 			PublishNotReadyAddresses: true,

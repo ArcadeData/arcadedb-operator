@@ -127,6 +127,15 @@
   - get
   - patch
 - apiGroups:
+  - monitoring.coreos.com
+  resources:
+  - servicemonitors
+  verbs:
+  - create
+  - delete
+  - get
+  - patch
+- apiGroups:
   - policy
   resources:
   - poddisruptionbudgets
