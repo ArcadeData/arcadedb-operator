@@ -133,6 +133,9 @@ for deployment in cert-manager cert-manager-cainjector cert-manager-webhook; do
 done
 wait_cert_manager_webhook
 
+# The kind ServiceMonitor for the monitoring tests, which play Prometheus themselves.
+kubectl apply --server-side --force-conflicts -f internal/controller/testdata/crds/servicemonitors.yaml
+
 repo=${E2E_IMG%:*}
 tag=${E2E_IMG##*:}
 # Helm installs the CRD only on first install; apply it so a rerun gets the current one.
