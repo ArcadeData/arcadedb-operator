@@ -29,8 +29,9 @@ import (
 )
 
 const (
-	pluginArg  = "-Darcadedb.server.plugins=PrometheusMetricsPlugin"
-	noLoginArg = "-Darcadedb.serverMetrics.prometheus.requireAuthentication=false"
+	metricsSecret = "metrics"
+	pluginArg     = "-Darcadedb.server.plugins=PrometheusMetricsPlugin"
+	noLoginArg    = "-Darcadedb.serverMetrics.prometheus.requireAuthentication=false"
 )
 
 func monitored(m v1alpha1.MonitoringSpec, extraArgs ...string) *v1alpha1.ArcadeDBCluster {
@@ -46,9 +47,9 @@ func TestMonitoringArguments(t *testing.T) {
 		monitoring v1alpha1.MonitoringSpec
 		want       []string
 	}{
-		"off":              {v1alpha1.MonitoringSpec{CredentialsSecret: "metrics"}, nil},
+		"off":              {v1alpha1.MonitoringSpec{CredentialsSecret: metricsSecret}, nil},
 		"without a Secret": {v1alpha1.MonitoringSpec{Enabled: true}, []string{pluginArg, noLoginArg}},
-		"with a Secret":    {v1alpha1.MonitoringSpec{Enabled: true, CredentialsSecret: "metrics"}, []string{pluginArg}},
+		"with a Secret":    {v1alpha1.MonitoringSpec{Enabled: true, CredentialsSecret: metricsSecret}, []string{pluginArg}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -118,28 +119,26 @@ func TestWithSettingsOnAMonitoredCluster(t *testing.T) {
 }
 
 func TestServiceMonitor(t *testing.T) {
-	https := Settings{TLSSecret: "db-tls-a", HTTPS: true, Replication: true}
-	tlsConfig := map[string]any{
-		"ca":         map[string]any{"secret": map[string]any{"name": "db-tls-a", "key": "ca.crt"}},
-		"serverName": "db-0.db-headless.ns.svc",
-	}
-	login := map[string]any{
-		"username": map[string]any{"name": "metrics", "key": "username"},
-		"password": map[string]any{"name": "metrics", "key": "password"},
+	https := Settings{TLSSecret: tlsSecret, HTTPS: true, Replication: true}
+	key := func(secret, key string) map[string]any { return map[string]any{"name": secret, "key": key} }
+	tlsConfig := map[string]any{"ca": map[string]any{"secret": key(tlsSecret, "ca.crt")}, "serverName": "db-0.db-headless.ns.svc"}
+	login := map[string]any{"username": key(metricsSecret, "username"), "password": key(metricsSecret, "password")}
+	// endpoint is one of /prometheus, on the port with the name of its scheme.
+	endpoint := func(scheme string, more map[string]any) map[string]any {
+		e := map[string]any{"port": scheme, "scheme": scheme, "path": "/prometheus"}
+		maps.Copy(e, more)
+		return e
 	}
 	for name, tc := range map[string]struct {
 		secret   string
 		settings Settings
 		endpoint map[string]any
 	}{
-		"HTTP": {"", Settings{}, map[string]any{"port": "http", "path": "/prometheus", "scheme": "http"}},
-		"encrypted replication only": {"", Settings{TLSSecret: "db-tls-a", Replication: true},
-			map[string]any{"port": "http", "path": "/prometheus", "scheme": "http"}},
-		"HTTPS": {"", https, map[string]any{"port": "https", "path": "/prometheus", "scheme": "https", "tlsConfig": tlsConfig}},
-		"HTTP with a login": {"metrics", Settings{},
-			map[string]any{"port": "http", "path": "/prometheus", "scheme": "http", "basicAuth": login}},
-		"HTTPS with a login": {"metrics", https,
-			map[string]any{"port": "https", "path": "/prometheus", "scheme": "https", "tlsConfig": tlsConfig, "basicAuth": login}},
+		"HTTP":                       {"", Settings{}, endpoint("http", nil)},
+		"encrypted replication only": {"", Settings{TLSSecret: tlsSecret, Replication: true}, endpoint("http", nil)},
+		"HTTPS":                      {"", https, endpoint("https", map[string]any{"tlsConfig": tlsConfig})},
+		"HTTP with a login":          {metricsSecret, Settings{}, endpoint("http", map[string]any{"basicAuth": login})},
+		"HTTPS with a login":         {metricsSecret, https, endpoint("https", map[string]any{"tlsConfig": tlsConfig, "basicAuth": login})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -150,9 +149,9 @@ func TestServiceMonitor(t *testing.T) {
 			g.Expect(m.GetNamespace()).To(Equal("ns"))
 			g.Expect(m.Object["spec"]).To(Equal(map[string]any{
 				"selector": map[string]any{"matchLabels": map[string]any{
-					"app.kubernetes.io/name": "arcadedb", "app.kubernetes.io/instance": "db", "arcadedb.com/service": "headless",
+					"app.kubernetes.io/name": "arcadedb", instanceLabel: "db", "arcadedb.com/service": "headless",
 				}},
-				"targetLabels": []any{"app.kubernetes.io/instance"},
+				"targetLabels": []any{instanceLabel},
 				"endpoints":    []any{tc.endpoint},
 			}))
 			g.Expect(m.DeepCopy()).To(Equal(m), "only types that unstructured can copy")
@@ -162,7 +161,7 @@ func TestServiceMonitor(t *testing.T) {
 
 func TestLabelsOfTheServiceMonitor(t *testing.T) {
 	g := NewWithT(t)
-	c := monitored(v1alpha1.MonitoringSpec{Enabled: true, Labels: map[string]string{"release": "prometheus", "app.kubernetes.io/instance": "other"}})
+	c := monitored(v1alpha1.MonitoringSpec{Enabled: true, Labels: map[string]string{"release": "prometheus", instanceLabel: "other"}})
 	want := Labels(c)
 	want["release"] = "prometheus"
 	g.Expect(ServiceMonitor(c, Settings{}).GetLabels()).To(Equal(want))

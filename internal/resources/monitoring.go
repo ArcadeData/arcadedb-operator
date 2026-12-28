@@ -35,6 +35,9 @@ const (
 	openMetricsArg        = "-Darcadedb.serverMetrics.prometheus.requireAuthentication=false"
 )
 
+// ServiceMonitorKind is the kind of the Prometheus Operator.
+var ServiceMonitorKind = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
+
 // Monitored reports whether the cluster asks for monitoring.
 func Monitored(c *v1alpha1.ArcadeDBCluster) bool {
 	return c.Spec.Monitoring != nil && c.Spec.Monitoring.Enabled
@@ -89,6 +92,8 @@ func namesPrometheus(plugins string) bool {
 	return false
 }
 
+func secretKey(secret, key string) map[string]any { return map[string]any{"name": secret, "key": key} }
+
 // ServiceMonitor renders the ServiceMonitor of a cluster with spec.monitoring, which must be set. It is unstructured
 // because the operator does not depend on the Prometheus Operator. The settings are those in use: Prometheus has to reach
 // the members as they run now.
@@ -97,15 +102,15 @@ func ServiceMonitor(c *v1alpha1.ArcadeDBCluster, s Settings) *unstructured.Unstr
 	if s.HTTPS {
 		endpoint["port"], endpoint["scheme"] = httpsPortName, "https"
 		endpoint["tlsConfig"] = map[string]any{
-			"ca": map[string]any{"secret": map[string]any{"name": s.TLSSecret, "key": CABundleKey}},
+			"ca": map[string]any{"secret": secretKey(s.TLSSecret, CABundleKey)},
 			// Prometheus connects by address. All members have the same certificate, which covers this name.
 			"serverName": PodNames(c, 0)[0],
 		}
 	}
 	if secret := c.Spec.Monitoring.CredentialsSecret; secret != "" {
 		endpoint["basicAuth"] = map[string]any{
-			"username": map[string]any{"name": secret, "key": "username"},
-			"password": map[string]any{"name": secret, "key": "password"},
+			"username":  secretKey(secret, "username"),
+			passwordKey: secretKey(secret, passwordKey),
 		}
 	}
 	match := map[string]any{}
@@ -119,7 +124,7 @@ func ServiceMonitor(c *v1alpha1.ArcadeDBCluster, s Settings) *unstructured.Unstr
 			"endpoints":    []any{endpoint},
 		},
 	}}
-	monitor.SetGroupVersionKind(schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"})
+	monitor.SetGroupVersionKind(ServiceMonitorKind)
 	monitor.SetName(c.Name)
 	monitor.SetNamespace(c.Namespace)
 	labels := map[string]string{}

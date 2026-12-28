@@ -86,6 +86,10 @@ Present while `monitoring` is on. Its problems also give a Warning Event, once e
 | `False` | `PrometheusOperatorMissing` | The kind ServiceMonitor does not exist. The endpoint is on all the same. |
 | `False` | `ServiceMonitorConflict` | One with this name exists and does not belong to the cluster. It is not touched. |
 | `False` | `ServiceMonitorFailed` | The API server refused the read or the write; the message says why. |
+| `Unknown` | `ServiceMonitorPending` | Stored right before the first ServiceMonitor is created, for a moment. |
+
+Without that last one, a ServiceMonitor whose status was never stored would stay for ever when monitoring is turned off in the
+meantime **(call)**.
 
 Turning monitoring off deletes the ServiceMonitor, if it belongs to the cluster, and then removes the condition. Until that has worked
 the condition stays, so a restarted operator tries again. Without the condition and with monitoring off, no ServiceMonitor is read.
