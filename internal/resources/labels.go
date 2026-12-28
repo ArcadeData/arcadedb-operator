@@ -34,13 +34,17 @@ const (
 	HTTPSPort int32 = 2490
 	// RaftPort is the ArcadeDB Raft (rpc) port.
 	RaftPort int32 = 2434
+
+	instanceLabel = "app.kubernetes.io/instance"
+	// serviceLabel tells the headless Service from the one for clients, which has the same labels otherwise.
+	serviceLabel = "arcadedb.com/service"
 )
 
 // SelectorLabels are the stable labels a Service or StatefulSet selects pods by.
 func SelectorLabels(c *v1alpha1.ArcadeDBCluster) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":     "arcadedb",
-		"app.kubernetes.io/instance": c.Name,
+		"app.kubernetes.io/name": "arcadedb",
+		instanceLabel:            c.Name,
 	}
 }
 
@@ -48,6 +52,12 @@ func SelectorLabels(c *v1alpha1.ArcadeDBCluster) map[string]string {
 func Labels(c *v1alpha1.ArcadeDBCluster) map[string]string {
 	l := SelectorLabels(c)
 	l["app.kubernetes.io/managed-by"] = "arcadedb-operator"
+	return l
+}
+
+// headlessLabels adds the label that only the headless Service has.
+func headlessLabels(l map[string]string) map[string]string {
+	l[serviceLabel] = "headless"
 	return l
 }
 

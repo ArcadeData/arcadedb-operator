@@ -17,8 +17,12 @@ limitations under the License.
 package resources
 
 import (
+	"maps"
 	"slices"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
@@ -83,4 +87,44 @@ func namesPrometheus(plugins string) bool {
 		}
 	}
 	return false
+}
+
+// ServiceMonitor renders the ServiceMonitor of a cluster with spec.monitoring, which must be set. It is unstructured
+// because the operator does not depend on the Prometheus Operator. The settings are those in use: Prometheus has to reach
+// the members as they run now.
+func ServiceMonitor(c *v1alpha1.ArcadeDBCluster, s Settings) *unstructured.Unstructured {
+	endpoint := map[string]any{"port": httpPortName, "path": "/prometheus", "scheme": "http"}
+	if s.HTTPS {
+		endpoint["port"], endpoint["scheme"] = httpsPortName, "https"
+		endpoint["tlsConfig"] = map[string]any{
+			"ca": map[string]any{"secret": map[string]any{"name": s.TLSSecret, "key": CABundleKey}},
+			// Prometheus connects by address. All members have the same certificate, which covers this name.
+			"serverName": PodNames(c, 0)[0],
+		}
+	}
+	if secret := c.Spec.Monitoring.CredentialsSecret; secret != "" {
+		endpoint["basicAuth"] = map[string]any{
+			"username": map[string]any{"name": secret, "key": "username"},
+			"password": map[string]any{"name": secret, "key": "password"},
+		}
+	}
+	match := map[string]any{}
+	for k, v := range headlessLabels(SelectorLabels(c)) {
+		match[k] = v
+	}
+	monitor := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"selector":     map[string]any{"matchLabels": match},
+			"targetLabels": []any{instanceLabel},
+			"endpoints":    []any{endpoint},
+		},
+	}}
+	monitor.SetGroupVersionKind(schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"})
+	monitor.SetName(c.Name)
+	monitor.SetNamespace(c.Namespace)
+	labels := map[string]string{}
+	maps.Copy(labels, c.Spec.Monitoring.Labels)
+	maps.Copy(labels, Labels(c))
+	monitor.SetLabels(labels)
+	return monitor
 }

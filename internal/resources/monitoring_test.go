@@ -17,10 +17,13 @@ limitations under the License.
 package resources
 
 import (
+	"maps"
 	"slices"
 	"testing"
 
 	. "github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
@@ -112,4 +115,72 @@ func TestWithSettingsOnAMonitoredCluster(t *testing.T) {
 			g.Expect(back.Spec.Containers[0].Command).To(ConsistOf(StatefulSet(c, before).Spec.Template.Spec.Containers[0].Command))
 		})
 	}
+}
+
+func TestServiceMonitor(t *testing.T) {
+	https := Settings{TLSSecret: "db-tls-a", HTTPS: true, Replication: true}
+	tlsConfig := map[string]any{
+		"ca":         map[string]any{"secret": map[string]any{"name": "db-tls-a", "key": "ca.crt"}},
+		"serverName": "db-0.db-headless.ns.svc",
+	}
+	login := map[string]any{
+		"username": map[string]any{"name": "metrics", "key": "username"},
+		"password": map[string]any{"name": "metrics", "key": "password"},
+	}
+	for name, tc := range map[string]struct {
+		secret   string
+		settings Settings
+		endpoint map[string]any
+	}{
+		"HTTP": {"", Settings{}, map[string]any{"port": "http", "path": "/prometheus", "scheme": "http"}},
+		"encrypted replication only": {"", Settings{TLSSecret: "db-tls-a", Replication: true},
+			map[string]any{"port": "http", "path": "/prometheus", "scheme": "http"}},
+		"HTTPS": {"", https, map[string]any{"port": "https", "path": "/prometheus", "scheme": "https", "tlsConfig": tlsConfig}},
+		"HTTP with a login": {"metrics", Settings{},
+			map[string]any{"port": "http", "path": "/prometheus", "scheme": "http", "basicAuth": login}},
+		"HTTPS with a login": {"metrics", https,
+			map[string]any{"port": "https", "path": "/prometheus", "scheme": "https", "tlsConfig": tlsConfig, "basicAuth": login}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			m := ServiceMonitor(monitored(v1alpha1.MonitoringSpec{Enabled: true, CredentialsSecret: tc.secret}), tc.settings)
+			g.Expect(m.GetAPIVersion()).To(Equal("monitoring.coreos.com/v1"))
+			g.Expect(m.GetKind()).To(Equal("ServiceMonitor"))
+			g.Expect(m.GetName()).To(Equal("db"))
+			g.Expect(m.GetNamespace()).To(Equal("ns"))
+			g.Expect(m.Object["spec"]).To(Equal(map[string]any{
+				"selector": map[string]any{"matchLabels": map[string]any{
+					"app.kubernetes.io/name": "arcadedb", "app.kubernetes.io/instance": "db", "arcadedb.com/service": "headless",
+				}},
+				"targetLabels": []any{"app.kubernetes.io/instance"},
+				"endpoints":    []any{tc.endpoint},
+			}))
+			g.Expect(m.DeepCopy()).To(Equal(m), "only types that unstructured can copy")
+		})
+	}
+}
+
+func TestLabelsOfTheServiceMonitor(t *testing.T) {
+	g := NewWithT(t)
+	c := monitored(v1alpha1.MonitoringSpec{Enabled: true, Labels: map[string]string{"release": "prometheus", "app.kubernetes.io/instance": "other"}})
+	want := Labels(c)
+	want["release"] = "prometheus"
+	g.Expect(ServiceMonitor(c, Settings{}).GetLabels()).To(Equal(want))
+	g.Expect(c.Spec.Monitoring.Labels).To(HaveLen(2), "the spec stays")
+}
+
+// With both Services every member would be scraped twice.
+func TestServiceMonitorSelectsTheHeadlessServiceOnly(t *testing.T) {
+	g := NewWithT(t)
+	c := monitored(v1alpha1.MonitoringSpec{Enabled: true})
+	match, _, err := unstructured.NestedStringMap(ServiceMonitor(c, Settings{}).Object, "spec", "selector", "matchLabels")
+	g.Expect(err).NotTo(HaveOccurred())
+	selector := labels.SelectorFromSet(match)
+	headless, client := HeadlessService(c, Settings{}), ClientService(c, Settings{})
+	g.Expect(selector.Matches(labels.Set(headless.Labels))).To(BeTrue())
+	g.Expect(selector.Matches(labels.Set(client.Labels))).To(BeFalse())
+	common := maps.Clone(headless.Labels)
+	delete(common, "arcadedb.com/service")
+	g.Expect(common).To(Equal(Labels(c)))
+	g.Expect(headless.Spec.Selector).To(Equal(SelectorLabels(c)), "the pods do not have that label")
 }
