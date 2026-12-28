@@ -153,6 +153,30 @@ spec:
                   over version.
                 minLength: 1
                 type: string
+              monitoring:
+                description: monitoring lets Prometheus collect the metrics of the
+                  members. Off when unset.
+                properties:
+                  credentialsSecret:
+                    description: |-
+                      credentialsSecret names a Secret with the keys username and password, which Prometheus logs in with. The operator
+                      does not read it. When unset, the endpoint needs no login: whoever reaches the HTTP port can read the metrics.
+                      Setting or unsetting it restarts the members one at a time.
+                    minLength: 1
+                    type: string
+                  enabled:
+                    description: |-
+                      enabled turns on the /prometheus endpoint of every member and creates a ServiceMonitor for them, which needs the
+                      Prometheus Operator. Changing it restarts the members one at a time.
+                    type: boolean
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      labels are added to the ServiceMonitor, for a Prometheus that selects by label. They do not replace the
+                      labels the operator sets.
+                    type: object
+                type: object
               nodeReplacement:
                 description: nodeReplacement replaces a member whose volume was on
                   a node that is gone. Off when unset.
@@ -428,6 +452,12 @@ spec:
             - message: upgradePolicy.preUpgradeBackup needs spec.backup
               rule: '!(has(self.upgradePolicy) && has(self.upgradePolicy.preUpgradeBackup)
                 && self.upgradePolicy.preUpgradeBackup) || has(self.backup)'
+            - message: 'ha.extraArgs may not set arcadedb.serverMetrics or arcadedb.serverMetrics.prometheus.*
+                when spec.monitoring is enabled: the operator sets them (use spec.monitoring.credentialsSecret
+                to ask for a login)'
+              rule: '!(has(self.monitoring) && has(self.monitoring.enabled) && self.monitoring.enabled)
+                || !has(self.ha.extraArgs) || !self.ha.extraArgs.exists(a, a.startsWith(''-Darcadedb.serverMetrics='')
+                || a.startsWith(''-Darcadedb.serverMetrics.prometheus.''))'
           status:
             description: status defines the observed state of ArcadeDBCluster
             properties:
