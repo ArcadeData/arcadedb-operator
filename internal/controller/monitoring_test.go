@@ -24,9 +24,11 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 )
@@ -271,6 +273,49 @@ var _ = Describe("Monitoring of a cluster", func() {
 		e.settle()
 		Expect(e.monitor()).To(BeNil())
 		Expect(e.condition("MonitoringReady").Reason).To(BeEmpty())
+	})
+
+	It("says that the create was refused, and tries again", func() {
+		e.running(3)
+		e.monitorCreateErr = errors.New("create is forbidden")
+		e.edit(monitoring)
+		e.settle()
+		e.expectMonitoring(metav1.ConditionFalse, failed)
+		Expect(e.condition("MonitoringReady").Message).To(ContainSubstring("create is forbidden"))
+		Expect(strings.Count(e.events(), "Warning "+failed)).To(Equal(1))
+		Expect(e.monitor()).To(BeNil())
+		e.expectAvailable()
+
+		e.monitorCreateErr = nil
+		e.settle()
+		e.expectMonitoring(metav1.ConditionTrue, "AsExpected")
+		Expect(e.monitor()).NotTo(BeNil())
+	})
+
+	It("goes on with no scale-down when the cluster changed since it was read, which the first condition shows", func() {
+		e.running(5)
+		e.lead(e.pod(4))
+		e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 3 })
+		e.while(func() bool { return e.get().Status.ScaleDown == nil }, e.tick)
+		e.edit(monitoring)
+		changed := false
+		e.beforeStatus = func(c *v1alpha1.ArcadeDBCluster) {
+			cond := meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionMonitoringReady)
+			if !changed && cond != nil && cond.Reason == reasonServiceMonitorPending {
+				changed = true
+				e.edit(func(c *v1alpha1.ArcadeDBCluster) { c.Spec.Replicas = 5 })
+			}
+		}
+		res, err := e.r.Reconcile(ctx, reconcile.Request{NamespacedName: e.key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeTrue())
+		Expect(res.RequeueAfter).To(Equal(requeueConflict))
+		Expect(e.fake.CallsSnapshot()).NotTo(ContainElement(HavePrefix("transfer:")))
+		Expect(e.monitor()).To(BeNil())
+
+		e.settle()
+		e.expectMonitoring(metav1.ConditionTrue, "AsExpected")
+		Expect(e.pods()).To(HaveLen(5))
 	})
 
 	It("gives the headless Service of a running cluster its label without a restart", func() {

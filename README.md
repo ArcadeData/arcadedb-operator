@@ -689,6 +689,9 @@ that of your Prometheus.
 
 - **Turning it on or off restarts the members**, like an upgrade: one at a time, and with 1 or 2 members only with
   [`allow-disruptive-upgrade`](#annotations). Until every member is restarted, the scrapes of some of them fail.
+- **Taking `credentialsSecret` away from a running cluster stops all scrapes at first.** Prometheus does not log in any more from
+  then on, but a member asks for the login until it is restarted. With 1 or 2 members, or while the upgrade is paused or waits,
+  that can take long, and `MonitoringReady` stays `True`.
 - **Prometheus has to select the `ServiceMonitor`.** kube-prometheus-stack takes by default only those with the label
   `release: <name of its Helm release>`: put it in `monitoring.labels`.
 - **Other plugins** in `ha.extraArgs` (`-Darcadedb.server.plugins=...`) stay on: the operator adds its own to the last such

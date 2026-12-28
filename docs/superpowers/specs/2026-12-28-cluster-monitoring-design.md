@@ -75,6 +75,8 @@ spec:
 - `targetLabels: [app.kubernetes.io/instance]`, which says the cluster **(call)**. Not a label `cluster`: that one often names the
   Kubernetes cluster.
 - During a restart that turns monitoring, the login or HTTPS on or off, scrapes of some members fail for a while. Accepted **(call)**.
+  When the login is taken away, all of them fail at first: the `basicAuth` goes at once, and a member asks for the login until its
+  restart. The README says so.
 
 ## Condition `MonitoringReady`
 

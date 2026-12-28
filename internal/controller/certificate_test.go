@@ -93,6 +93,10 @@ type tlsEnv struct {
 	// noMonitors is an API server without the CRD of the ServiceMonitor, and monitorErr its answer to every call about one.
 	noMonitors bool
 	monitorErr error
+	// monitorCreateErr is its answer to a create only.
+	monitorCreateErr error
+	// beforeStatus runs before every status write of the operator.
+	beforeStatus func(c *v1alpha1.ArcadeDBCluster)
 	// monitorPatches counts the patches of a ServiceMonitor, also those that change nothing.
 	monitorPatches int
 	// down are the pods that do not come back.
@@ -191,6 +195,9 @@ func (e *tlsEnv) restartOperator() {
 			if err := noMatch(obj); err != nil {
 				return err
 			}
+			if obj.GetObjectKind().GroupVersionKind() == monitorGVK && e.monitorCreateErr != nil {
+				return e.monitorCreateErr
+			}
 			return changed("create "+kind(obj), "", obj, cl.Create(ctx, obj, opts...))
 		},
 		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
@@ -229,6 +236,9 @@ func (e *tlsEnv) restartOperator() {
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 			if e.stopped {
 				return errKilled
+			}
+			if c, ok := obj.(*v1alpha1.ArcadeDBCluster); ok && e.beforeStatus != nil {
+				e.beforeStatus(c)
 			}
 			before := obj.GetResourceVersion()
 			return changed("status", before, obj, cl.SubResource(sub).Update(ctx, obj, opts...))

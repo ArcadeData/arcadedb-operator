@@ -45,26 +45,28 @@ const (
 // reconcileMonitoring brings the ServiceMonitor in line with spec.monitoring, and the condition MonitoringReady with the
 // result. No problem with it is an error: monitoring is no reason to stop looking after the members. stored is the status as
 // it is stored. The condition stays until the ServiceMonitor is gone; without it nothing is read for a cluster that has
-// monitoring off.
-func (r *ArcadeDBClusterReconciler) reconcileMonitoring(ctx context.Context, c *v1alpha1.ArcadeDBCluster, stored *v1alpha1.ArcadeDBClusterStatus, s resources.Settings) {
+// monitoring off. conflict is true when the cluster changed since it was read: the caller starts again from a fresh read.
+func (r *ArcadeDBClusterReconciler) reconcileMonitoring(ctx context.Context, c *v1alpha1.ArcadeDBCluster, stored *v1alpha1.ArcadeDBClusterStatus, s resources.Settings) (conflict bool) {
 	if resources.Monitored(c) {
-		if reason, msg := r.applyServiceMonitor(ctx, c, stored, s); reason != "" {
+		reason, msg, conflict := r.applyServiceMonitor(ctx, c, stored, s)
+		if !conflict {
 			r.setMonitoringReady(c, reason, msg)
 		}
-		return
+		return conflict
 	}
 	if meta.FindStatusCondition(c.Status.Conditions, v1alpha1.ConditionMonitoringReady) == nil {
-		return
+		return false
 	}
 	if err := r.deleteServiceMonitor(ctx, c); err != nil {
 		r.setMonitoringReady(c, reasonServiceMonitorFailed, "monitoring is off, but its ServiceMonitor cannot be deleted: "+err.Error())
-		return
+		return false
 	}
 	meta.RemoveStatusCondition(&c.Status.Conditions, v1alpha1.ConditionMonitoringReady)
+	return false
 }
 
-// applyServiceMonitor returns the reason and the message of the condition, or no reason to leave it as it is.
-func (r *ArcadeDBClusterReconciler) applyServiceMonitor(ctx context.Context, c *v1alpha1.ArcadeDBCluster, stored *v1alpha1.ArcadeDBClusterStatus, s resources.Settings) (reason, msg string) {
+// applyServiceMonitor returns the reason and the message of the condition, or conflict, see reconcileMonitoring.
+func (r *ArcadeDBClusterReconciler) applyServiceMonitor(ctx context.Context, c *v1alpha1.ArcadeDBCluster, stored *v1alpha1.ArcadeDBClusterStatus, s resources.Settings) (reason, msg string, conflict bool) {
 	want := resources.ServiceMonitor(c, s)
 	have, err := r.serviceMonitor(ctx, c)
 	switch {
@@ -74,18 +76,18 @@ func (r *ArcadeDBClusterReconciler) applyServiceMonitor(ctx context.Context, c *
 		}
 		if meta.FindStatusCondition(stored.Conditions, v1alpha1.ConditionMonitoringReady) == nil {
 			if err = r.recordMonitoring(ctx, c, stored); apierrors.IsConflict(err) {
-				// The status cannot be stored in this reconcile any more, and the next one starts from a fresh read.
-				return "", ""
+				return "", "", true
 			} else if err != nil {
 				break
 			}
 		}
 		if err = r.Create(ctx, want); apierrors.IsNotFound(err) {
 			// The CRD was removed after this process had seen it.
-			return prometheusOperatorMissing()
+			reason, msg = prometheusOperatorMissing()
+			return reason, msg, false
 		}
 	case err == nil && !metav1.IsControlledBy(have, c):
-		return reasonServiceMonitorConflict, fmt.Sprintf("a ServiceMonitor %q exists and does not belong to this cluster: delete or rename it", want.GetName())
+		return reasonServiceMonitorConflict, fmt.Sprintf("a ServiceMonitor %q exists and does not belong to this cluster: delete or rename it", want.GetName()), false
 	case err == nil:
 		// As a whole, so that what is not wanted any more goes too.
 		patched := have.DeepCopy()
@@ -97,11 +99,12 @@ func (r *ArcadeDBClusterReconciler) applyServiceMonitor(ctx context.Context, c *
 	}
 	switch {
 	case meta.IsNoMatchError(err):
-		return prometheusOperatorMissing()
+		reason, msg = prometheusOperatorMissing()
+		return reason, msg, false
 	case err != nil:
-		return reasonServiceMonitorFailed, "the ServiceMonitor cannot be read or written: " + err.Error()
+		return reasonServiceMonitorFailed, "the ServiceMonitor cannot be read or written: " + err.Error(), false
 	}
-	return reasonAsExpected, "the ServiceMonitor is as it should be"
+	return reasonAsExpected, "the ServiceMonitor is as it should be", false
 }
 
 func prometheusOperatorMissing() (reason, msg string) {

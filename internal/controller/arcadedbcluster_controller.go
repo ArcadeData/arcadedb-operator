@@ -237,7 +237,10 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	// Before the scale and the upgrade, which may store the status and return early. An error waits until the status is
 	// stored: the schedules are no reason to stop looking after the members.
 	lookAgain, backupsErr := r.reportBackups(ctx, c)
-	r.reconcileMonitoring(ctx, c, orig, sec.settings)
+	if r.reconcileMonitoring(ctx, c, orig, sec.settings) {
+		// Before a scale or an upgrade that the cluster may not ask for any more.
+		return ctrl.Result{RequeueAfter: requeueConflict}, nil
+	}
 
 	// Scale and upgrade may mark the cluster Degraded again for a reason of their own. A full restart takes their place.
 	var scaleDone, upgradeDone, resumed bool
@@ -249,9 +252,7 @@ func (r *ArcadeDBClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	}
 	reportWaitingRestart(c, sec.restart)
 	r.reportToken(c, sec.token, before)
-	if sec.hold {
-		reportHeldImage(c)
-	}
+	reportHeldImage(c, sec.hold)
 	r.reportExpiry(c, sec.expiry)
 	r.reportLoss(c, loss)
 	// Like the backups: no reason to lose the status.
