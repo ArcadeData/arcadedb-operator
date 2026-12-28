@@ -174,7 +174,8 @@ type MonitoringSpec struct {
 	Enabled bool `json:"enabled,omitempty"`
 
 	// credentialsSecret names a Secret with the keys username and password, which Prometheus logs in with. The operator
-	// does not read it. When unset, the endpoint needs no login: whoever reaches the HTTP port can read the metrics.
+	// does not read it. When unset, the endpoint needs no login: whoever reaches the HTTP port can read the
+	// metrics, which show the names of the databases.
 	// Setting or unsetting it restarts the members one at a time.
 	// +kubebuilder:validation:MinLength=1
 	// +optional

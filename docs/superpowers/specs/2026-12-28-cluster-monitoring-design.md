@@ -102,7 +102,7 @@ exist. It is namespaced, so the namespace mode has it in its Role. A foreign edi
 ## Security
 
 - `/prometheus` is on the ports of the API, 2480 and 2490. Without `credentialsSecret`, whoever reaches one of them reads the
-  metrics, also through an Ingress. The rest of the API still asks for a login. The README says so, and recommends
+  metrics, also through an Ingress. They show the names of the databases that were used, with counts and times. The rest of the API still asks for a login. The README says so, and recommends
   `credentialsSecret` for a cluster that can be reached from outside.
 - With `credentialsSecret` but without TLS, Prometheus sends the password in clear. The README recommends a user of its own without
   any database, never `root`.

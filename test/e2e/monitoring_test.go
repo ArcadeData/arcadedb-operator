@@ -39,8 +39,9 @@ import (
 
 const metricsSecret = "metrics-login"
 
-// TestMonitoringWithTLSAndLogin scrapes every member of a cluster with TLS the way its ServiceMonitor says: the port of the
-// Service it selects, the CA, the server name and the login. There is no Prometheus here. Without the login a member refuses.
+// TestMonitoringWithTLSAndLogin scrapes every member of a cluster with TLS the way its ServiceMonitor says: the port of
+// the Service it selects, the CA, the server name and the login. There is no Prometheus here. Without the login a
+// member refuses.
 func TestMonitoringWithTLSAndLogin(t *testing.T) {
 	ns := newNamespace(t, "e2e-monitoring-tls")
 	ca := newCA(t, ns, "ca-a")
@@ -64,7 +65,8 @@ func TestMonitoringWithTLSAndLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := callServer(t, ns, c.Status.Leader, http.MethodPost, "/api/v1/server", "root", rootPassword, body); err != nil {
+	leader := c.Status.Leader
+	if err := callServer(t, ns, leader, http.MethodPost, "/api/v1/server", "root", rootPassword, body); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
 	s := scraperOf(t, ns)
@@ -79,8 +81,8 @@ func TestMonitoringWithTLSAndLogin(t *testing.T) {
 	}
 }
 
-// TestTurnMonitoringOnAndOff: a running cluster gets the endpoint by a restart of one member at a time, and loses it and the
-// ServiceMonitor the same way.
+// TestTurnMonitoringOnAndOff: a running cluster gets the endpoint by a restart of one member at a time, and loses it
+// and the ServiceMonitor the same way.
 func TestTurnMonitoringOnAndOff(t *testing.T) {
 	ns := newCluster(t, "e2e-monitoring", startImage)
 	waitAvailable(t, ns, 3)
@@ -200,7 +202,7 @@ func selectedPort(t *testing.T, ns string, m *unstructured.Unstructured, name st
 		t.Fatal(err)
 	}
 	if len(services.Items) != 1 {
-		t.Fatalf("the ServiceMonitor selects %d Services, want one: another would scrape every member twice", len(services.Items))
+		t.Fatalf("the ServiceMonitor selects %d Services, want one, or members are scraped twice", len(services.Items))
 	}
 	for _, port := range services.Items[0].Spec.Ports {
 		if port.Name == name {
@@ -236,7 +238,7 @@ func (s *scraper) scrape(t *testing.T, ns, pod, user, password string) (status i
 	return status, body, err
 }
 
-// wantMetrics scrapes pod with the login of the ServiceMonitor. A user reaches the other members a moment after its creation.
+// wantMetrics scrapes pod with the login of the ServiceMonitor. A new user reaches the other members a moment later.
 func (s *scraper) wantMetrics(t *testing.T, ns, pod string) {
 	t.Helper()
 	err := retry(time.Minute, func() error {

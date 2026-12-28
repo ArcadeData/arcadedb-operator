@@ -698,8 +698,9 @@ that of your Prometheus.
 ### Who can read the metrics
 
 Without `credentialsSecret`, whoever reaches port 2480, or 2490 with TLS, can read `/prometheus`, also through an Ingress. The
-rest of the API still asks for a login. The metrics have no name of a database and no data. Set `credentialsSecret` for a
-cluster that can be reached from outside.
+rest of the API still asks for a login. The metrics show **the names of the databases** and of time series types, with how often
+they are used and how long the queries and requests take. They contain no records. So set `credentialsSecret` for a cluster that
+can be reached from outside, and wherever the name of a database says something, such as the name of a customer.
 
 Give Prometheus a user of its own without any database, never `root`. Create it in ArcadeDB, with the command
 `create user {"name":"metrics","password":"<password>","databases":{}}` on `POST /api/v1/server`, and put the same values in
@@ -1265,7 +1266,7 @@ Conditions:
 | `Upgrading` | An upgrade is in progress, paused or waiting. | `UpgradeStarted`, `UpgradingPod`, `TransferringLeader`, `WaitingForQuorum`, `WaitingForScaleDown` (also a paused upgrade, while the member it waited for is scaled away), `WaitingForRun`, `WaitingForBackup`, `WaitingForNodeReplacement` (it stands still, has not started, or has only the new member left to wait for), `NeedsThreeMembers`, `Paused`, `AsExpected`; of a full restart: `RestartRequired`, `FullRestart`, `FullRestartFailed`, `FullRestartWaitingForRun`, `FullRestartWaiting` |
 | `Degraded` | Something needs attention; a Warning Event names it. | `CredentialsMissing`, `Unauthorized`, `BelowMajority`, `PeerUnresolved`, `PeerStillPresent`, `UpgradePaused`, `UpgradeStepTimedOut`, `AsExpected`; of [node replacement](#when-it-takes-too-long): `NodeLost`, `NodeLossUnknown`, `NodeReplacementTimedOut`, `PeerStillPresent`; of TLS: `FullRestartFailed`, `FullRestartTemplateChanged`, `FullRestartTokenMissing`, `ClusterTokenMissing` (the StatefulSet was deleted and is not created without its token), `CertificateExpiring`, `CertificateCopyUnusable` (the operator's copy of the certificate cannot be read, so it cannot verify the members) |
 | `TLSReady` | The certificate is good and in use. Present with `spec.tls`, and for as long as any member uses TLS. | `AsExpected`; when `False`: `SecretMissing`, `CertManagerMissing`, `CertificatePending`, `CertificateInvalid`, `RestartRequired` |
-| `MonitoringReady` | The `ServiceMonitor` is as it should be. Present with `monitoring.enabled`, and after that until the `ServiceMonitor` is deleted. | `AsExpected`; when `False`: `PrometheusOperatorMissing`, `ServiceMonitorConflict`, `ServiceMonitorFailed` (see [Monitoring](#when-the-servicemonitor-is-not-there)); `Unknown` for a moment before the first one is created: `ServiceMonitorPending` |
+| `MonitoringReady` | The `ServiceMonitor` is as it should be. Present with `monitoring.enabled` once the cluster has its StatefulSet, and after that until the `ServiceMonitor` is deleted. | `AsExpected`; when `False`: `PrometheusOperatorMissing`, `ServiceMonitorConflict`, `ServiceMonitorFailed` (see [Monitoring](#when-the-servicemonitor-is-not-there)); `Unknown` for a moment before the first one is created: `ServiceMonitorPending` |
 | `BackupFailing` | Scheduled backups have a problem. Absent without a schedule. | see [BackupFailing](#backupfailing) |
 
 Events of node replacement: `NodeLost` (a Warning, once per loss), `NodeReplacementStarted`, `RemovePeer`, `DeletePVC` (with
