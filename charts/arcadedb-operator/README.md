@@ -1,7 +1,7 @@
 # ArcadeDB operator
 
 Runs highly available [ArcadeDB](https://arcadedb.com) clusters on Kubernetes: Raft replication, scaling, upgrades one member at
-a time, backups to S3 and restores, TLS, and the replacement of a member whose node is gone.
+a time, backups to S3 and restores, TLS, metrics for Prometheus, and the replacement of a member whose node is gone.
 
 Minimum ArcadeDB version: 26.12.1 for clusters and restores, 27.1.1 for backups and encrypted replication.
 
