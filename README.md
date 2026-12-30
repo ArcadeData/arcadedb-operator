@@ -1255,6 +1255,9 @@ peer id, leader id, version, capabilities, applied index, lag, ready), `observed
 | `securityRoll` | The rolling restart that applies a change of TLS or token. Absent when none runs. |
 | `fullRestart` | The [full restart](#changing-a-running-cluster) from its start until it has succeeded or was undone: step, revision, and whether it failed. |
 
+The operator looks at every cluster at least every 15 seconds, or every 30 seconds while its own access fails. So the status can
+name a leader or a Ready member that is gone for about 20 seconds, and for longer when the operator has many clusters to look at.
+
 Phases:
 
 | Phase | Meaning |

@@ -199,7 +199,7 @@ var _ = Describe("ArcadeDBCluster reconcile", func() {
 			Expect(cond.ObservedGeneration).To(Equal(c.Generation), cond.Type)
 		}
 		Expect(meta.IsStatusConditionFalse(c.Status.Conditions, v1alpha1.ConditionDegraded)).To(BeTrue())
-		Expect(res.RequeueAfter).To(Equal(60 * time.Second))
+		Expect(res.RequeueAfter).To(Equal(15*time.Second), "a node that stops is not seen in any other way for most of a minute")
 	})
 
 	It("reports a missing pod as an unready member (TestMissingPod)", func() {

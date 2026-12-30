@@ -38,7 +38,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
@@ -52,9 +54,11 @@ const (
 	// rootUser is the ArcadeDB user the operator logs in as.
 	rootUser = resources.RootUser
 
-	observeTimeout    = 5 * time.Second
-	requeueNotReady   = 15 * time.Second
-	requeueReady      = 60 * time.Second
+	observeTimeout  = 5 * time.Second
+	requeueNotReady = 15 * time.Second
+	// requeueReady is as short: Kubernetes takes most of a minute to say that the pods of a node that stopped are not Ready, and
+	// until then only a look at the members tells.
+	requeueReady      = 15 * time.Second
 	requeueCredential = 30 * time.Second
 	// requeueConflict retries soon after a stale-read conflict (Result.Requeue is deprecated).
 	requeueConflict = 100 * time.Millisecond
@@ -895,7 +899,7 @@ func (r *ArcadeDBClusterReconciler) applyPDB(ctx context.Context, c *v1alpha1.Ar
 // SetupWithManager sets up the controller with the Manager.
 func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.ArcadeDBCluster{}).
+		For(&v1alpha1.ArcadeDBCluster{}, builder.WithPredicates(clusterChanged())).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
@@ -904,4 +908,25 @@ func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.ArcadeDBBackupSchedule{}, clusterOfSchedule(), builder.WithPredicates(backupEvidencePredicate())).
 		Named("arcadedbcluster").
 		Complete(r)
+}
+
+// clusterChanged lets every change of a cluster through but one of only the progress of its members. With a write load that is
+// another one at every look, so the operator would wake itself up again and again by storing it.
+func clusterChanged() predicate.Predicate {
+	// What is left of a cluster without that, and without what every write changes.
+	rest := func(obj client.Object) *v1alpha1.ArcadeDBCluster {
+		c, ok := obj.(*v1alpha1.ArcadeDBCluster)
+		if !ok {
+			return nil
+		}
+		c = c.DeepCopy()
+		c.ResourceVersion, c.ManagedFields = "", nil
+		for i := range c.Status.Members {
+			c.Status.Members[i].AppliedIndex, c.Status.Members[i].Lag = 0, 0
+		}
+		return c
+	}
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return !apiequality.Semantic.DeepEqual(rest(e.ObjectOld), rest(e.ObjectNew))
+	}}
 }
