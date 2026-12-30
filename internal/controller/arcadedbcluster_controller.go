@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,11 +35,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/ArcadeData/arcadedb-operator/api/v1alpha1"
 	"github.com/ArcadeData/arcadedb-operator/internal/arcade"
@@ -52,9 +57,11 @@ const (
 	// rootUser is the ArcadeDB user the operator logs in as.
 	rootUser = resources.RootUser
 
-	observeTimeout    = 5 * time.Second
-	requeueNotReady   = 15 * time.Second
-	requeueReady      = 60 * time.Second
+	observeTimeout  = 5 * time.Second
+	requeueNotReady = 15 * time.Second
+	// requeueReady is as short: Kubernetes takes most of a minute to say that the pods of a node that stopped are not Ready, and
+	// until then only a look at the members tells.
+	requeueReady      = 15 * time.Second
 	requeueCredential = 30 * time.Second
 	// requeueConflict retries soon after a stale-read conflict (Result.Requeue is deprecated).
 	requeueConflict = 100 * time.Millisecond
@@ -94,6 +101,8 @@ type ArcadeDBClusterReconciler struct {
 	// unlisted has, by cluster, the pods that the leader did not list as peers when this process last observed the members, as a
 	// map[string]bool. See noteUnlisted.
 	unlisted sync.Map
+	// retryWithin is for tests, see longestRetry.
+	retryWithin time.Duration
 }
 
 // Least privilege: each verb below has a caller.
@@ -892,10 +901,16 @@ func (r *ArcadeDBClusterReconciler) applyPDB(ctx context.Context, c *v1alpha1.Ar
 	return nil
 }
 
+// longestRetry is the longest wait after a reconcile that failed. RequeueAfter does not count then, and by default the waits
+// double up to 17 minutes, in which nobody would look after the members.
+func (r *ArcadeDBClusterReconciler) longestRetry() time.Duration {
+	return cmp.Or(r.retryWithin, requeueNotReady)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.ArcadeDBCluster{}).
+		For(&v1alpha1.ArcadeDBCluster{}, builder.WithPredicates(clusterChanged())).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
@@ -903,5 +918,29 @@ func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&v1alpha1.ArcadeDBBackup{}, builder.WithPredicates(backupEnded())).
 		Watches(&v1alpha1.ArcadeDBBackupSchedule{}, clusterOfSchedule(), builder.WithPredicates(backupEvidencePredicate())).
 		Named("arcadedbcluster").
+		WithOptions(controller.Options{
+			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](5*time.Millisecond, r.longestRetry()),
+		}).
 		Complete(r)
+}
+
+// clusterChanged lets every change of a cluster through but one of only the progress of its members. With a write load that is
+// another one at every look, so the operator would wake itself up again and again by storing it.
+func clusterChanged() predicate.Predicate {
+	// What is left of a cluster without that, and without what every write changes.
+	rest := func(obj client.Object) *v1alpha1.ArcadeDBCluster {
+		c, ok := obj.(*v1alpha1.ArcadeDBCluster)
+		if !ok {
+			return nil
+		}
+		c = c.DeepCopy()
+		c.ResourceVersion, c.ManagedFields = "", nil
+		for i := range c.Status.Members {
+			c.Status.Members[i].AppliedIndex, c.Status.Members[i].Lag = 0, 0
+		}
+		return c
+	}
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return !apiequality.Semantic.DeepEqual(rest(e.ObjectOld), rest(e.ObjectNew))
+	}}
 }
