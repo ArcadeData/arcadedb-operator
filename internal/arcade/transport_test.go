@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -115,10 +116,41 @@ func TestBundleClientTrustsEveryCAOfTheBundle(t *testing.T) {
 	}
 }
 
-func TestPlainClientIsTheOneOfBefore(t *testing.T) {
+func TestPlainClientHasNoSettingsOfItsOwn(t *testing.T) {
 	hc := bundleClient(t, nil)
-	if hc.Transport != nil || hc.CheckRedirect != nil || hc.Jar != nil || hc.Timeout != DefaultHTTPTimeout {
+	if hc.CheckRedirect != nil || hc.Jar != nil || hc.Timeout != DefaultHTTPTimeout {
 		t.Fatalf("%+v", hc)
+	}
+}
+
+// A connection that is there goes on working after a NetworkPolicy has closed the way to the member for new ones, and a look
+// every 15 seconds would never let it get idle.
+func TestConnectionsAreSharedWithinALookButNotKeptForTheNext(t *testing.T) {
+	for name, bundle := range map[string][]byte{"plain": nil, "bundle": tlstest.NewCA(t, "a").PEM()} {
+		t.Run(name, func(t *testing.T) {
+			var conns atomic.Int32
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					conns.Add(1)
+				}
+			}
+			srv.Start()
+			defer srv.Close()
+			// Every reconcile has a client of its own.
+			for range 3 {
+				if _, err := get(bundleClient(t, bundle), srv.URL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n := conns.Load(); n != 1 {
+				t.Errorf("%d connections for three calls right after each other, want 1", n)
+			}
+			transport, ok := bundleClient(t, bundle).Transport.(*http.Transport)
+			if !ok || transport.IdleConnTimeout <= 0 || transport.IdleConnTimeout >= 15*time.Second {
+				t.Errorf("an idle connection must be closed before the next look, after 15 seconds: %+v", transport)
+			}
+		})
 	}
 }
 

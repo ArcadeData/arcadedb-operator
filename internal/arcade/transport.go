@@ -30,14 +30,29 @@ import (
 // only the bundles of renewed CAs and of deleted clusters get that old.
 const transportUnused = time.Hour
 
-var transports = transportCache{now: time.Now}
+// idleConn is how long a connection is kept without a call. Less than the 15 seconds between two looks at a cluster, so that
+// every look finds out whether the members can still be reached: a connection that is there can go on working when a new one
+// is not possible any more, as after a NetworkPolicy.
+const idleConn = 10 * time.Second
+
+var (
+	transports     = transportCache{now: time.Now}
+	plainTransport = baseTransport()
+)
+
+// baseTransport is the default transport, but for idleConn.
+func baseTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = idleConn
+	return transport
+}
 
 // HTTPClient returns the client for members whose certificates verify against the CA bundle, in PEM. It also asks
 // members on plain HTTP, because a cluster can have both during a change; the URL decides. With a nil bundle it is the
 // client of a cluster without TLS. Clients of the same bundle share their connections.
 func HTTPClient(caPEM []byte) (*http.Client, error) {
 	if caPEM == nil {
-		return &http.Client{Timeout: DefaultHTTPTimeout}, nil
+		return &http.Client{Timeout: DefaultHTTPTimeout, Transport: plainTransport}, nil
 	}
 	transport, err := transports.get(caPEM)
 	if err != nil {
@@ -95,13 +110,13 @@ func (c *transportCache) get(caPEM []byte) (*http.Transport, error) {
 	return transport, nil
 }
 
-// newTransport is the default transport, with the bundle in place of the CAs of the system.
+// newTransport is the base transport, with the bundle in place of the CAs of the system.
 func newTransport(caPEM []byte) (*http.Transport, error) {
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(caPEM) {
 		return nil, errors.New("the CA bundle has no PEM certificate")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := baseTransport()
 	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	// The server offers HTTP/2 with TLS. The long calls were built on HTTP/1.1, so they stay on it.
 	transport.Protocols = new(http.Protocols)
