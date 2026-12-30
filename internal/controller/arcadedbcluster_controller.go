@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,9 +35,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -98,6 +101,8 @@ type ArcadeDBClusterReconciler struct {
 	// unlisted has, by cluster, the pods that the leader did not list as peers when this process last observed the members, as a
 	// map[string]bool. See noteUnlisted.
 	unlisted sync.Map
+	// retryWithin is for tests, see longestRetry.
+	retryWithin time.Duration
 }
 
 // Least privilege: each verb below has a caller.
@@ -896,6 +901,12 @@ func (r *ArcadeDBClusterReconciler) applyPDB(ctx context.Context, c *v1alpha1.Ar
 	return nil
 }
 
+// longestRetry is the longest wait after a reconcile that failed. RequeueAfter does not count then, and by default the waits
+// double up to 17 minutes, in which nobody would look after the members.
+func (r *ArcadeDBClusterReconciler) longestRetry() time.Duration {
+	return cmp.Or(r.retryWithin, requeueNotReady)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
@@ -907,6 +918,9 @@ func (r *ArcadeDBClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&v1alpha1.ArcadeDBBackup{}, builder.WithPredicates(backupEnded())).
 		Watches(&v1alpha1.ArcadeDBBackupSchedule{}, clusterOfSchedule(), builder.WithPredicates(backupEvidencePredicate())).
 		Named("arcadedbcluster").
+		WithOptions(controller.Options{
+			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](5*time.Millisecond, r.longestRetry()),
+		}).
 		Complete(r)
 }
 

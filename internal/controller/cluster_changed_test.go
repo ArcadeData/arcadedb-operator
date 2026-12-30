@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -53,6 +54,51 @@ func (b busyMembers) Status(ctx context.Context, endpoint string) (*arcade.Membe
 	return m, err
 }
 
+// noSchedules is an API server that does not list the schedules, an error that waits until the status is stored.
+type noSchedules struct{ client.Reader }
+
+func (n noSchedules) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.ArcadeDBBackupScheduleList); ok {
+		return errors.New("schedules are forbidden")
+	}
+	return n.Reader.List(ctx, list, opts...)
+}
+
+// manage runs the operator for this cluster only, with members under a write load, and returns what counts its looks.
+func (e *tlsEnv) manage(change func(r *ArcadeDBClusterReconciler)) (looks func() int64) {
+	GinkgoHelper()
+	anyName := true
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme: k8sClient.Scheme(), Metrics: metricsserver.Options{BindAddress: "0"},
+		Cache: cache.Options{
+			DefaultNamespaces: map[string]cache.Config{testNamespace: {}},
+			// What other specs left there would wake up their clusters.
+			DefaultLabelSelector: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/instance": e.name}),
+			ByObject: map[client.Object]cache.ByObject{
+				&v1alpha1.ArcadeDBCluster{}: {Label: labels.Everything(), Field: fields.OneTermEqualSelector("metadata.name", e.name)},
+			},
+		},
+		Client:     client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}},
+		Controller: config.Controller{SkipNameValidation: &anyName},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	var calls atomic.Int64
+	r := &ArcadeDBClusterReconciler{
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Recorder: e.rec, Endpoint: testEndpoint,
+		Arcade: func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return busyMembers{e.fake, &calls}, nil },
+	}
+	change(r)
+	Expect(r.SetupWithManager(mgr)).To(Succeed())
+	running, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(running) }()
+	DeferCleanup(func() {
+		stop()
+		Eventually(done, 30*time.Second).Should(Receive(BeNil()))
+	})
+	return func() int64 { return calls.Load() / 3 }
+}
+
 var _ = Describe("What wakes up a cluster", func() {
 	DescribeTable("is every update but one of the progress of the members", func(change func(c *v1alpha1.ArcadeDBCluster), wakes bool) {
 		before := &v1alpha1.ArcadeDBCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", ResourceVersion: "1", Generation: 1}}
@@ -79,35 +125,7 @@ var _ = Describe("What wakes up a cluster", func() {
 	It("is not its own status write under a write load, but a change of the user, in a running manager", func() {
 		e := newTLSEnv()
 		e.running(3)
-		anyName := true
-		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-			Scheme: k8sClient.Scheme(), Metrics: metricsserver.Options{BindAddress: "0"},
-			Cache: cache.Options{
-				DefaultNamespaces: map[string]cache.Config{testNamespace: {}},
-				// What other specs left there would wake up their clusters.
-				DefaultLabelSelector: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/instance": e.name}),
-				ByObject: map[client.Object]cache.ByObject{
-					&v1alpha1.ArcadeDBCluster{}: {Label: labels.Everything(), Field: fields.OneTermEqualSelector("metadata.name", e.name)},
-				},
-			},
-			Client:     client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}},
-			Controller: config.Controller{SkipNameValidation: &anyName},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		var calls atomic.Int64
-		Expect((&ArcadeDBClusterReconciler{
-			Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Recorder: e.rec, Endpoint: testEndpoint,
-			Arcade: func(_, _ string, _ []byte) (arcade.ArcadeClient, error) { return busyMembers{e.fake, &calls}, nil },
-		}).SetupWithManager(mgr)).To(Succeed())
-		running, stop := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- mgr.Start(running) }()
-		DeferCleanup(func() {
-			stop()
-			Eventually(done, 30*time.Second).Should(Receive(BeNil()))
-		})
-		looks := func() int64 { return calls.Load() / 3 }
-
+		looks := e.manage(func(*ArcadeDBClusterReconciler) {})
 		Eventually(func() int64 { return e.get().Status.Members[0].AppliedIndex }, 10*time.Second, 50*time.Millisecond).Should(BeNumerically(">", 0))
 		// The first looks may follow each other: every object there is counts as new.
 		time.Sleep(time.Second)
@@ -117,5 +135,19 @@ var _ = Describe("What wakes up a cluster", func() {
 		before = looks()
 		e.annotate("example.com/touched")
 		Eventually(looks, 5*time.Second, 50*time.Millisecond).Should(BeNumerically(">", before))
+	})
+
+	It("is an error that stays, no later than any other problem, in a running manager", func() {
+		Expect((&ArcadeDBClusterReconciler{}).longestRetry()).To(Equal(15 * time.Second))
+		e := newTLSEnv()
+		e.running(3)
+		looks := e.manage(func(r *ArcadeDBClusterReconciler) {
+			r.APIReader, r.retryWithin = noSchedules{r.APIReader}, 250*time.Millisecond
+		})
+		// Without a limit the waits double: the last ones before this are of 1.3 and 2.6 seconds, and the next one is of 5.1.
+		time.Sleep(6 * time.Second)
+		before := looks()
+		Eventually(looks, 2*time.Second, 50*time.Millisecond).Should(BeNumerically(">=", before+4))
+		Expect(e.get().Status.Members[0].AppliedIndex).To(BeNumerically(">", 0), "the status is stored all the same")
 	})
 })
